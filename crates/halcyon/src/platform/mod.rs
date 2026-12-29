@@ -57,6 +57,7 @@ impl InstallKind {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn is_scoop_dir(dir: &Path) -> bool {
     if !dir.join("manifest.json").is_file() {
         return false;
