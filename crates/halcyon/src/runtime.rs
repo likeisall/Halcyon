@@ -1551,7 +1551,10 @@ impl RequestHandler for ApiHandler {
                     }
                 };
 
-                let target_dir = if kind == platform::InstallKind::Inno {
+                let target_dir = if matches!(
+                    kind,
+                    platform::InstallKind::Inno | platform::InstallKind::Portable
+                ) {
                     s.exe_path.parent()
                 } else {
                     None

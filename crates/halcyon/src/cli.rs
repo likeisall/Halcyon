@@ -2226,6 +2226,21 @@ fn cmd_service(data_dir: &Path, exe_path: &Path, sub: Option<&str>, flags: &Flag
                 1
             }
         }
+        "restart-worker" => {
+            #[cfg(windows)]
+            {
+                let prev = flags.path.as_deref().map(Path::new);
+                match platform::service::run_restart_worker(exe_path, data_dir, prev) {
+                    Ok(()) => 0,
+                    Err(_) => 1,
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (data_dir, exe_path);
+                1
+            }
+        }
         _ => {
             print_err(flags.json, "用法：halcyon service <status|install|uninstall>");
             2
@@ -2502,7 +2517,10 @@ fn cmd_update(args: &[String], data_dir: &Path, exe_path: &Path, flags: &Flags) 
                 return 1;
             }
         };
-        let target_dir = if kind == platform::InstallKind::Inno {
+        let target_dir = if matches!(
+            kind,
+            platform::InstallKind::Inno | platform::InstallKind::Portable
+        ) {
             exe_path.parent()
         } else {
             None

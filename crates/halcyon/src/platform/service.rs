@@ -27,15 +27,15 @@ use windows_sys::Win32::System::Pipes::{
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Services::{
-    ChangeServiceConfig2W, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
-    OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, RegisterServiceCtrlHandlerExW,
-    SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW, SC_HANDLE, SC_MANAGER_ALL_ACCESS,
-    SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_ALL_ACCESS, SERVICE_AUTO_START,
-    SERVICE_CONFIG_DESCRIPTION, SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN,
-    SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_PAUSED,
-    SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
-    SERVICE_STATUS_HANDLE, SERVICE_STATUS_PROCESS, SERVICE_STOPPED, SERVICE_STOP_PENDING,
-    SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
+    ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
+    CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx,
+    RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
+    SC_HANDLE, SC_MANAGER_ALL_ACCESS, SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO,
+    SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_DESCRIPTION, SERVICE_CONTROL_INTERROGATE,
+    SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL,
+    SERVICE_NO_CHANGE, SERVICE_PAUSED, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
+    SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STATUS_PROCESS,
+    SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
 };
 use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
 use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
@@ -376,6 +376,102 @@ pub fn run_uninstall_worker(data_dir: &Path) -> Result<(), String> {
     }
     let _ = fs::remove_file(data_dir.join(SERVICE_ACCOUNTS_FILE));
     let _ = fs::remove_file(data_dir.join(SERVICE_OWNER_SID_FILE));
+    Ok(())
+}
+
+/// Elevated worker called by the installer after upgrading files:
+/// migrates `service-accounts.txt` / `service-owner.sid` if the install folder changed,
+/// updates `HalcyonService`'s binary path to the new executable/data-dir, and restarts it.
+pub fn run_restart_worker(
+    exe_path: &Path,
+    data_dir: &Path,
+    prev_data_dir: Option<&Path>,
+) -> Result<(), String> {
+    if !is_elevated() {
+        return Err("需要管理员权限才能更新并重启 Windows 服务".to_string());
+    }
+    fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
+
+    if let Some(prev) = prev_data_dir {
+        let same = fs::canonicalize(prev)
+            .ok()
+            .zip(fs::canonicalize(data_dir).ok())
+            .is_some_and(|(a, b)| a == b);
+        if !same && prev.is_dir() {
+            for fname in [SERVICE_ACCOUNTS_FILE, SERVICE_OWNER_SID_FILE] {
+                let src = prev.join(fname);
+                let dst = data_dir.join(fname);
+                if src.is_file() && !dst.is_file() {
+                    if let Ok(bytes) = fs::read(&src) {
+                        let _ = atomic_write(
+                            &dst,
+                            &bytes,
+                            Some(&|p| {
+                                let _ = restrict_file_service_only(p);
+                            }),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let bin_path = format!(
+        "\"{}\" service run --data-dir \"{}\"",
+        quote_arg_inner(&exe_path.to_string_lossy()),
+        quote_arg_inner(&data_dir.to_string_lossy())
+    );
+
+    unsafe {
+        let scm = OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_ALL_ACCESS);
+        if scm.is_null() {
+            let err = GetLastError();
+            return Err(format!("无法打开 Windows 服务管理器（错误码 {err}）"));
+        }
+        let name_w = to_wide(SERVICE_NAME);
+        let svc = OpenServiceW(scm, name_w.as_ptr(), SERVICE_ALL_ACCESS);
+        if svc.is_null() {
+            let err = GetLastError();
+            CloseServiceHandle(scm);
+            // ERROR_SERVICE_DOES_NOT_EXIST = 1060
+            if err == 1060 {
+                return Ok(());
+            }
+            return Err(format!("打开服务失败（错误码 {err}）"));
+        }
+
+        stop_and_wait(svc);
+
+        let bin_w = to_wide(&bin_path);
+        let cfg_ok = ChangeServiceConfigW(
+            svc,
+            SERVICE_NO_CHANGE,
+            SERVICE_NO_CHANGE,
+            SERVICE_NO_CHANGE,
+            bin_w.as_ptr(),
+            ptr::null(),
+            ptr::null_mut(),
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+        );
+        if cfg_ok == 0 {
+            let err = GetLastError();
+            CloseServiceHandle(svc);
+            CloseServiceHandle(scm);
+            return Err(format!("更新服务启动路径失败（错误码 {err}）"));
+        }
+
+        let start_ok = StartServiceW(svc, 0, ptr::null());
+        let start_err = GetLastError();
+        CloseServiceHandle(svc);
+        CloseServiceHandle(scm);
+        // ERROR_SERVICE_ALREADY_RUNNING = 1056
+        if start_ok == 0 && start_err != 1056 {
+            return Err(format!("重启服务失败（错误码 {start_err}）"));
+        }
+    }
     Ok(())
 }
 

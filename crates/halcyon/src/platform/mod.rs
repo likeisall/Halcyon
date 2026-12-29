@@ -346,14 +346,24 @@ pub fn detect_legacy_dirs(current_data_dir: &Path) -> Vec<String> {
     let mut cands: Vec<PathBuf> = Vec::new();
     let cur_canon = std::fs::canonicalize(current_data_dir).ok();
 
+    #[cfg(windows)]
+    {
+        if let Some(svc_dir) = security::registered_service_dir() {
+            cands.push(svc_dir);
+        }
+        if let Some(run_dir) = security::registered_autostart_dir() {
+            cands.push(run_dir);
+        }
+    }
+
     if let Some(parent) = current_data_dir.parent() {
-        for name in ["CampusNet-WinUI", "CampusNet-v3", "CampusNet", "CampusNet-v2", "CampusNet-go"] {
+        for name in ["Halcyon", "CampusNet-WinUI", "CampusNet-v3", "CampusNet", "CampusNet-v2", "CampusNet-go"] {
             cands.push(parent.join(name));
         }
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent().and_then(|p| p.parent()) {
-            for name in ["CampusNet-WinUI", "CampusNet-v3", "CampusNet", "CampusNet-v2"] {
+            for name in ["Halcyon", "CampusNet-WinUI", "CampusNet-v3", "CampusNet", "CampusNet-v2"] {
                 cands.push(parent.join(name));
             }
         }
@@ -361,6 +371,8 @@ pub fn detect_legacy_dirs(current_data_dir: &Path) -> Vec<String> {
     #[cfg(windows)]
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         let base = PathBuf::from(local);
+        cands.push(base.join("Programs").join("Halcyon"));
+        cands.push(base.join("Halcyon"));
         cands.push(base.join("CampusNet-WinUI"));
         cands.push(base.join("CampusNet"));
     }

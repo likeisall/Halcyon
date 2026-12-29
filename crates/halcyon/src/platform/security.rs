@@ -26,8 +26,8 @@ use windows_sys::Win32::System::Console::{
     STD_OUTPUT_HANDLE,
 };
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
-    REG_DWORD, REG_SZ,
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+    KEY_QUERY_VALUE, REG_DWORD, REG_SZ,
 };
 use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
 use windows_sys::Win32::System::Threading::{
@@ -293,10 +293,18 @@ pub fn read_hkcu_dword(subkey: &str, name: &str) -> Option<u32> {
 }
 
 pub fn read_hkcu_string(subkey: &str, name: &str) -> Option<String> {
+    read_reg_string(HKEY_CURRENT_USER, subkey, name)
+}
+
+pub fn read_hklm_string(subkey: &str, name: &str) -> Option<String> {
+    read_reg_string(HKEY_LOCAL_MACHINE, subkey, name)
+}
+
+fn read_reg_string(root: HKEY, subkey: &str, name: &str) -> Option<String> {
     unsafe {
         let mut hkey: HKEY = ptr::null_mut();
         let sk = to_wide(subkey);
-        if RegOpenKeyExW(HKEY_CURRENT_USER, sk.as_ptr(), 0, KEY_QUERY_VALUE, &mut hkey) != 0 {
+        if RegOpenKeyExW(root, sk.as_ptr(), 0, KEY_QUERY_VALUE, &mut hkey) != 0 {
             return None;
         }
         let vn = to_wide(name);
@@ -339,6 +347,51 @@ pub fn read_hkcu_string(subkey: &str, name: &str) -> Option<String> {
         }
         Some(String::from_utf16_lossy(&buf))
     }
+}
+
+/// Extracts `--data-dir "..."` or the parent directory of the executable from a Windows command line.
+pub fn extract_dir_from_cmdline(cmdline: &str) -> Option<std::path::PathBuf> {
+    let s = cmdline.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(pos) = s.to_ascii_lowercase().find("--data-dir") {
+        let rest = s[pos + "--data-dir".len()..].trim_start();
+        let rest = rest.strip_prefix('=').unwrap_or(rest).trim_start();
+        let dir = if let Some(inner) = rest.strip_prefix('"') {
+            inner.split('"').next().unwrap_or("").trim()
+        } else {
+            rest.split_whitespace().next().unwrap_or("").trim()
+        };
+        if !dir.is_empty() {
+            return Some(std::path::PathBuf::from(dir));
+        }
+    }
+    let exe = if let Some(inner) = s.strip_prefix('"') {
+        inner.split('"').next().unwrap_or("").trim()
+    } else {
+        s.split_whitespace().next().unwrap_or("").trim()
+    };
+    if exe.is_empty() {
+        return None;
+    }
+    std::path::Path::new(exe).parent().map(|p| p.to_path_buf())
+}
+
+pub fn registered_service_dir() -> Option<std::path::PathBuf> {
+    let img = read_hklm_string(
+        r"SYSTEM\CurrentControlSet\Services\HalcyonService",
+        "ImagePath",
+    )?;
+    extract_dir_from_cmdline(&img)
+}
+
+pub fn registered_autostart_dir() -> Option<std::path::PathBuf> {
+    let val = read_hkcu_string(
+        r"Software\Microsoft\Windows\CurrentVersion\Run",
+        "Halcyon",
+    )?;
+    extract_dir_from_cmdline(&val)
 }
 
 pub fn is_elevated() -> bool {

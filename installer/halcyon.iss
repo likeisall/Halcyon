@@ -21,7 +21,7 @@ AppPublisher=likeisall
 AppPublisherURL=https://github.com/likeisall/Halcyon
 AppSupportURL=https://github.com/likeisall/Halcyon/issues
 AppUpdatesURL=https://github.com/likeisall/Halcyon/releases
-DefaultDirName={autopf}\Halcyon
+DefaultDirName={code:GetDefaultInstallDir}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
@@ -78,30 +78,177 @@ Filename: "{app}\Halcyon.exe"; Description: "{cm:LaunchAfterInstall}"; Flags: no
 Filename: "{app}\Halcyon.com"; Parameters: "uninstall"; Flags: runhidden skipifdoesntexist; RunOnceId: "HalcyonCleanAutostart"
 
 [Code]
-function ServiceExists(): Boolean;
 var
-  ResultCode: Integer;
+  DetectedOnce: Boolean;
+  HadServiceBeforeInstall: Boolean;
+  ExistingServiceExeDir: String;
+  ExistingServiceDataDir: String;
+  ExistingRunDir: String;
+  ExistingInnoDir: String;
+
+function TrimDirPath(const P: String): String;
 begin
-  Result := Exec(ExpandConstant('{sys}\sc.exe'), 'query HalcyonService', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
+  Result := RemoveBackslashUnlessRoot(Trim(P));
+end;
+
+function ExtractFirstArg(const Cmd: String): String;
+var
+  S: String;
+  QPos, SpPos: Integer;
+begin
+  S := Trim(Cmd);
+  if S = '' then
+  begin
+    Result := '';
+    Exit;
+  end;
+  if S[1] = '"' then
+  begin
+    Delete(S, 1, 1);
+    QPos := Pos('"', S);
+    if QPos > 0 then
+      Result := Trim(Copy(S, 1, QPos - 1))
+    else
+      Result := Trim(S);
+  end
+  else
+  begin
+    SpPos := Pos(' ', S);
+    if SpPos > 0 then
+      Result := Trim(Copy(S, 1, SpPos - 1))
+    else
+      Result := Trim(S);
+  end;
+end;
+
+function ExtractExeDirFromCmd(const Cmd: String): String;
+var
+  ExePath: String;
+begin
+  ExePath := ExtractFirstArg(Cmd);
+  if ExePath <> '' then
+    Result := TrimDirPath(ExtractFileDir(ExePath))
+  else
+    Result := '';
+end;
+
+function ExtractDataDirFromCmd(const Cmd: String): String;
+var
+  LowCmd, Rest: String;
+  Idx: Integer;
+begin
+  LowCmd := Lowercase(Cmd);
+  Idx := Pos('--data-dir', LowCmd);
+  if Idx > 0 then
+  begin
+    Rest := Trim(Copy(Cmd, Idx + Length('--data-dir'), MaxInt));
+    if (Length(Rest) > 0) and (Rest[1] = '=') then
+      Rest := Trim(Copy(Rest, 2, MaxInt));
+    Result := TrimDirPath(ExtractFirstArg(Rest));
+    if Result <> '' then
+      Exit;
+  end;
+  Result := ExtractExeDirFromCmd(Cmd);
+end;
+
+procedure DetectExistingDirs();
+var
+  Val: String;
+begin
+  if DetectedOnce then
+    Exit;
+  DetectedOnce := True;
+
+  if RegQueryStringValue(HKEY_LOCAL_MACHINE, 'SYSTEM\CurrentControlSet\Services\HalcyonService', 'ImagePath', Val) then
+  begin
+    ExistingServiceExeDir := ExtractExeDirFromCmd(Val);
+    ExistingServiceDataDir := ExtractDataDirFromCmd(Val);
+  end;
+
+  if RegQueryStringValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Halcyon', Val) then
+    ExistingRunDir := ExtractExeDirFromCmd(Val);
+
+  if RegQueryStringValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{B4E7C1A2-8D9F-4E3B-A6C5-1F2E3D4C5B6A}_is1', 'InstallLocation', Val) then
+    ExistingInnoDir := TrimDirPath(Val);
+end;
+
+function GetDefaultInstallDir(Param: String): String;
+begin
+  DetectExistingDirs();
+  if (ExistingServiceExeDir <> '') and DirExists(ExistingServiceExeDir) then
+    Result := ExistingServiceExeDir
+  else if (ExistingRunDir <> '') and DirExists(ExistingRunDir) then
+    Result := ExistingRunDir
+  else
+    Result := ExpandConstant('{autopf}\Halcyon');
+end;
+
+function ServiceExists(): Boolean;
+begin
+  Result := RegKeyExists(HKEY_LOCAL_MACHINE, 'SYSTEM\CurrentControlSet\Services\HalcyonService');
+end;
+
+procedure WaitForFileRemoved(const FilePath: String; MaxMs: Integer);
+var
+  Waited: Integer;
+begin
+  Waited := 0;
+  while (Waited < MaxMs) and FileExists(FilePath) do
+  begin
+    Sleep(200);
+    Waited := Waited + 200;
+  end;
+end;
+
+procedure WaitForFileCreated(const FilePath: String; MaxMs: Integer);
+var
+  Waited: Integer;
+begin
+  Waited := 0;
+  while (Waited < MaxMs) and (not FileExists(FilePath)) do
+  begin
+    Sleep(200);
+    Waited := Waited + 200;
+  end;
 end;
 
 procedure StopRunningHalcyon(UninstallSvc: Boolean);
 var
-  ResultCode: Integer;
+  ResultCode, ErrorCode: Integer;
+  SvcIpc: String;
 begin
+  DetectExistingDirs();
   if ServiceExists() then
   begin
     if UninstallSvc then
-      Exec(ExpandConstant('{app}\Halcyon.com'), 'service uninstall', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)
+    begin
+      if FileExists(ExpandConstant('{app}\Halcyon.com')) then
+        Exec(ExpandConstant('{app}\Halcyon.com'), 'service uninstall', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    end
     else
-      Exec(ExpandConstant('{sys}\sc.exe'), 'stop HalcyonService', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Sleep(500);
-  end
-  else if FileExists(ExpandConstant('{app}\Halcyon.com')) then
-  begin
-    Exec(ExpandConstant('{app}\Halcyon.com'), 'quit', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    begin
+      HadServiceBeforeInstall := True;
+      if (not Exec(ExpandConstant('{sys}\sc.exe'), 'stop HalcyonService', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)) or (ResultCode = 5) then
+        ShellExec('runas', ExpandConstant('{sys}\sc.exe'), 'stop HalcyonService', '', SW_HIDE, ewWaitUntilTerminated, ErrorCode);
+    end;
+    SvcIpc := ExistingServiceDataDir;
+    if SvcIpc = '' then
+      SvcIpc := TrimDirPath(ExpandConstant('{app}'));
+    WaitForFileRemoved(SvcIpc + '\.ipc.json', 4000);
     Sleep(400);
   end;
+
+  if FileExists(ExpandConstant('{app}\Halcyon.com')) then
+  begin
+    Exec(ExpandConstant('{app}\Halcyon.com'), 'quit', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Sleep(350);
+  end;
+  if (ExistingRunDir <> '') and (Lowercase(ExistingRunDir) <> Lowercase(TrimDirPath(ExpandConstant('{app}')))) and FileExists(ExistingRunDir + '\Halcyon.com') then
+  begin
+    Exec(ExistingRunDir + '\Halcyon.com', 'quit', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Sleep(350);
+  end;
+
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM Halcyon.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(250);
 end;
@@ -110,6 +257,46 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   StopRunningHalcyon(False);
   Result := '';
+end;
+
+procedure CopyUserDataIfMissing(const SrcDir, DstDir: String);
+begin
+  if (SrcDir = '') or (Lowercase(TrimDirPath(SrcDir)) = Lowercase(TrimDirPath(DstDir))) then
+    Exit;
+  if (not FileExists(DstDir + '\config.json')) and FileExists(SrcDir + '\config.json') then
+    FileCopy(SrcDir + '\config.json', DstDir + '\config.json', True);
+  if (not FileExists(DstDir + '\accounts.txt')) and FileExists(SrcDir + '\accounts.txt') then
+    FileCopy(SrcDir + '\accounts.txt', DstDir + '\accounts.txt', True);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  AppDir, Params: String;
+  ResultCode, ErrorCode: Integer;
+begin
+  if CurStep = ssPostInstall then
+  begin
+    DetectExistingDirs();
+    AppDir := TrimDirPath(ExpandConstant('{app}'));
+
+    // Carry over existing user config/accounts when installing to a different folder (read-only copy).
+    CopyUserDataIfMissing(ExistingServiceDataDir, AppDir);
+    CopyUserDataIfMissing(ExistingRunDir, AppDir);
+    CopyUserDataIfMissing(ExistingInnoDir, AppDir);
+
+    // If Windows service was installed prior to upgrade, update its binary/data path and restart it.
+    if HadServiceBeforeInstall and FileExists(AppDir + '\Halcyon.exe') then
+    begin
+      Params := 'service restart-worker --data-dir "' + AppDir + '"';
+      if (ExistingServiceDataDir <> '') and (Lowercase(TrimDirPath(ExistingServiceDataDir)) <> Lowercase(AppDir)) then
+        Params := Params + ' --path "' + TrimDirPath(ExistingServiceDataDir) + '"';
+      if IsAdmin then
+        Exec(AppDir + '\Halcyon.exe', Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode)
+      else
+        ShellExec('runas', AppDir + '\Halcyon.exe', Params, '', SW_HIDE, ewWaitUntilTerminated, ErrorCode);
+      WaitForFileCreated(AppDir + '\.ipc.json', 3500);
+    end;
+  end;
 end;
 
 function InitializeUninstall(): Boolean;
