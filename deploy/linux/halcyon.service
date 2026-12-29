@@ -1,0 +1,31 @@
+[Unit]
+Description=Halcyon Campus Network Auto-Login Daemon
+Documentation=https://github.com/likeisall/Halcyon
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/halcyon daemon --headless --data-dir /etc/halcyon
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+KillSignal=SIGTERM
+SyslogIdentifier=halcyon
+
+# Security hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ConfigurationDirectory=halcyon
+ConfigurationDirectoryMode=0700
+ReadWritePaths=/etc/halcyon
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

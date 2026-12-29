@@ -178,6 +178,28 @@ jobs:
           print(f'[OK] Protocol replay fixtures verified ({len(replay_files)} files, {len(seen_case_ids)} cases, 0 leaks)')
           PY
 
+      - name: Verify Linux/OpenWrt deployment assets (LF + sh -n)
+        run: |
+          python3 - <<'PY'
+          import pathlib, sys
+          deploy_dir = pathlib.Path('deploy/linux')
+          expected = ['halcyon.service', 'halcyon.init', 'install-linux.sh', 'install-openwrt.sh']
+          files = sorted(p for p in deploy_dir.iterdir() if p.is_file())
+          names = {p.name for p in files}
+          missing = [n for n in expected if n not in names]
+          assert not missing, f'Missing deploy/linux assets: {missing}'
+          for p in files:
+              raw = p.read_bytes()
+              assert not raw.startswith(b'\xef\xbb\xbf'), f'{p} must not have UTF-8 BOM'
+              assert b'\r' not in raw, f'{p} must use LF line endings (CR byte found)'
+              raw.decode('utf-8')
+          print(f'[OK] deploy/linux UTF-8 & LF verified ({len(files)} files)')
+          PY
+          for f in deploy/linux/*.sh deploy/linux/halcyon.init; do
+            sh -n "$f"
+            echo "[OK] sh -n $f"
+          done
+
       - name: Verify Scoop & Winget manifest generator
         run: python3 tools/gen_manifests.py --verify
 
@@ -185,7 +207,7 @@ jobs:
         run: python3 tools/gen_release_notes.py --verify
 
   linux:
-    name: Linux Headless (clippy + test + release)
+    name: Linux Headless (clippy + test + static musl)
     runs-on: ubuntu-latest
 
     steps:
@@ -195,10 +217,14 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
+          targets: x86_64-unknown-linux-musl
           components: clippy
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
+
+      - name: Install musl-tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
 
       - name: Clippy (-D warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -206,10 +232,25 @@ jobs:
       - name: Cargo test
         run: cargo test --workspace
 
-      - name: Release build & smoke test
+      - name: Static musl release build, link check & smoke test
         run: |
-          cargo build --release --bin halcyon
-          ./target/release/halcyon version --json
+          CC_x86_64_unknown_linux_musl=musl-gcc \
+          CFLAGS_x86_64_unknown_linux_musl="-fcf-protection=none" \
+          cargo build --release --target x86_64-unknown-linux-musl --bin halcyon
+          BIN="target/x86_64-unknown-linux-musl/release/halcyon"
+          FILE_OUT=$(file "$BIN")
+          echo "$FILE_OUT"
+          echo "$FILE_OUT" | grep -Eq 'statically linked|static-pie linked'
+          if readelf -l "$BIN" | grep -q 'INTERP'; then
+            echo "ERROR: $BIN is dynamically linked (PT_INTERP found)"
+            exit 1
+          fi
+          (ldd "$BIN" 2>&1 || true)
+          if ldd "$BIN" 2>&1 | grep -q '=>'; then
+            echo "ERROR: $BIN has unexpected shared library dependencies"
+            exit 1
+          fi
+          "$BIN" version --json
 
   windows:
     name: Windows Full Build (clippy + test + musl + setup.exe)

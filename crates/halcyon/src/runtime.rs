@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,7 +14,7 @@ use halcyon_core::engine::{DiagResult, LoginEngine, Notifier};
 use halcyon_core::engine::EngineStatus;
 use halcyon_core::hooks::{run_hook_sync, HookContext, HookEvent};
 use halcyon_core::ipc::{
-    EventBus, HttpRequest, HttpResponse, IpcClient, IpcInfo, IpcServer, RequestHandler,
+    EventBus, HttpRequest, HttpResponse, IpcClient, IpcInfo, IpcServer, RequestHandler, WebServer,
 };
 use halcyon_core::logging::Logger;
 use halcyon_core::migrate;
@@ -25,6 +26,10 @@ use halcyon_core::selfservice::{SelfServiceClient, SelfServiceFetchResult};
 use halcyon_core::traffic::TrafficMonitor;
 use halcyon_core::update::{self, UpdateCheckResult};
 use halcyon_core::util::{atomic_write, format_local_datetime, now_unix_secs};
+use halcyon_core::webauth::{
+    build_clear_session_cookie, build_session_cookie, hash_password, validate_password_policy,
+    validate_web_listen_addr, WebAuthManager,
+};
 use halcyon_core::VERSION;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -48,6 +53,7 @@ pub struct DaemonOptions {
     pub open_ui_on_start: bool,
     pub allow_multi: bool,
     pub console_log: bool,
+    pub web_listen_override: Option<String>,
 }
 
 pub fn resolve_data_dir(explicit: Option<&Path>) -> PathBuf {
@@ -88,7 +94,63 @@ pub fn resolve_data_dir_from_exe_dir(parent: &Path) -> PathBuf {
             }
         }
     }
+    #[cfg(unix)]
+    if is_unix_system_bin_dir(parent) {
+        let xdg = std::env::var_os("XDG_CONFIG_HOME");
+        let home = std::env::var_os("HOME");
+        return resolve_unix_data_dir_fallback(
+            is_unix_root(),
+            xdg.as_deref(),
+            home.as_deref(),
+        );
+    }
     parent.to_path_buf()
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn is_unix_system_bin_dir(dir: &Path) -> bool {
+    ["/usr/bin", "/usr/local/bin", "/bin", "/sbin", "/usr/sbin"]
+        .iter()
+        .any(|p| dir == Path::new(p))
+}
+
+#[cfg(unix)]
+fn is_unix_root() -> bool {
+    if let Ok(status) = fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(euid) = line
+                .strip_prefix("Uid:")
+                .and_then(|rest| rest.split_whitespace().nth(1))
+            {
+                return euid == "0";
+            }
+        }
+    }
+    std::env::var_os("USER").is_some_and(|u| u == "root")
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn resolve_unix_data_dir_fallback(
+    is_root: bool,
+    xdg_config_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> PathBuf {
+    if is_root {
+        return PathBuf::from("/etc/halcyon");
+    }
+    if let Some(xdg) = xdg_config_home {
+        let p = PathBuf::from(xdg);
+        if !p.as_os_str().is_empty() {
+            return p.join("halcyon");
+        }
+    }
+    if let Some(h) = home {
+        let p = PathBuf::from(h);
+        if !p.as_os_str().is_empty() && p != Path::new("/root") {
+            return p.join(".config").join("halcyon");
+        }
+    }
+    PathBuf::from("/etc/halcyon")
 }
 
 #[cfg(windows)]
@@ -637,6 +699,8 @@ struct AppState {
     self_service: Arc<SelfServiceClient>,
     traffic: Arc<TrafficMonitor>,
     bus: Arc<EventBus>,
+    web_auth: Arc<WebAuthManager>,
+    web_listen_active: Mutex<Option<String>>,
     ui_mgr: Arc<UiChildManager>,
     shutdown: Arc<ShutdownGate>,
 
@@ -707,13 +771,14 @@ impl AppState {
         }
         self.notifier.set_enabled(cfg.notify_enabled);
         self.ui_mgr.set_theme(&cfg.ui_theme);
+        self.web_auth.set_session_ttl_hours(cfg.web_session_ttl_hours);
         self.engine.reload(cfg.clone());
         let eff = self.engine.effective_config();
         self.self_service.update_base_url(&eff.self_service_url);
         self.engine.refresh_accounts();
         // Unconditional: clearing the last profile / only_matched flag must also leave Silent at once.
         self.engine.trigger_profile_reeval();
-        self.bus.publish_json("config", &cfg);
+        self.bus.publish_json("config", &cfg.sanitized_for_api());
         let (views, warn) = self.store.load_views();
         self.bus.publish_json(
             "accounts",
@@ -748,10 +813,11 @@ fn silent_guard(s: &AppState) -> Option<HttpResponse> {
     None
 }
 
-fn build_update_check_response(s: &AppState, res: &UpdateCheckResult) -> Value {
+fn build_update_check_response(s: &AppState, res: &UpdateCheckResult, is_remote_web: bool) -> Value {
     let kind = platform::detect_install_kind(&s.exe_path);
     let has_verified_setup = res.setup_asset.is_some() && !res.checksums_url.is_empty();
-    let can_install = cfg!(windows)
+    let can_install = !is_remote_web
+        && cfg!(windows)
         && s.mode != "service"
         && kind != platform::InstallKind::Scoop
         && res.ok
@@ -759,6 +825,8 @@ fn build_update_check_response(s: &AppState, res: &UpdateCheckResult) -> Value {
         && has_verified_setup;
     let install_hint = if !res.ok || !res.has_update {
         String::new()
+    } else if is_remote_web {
+        "远程 Web 面板不支持拉起安装器升级，请在本机操作".to_string()
     } else if s.mode == "service" {
         "Windows 系统服务模式禁止自动执行安装程序，请前往 Releases 页面手动升级".to_string()
     } else if kind == platform::InstallKind::Scoop {
@@ -810,10 +878,16 @@ impl RequestHandler for ApiHandler {
                     .lock()
                     .unwrap()
                     .as_ref()
-                    .map(|(u, _)| build_update_check_response(s, u));
+                    .map(|(u, _)| build_update_check_response(s, u, req.is_remote_web));
                 let autostart = platform::autostart_is_installed(&s.exe_path);
                 let service = platform::query_service_status();
-                let legacy_dirs = platform::detect_legacy_dirs(&s.data_dir);
+                let legacy_dirs = if req.is_remote_web {
+                    Vec::new()
+                } else {
+                    platform::detect_legacy_dirs(&s.data_dir)
+                };
+                let active_listen = s.web_listen_active.lock().unwrap().clone();
+                let web_listen = active_listen.unwrap_or_else(|| cfg.web_listen.clone());
                 let logs = s.log.tail(150);
                 HttpResponse::ok_json(&json!({
                     "version": VERSION,
@@ -825,7 +899,7 @@ impl RequestHandler for ApiHandler {
                     "data_dir": s.data_dir.display().to_string(),
                     "status": status,
                     "session": session,
-                    "config": cfg,
+                    "config": cfg.sanitized_for_api(),
                     "network": network,
                     "accounts": accounts,
                     "accounts_warning": accounts_warning,
@@ -835,12 +909,109 @@ impl RequestHandler for ApiHandler {
                     "autostart": autostart,
                     "service": service,
                     "self_service": self_service,
-                    "hooks_allowed": s.mode != "service",
+                    "hooks_allowed": s.mode != "service" && !req.is_remote_web,
+                    "web_panel": req.is_remote_web,
+                    "web_listen": web_listen,
+                    "web_password_set": s.web_auth.has_password(),
+                    "web_active_sessions": s.web_auth.active_session_count(),
                     "low_balance_alert": s.engine.low_balance_alert(),
                     "legacy_dirs": legacy_dirs,
                     "logs": logs,
                     "last_update": last_update,
                 }))
+            }
+
+            ("GET", "/api/web") => {
+                let cfg = s.engine.config();
+                let active_listen = s.web_listen_active.lock().unwrap().clone();
+                HttpResponse::ok_json(&json!({
+                    "ok": true,
+                    "web_listen": cfg.web_listen,
+                    "active_listen": active_listen,
+                    "web_password_set": s.web_auth.has_password(),
+                    "web_session_ttl_hours": cfg.web_session_ttl_hours,
+                    "active_sessions": s.web_auth.active_session_count(),
+                }))
+            }
+
+            ("POST", "/api/auth/passwd") => {
+                #[derive(Deserialize, Default)]
+                struct Body {
+                    #[serde(default)]
+                    current_password: String,
+                    #[serde(default)]
+                    new_password: String,
+                }
+                let b: Body = match req.body_json() {
+                    Ok(v) => v,
+                    Err(e) => return HttpResponse::err_json(400, &e),
+                };
+                if req.is_remote_web {
+                    if b.current_password.is_empty() {
+                        return HttpResponse::err_json(400, "请输入当前管理口令");
+                    }
+                    if !s.web_auth.verify_current_password(&b.current_password) {
+                        return HttpResponse::err_json(403, "当前管理口令不正确");
+                    }
+                } else if !b.current_password.is_empty()
+                    && s.web_auth.has_password()
+                    && !s.web_auth.verify_current_password(&b.current_password)
+                {
+                    return HttpResponse::err_json(403, "当前管理口令不正确");
+                }
+                if let Err(e) = validate_password_policy(&b.new_password) {
+                    return HttpResponse::err_json(400, &e);
+                }
+                let new_hash = match hash_password(&b.new_password) {
+                    Ok(h) => h,
+                    Err(e) => return HttpResponse::err_json(400, &e),
+                };
+                {
+                    let _cfg_guard = s.cfg_lock.lock().unwrap();
+                    let mut cfg = s.engine.config();
+                    cfg.web_password_hash = new_hash.clone();
+                    if let Err(e) = cfg.save(&s.cfg_path) {
+                        return HttpResponse::err_json(500, &format!("保存配置失败: {e}"));
+                    }
+                    s.engine.reload(cfg);
+                    s.web_auth.update_password_hash(new_hash, true);
+                }
+                s.log.info(if req.is_remote_web {
+                    "已通过局域网 Web 面板更新管理口令，并已注销其他全部在线会话。"
+                } else {
+                    "已通过本机 IPC 更新 Web 管理口令，并已注销全部已有 Web 会话。"
+                });
+                let new_cookie = if req.is_remote_web {
+                    let (sid, ttl) = s.web_auth.create_session_now(req.peer_ip);
+                    Some(build_session_cookie(&sid, ttl))
+                } else {
+                    None
+                };
+                let mut resp = HttpResponse::ok_json(&json!({
+                    "ok": true,
+                    "web_password_set": true,
+                    "active_sessions": s.web_auth.active_session_count(),
+                }));
+                if let Some(cookie) = new_cookie {
+                    resp.extra_headers.push(("Set-Cookie", cookie));
+                }
+                resp
+            }
+
+            ("POST", "/api/auth/revoke-all") => {
+                let prev = s.web_auth.active_session_count();
+                s.web_auth.revoke_all_sessions();
+                s.log.info(format!("已强制注销全部局域网 Web 会话（共 {prev} 个）。"));
+                let mut resp = HttpResponse::ok_json(&json!({
+                    "ok": true,
+                    "revoked": prev,
+                    "active_sessions": 0,
+                }));
+                if req.is_remote_web {
+                    resp.extra_headers
+                        .push(("Set-Cookie", build_clear_session_cookie()));
+                }
+                resp
             }
 
             ("GET", "/api/network") => HttpResponse::ok_json(&s.engine.network_snapshot()),
@@ -948,13 +1119,19 @@ impl RequestHandler for ApiHandler {
                 HttpResponse::ok_json(&payload)
             }
 
-            ("GET", "/api/config") => HttpResponse::ok_json(&s.engine.config()),
+            ("GET", "/api/config") => HttpResponse::ok_json(&s.engine.config().sanitized_for_api()),
 
             ("POST" | "PUT" | "PATCH", "/api/config") => {
                 let raw_val: Value = match req.body_json() {
                     Ok(v) => v,
                     Err(e) => return HttpResponse::err_json(400, &e),
                 };
+                if req.is_remote_web && raw_val.get("web_password_hash").is_some() {
+                    return HttpResponse::err_json(
+                        403,
+                        "禁止通过 /api/config 修改管理口令，请使用 /api/auth/passwd",
+                    );
+                }
                 let _cfg_guard = s.cfg_lock.lock().unwrap();
                 let mut cfg = s.engine.config();
                 let old_eff_carriers = s.engine.effective_config().carriers;
@@ -964,7 +1141,11 @@ impl RequestHandler for ApiHandler {
                 let prev_hook_on_login = cfg.hook_on_login.clone();
                 let prev_hook_on_offline = cfg.hook_on_offline.clone();
                 let prev_hook_timeout_sec = cfg.hook_timeout_sec;
-                if raw_val.get("reset_defaults").and_then(|v| v.as_bool()) == Some(true) {
+                let prev_web_password_hash = cfg.web_password_hash.clone();
+                let prev_web_listen = cfg.web_listen.clone();
+                let is_reset =
+                    raw_val.get("reset_defaults").and_then(|v| v.as_bool()) == Some(true);
+                if is_reset {
                     cfg = Config::default();
                 }
                 if let Some(pid) = raw_val.get("apply_preset_id").and_then(|v| v.as_str()) {
@@ -976,6 +1157,43 @@ impl RequestHandler for ApiHandler {
                 } else {
                     match serde_json::from_value::<ConfigPatch>(raw_val) {
                         Ok(mut patch) => {
+                            if req.is_remote_web {
+                                let hook_attempted = patch
+                                    .hook_on_login
+                                    .as_deref()
+                                    .is_some_and(|v| v.trim() != prev_hook_on_login.trim())
+                                    || patch
+                                        .hook_on_offline
+                                        .as_deref()
+                                        .is_some_and(|v| v.trim() != prev_hook_on_offline.trim())
+                                    || patch
+                                        .hook_timeout_sec
+                                        .is_some_and(|v| v.clamp(1, 120) != prev_hook_timeout_sec);
+                                if hook_attempted {
+                                    return HttpResponse::err_json(
+                                        403,
+                                        "远程 Web 面板禁止修改本机脚本 Hook 配置，请在本机通过 CLI 或 config.json 修改",
+                                    );
+                                }
+                                let web_listen_attempted = patch
+                                    .web_listen
+                                    .as_deref()
+                                    .is_some_and(|v| v.trim() != prev_web_listen.trim());
+                                if web_listen_attempted {
+                                    return HttpResponse::err_json(
+                                        403,
+                                        "远程 Web 面板禁止修改监听地址（web_listen），请在本机使用 halcyon web enable/disable 修改",
+                                    );
+                                }
+                                patch.hook_on_login = None;
+                                patch.hook_on_offline = None;
+                                patch.hook_timeout_sec = None;
+                                patch.web_listen = None;
+                            } else if let Some(ref wl) = patch.web_listen {
+                                if let Err(e) = validate_web_listen_addr(wl) {
+                                    return HttpResponse::err_json(400, &e);
+                                }
+                            }
                             if s.mode == "service" {
                                 patch.hook_on_login = None;
                                 patch.hook_on_offline = None;
@@ -986,7 +1204,11 @@ impl RequestHandler for ApiHandler {
                         Err(e) => return HttpResponse::err_json(400, &format!("配置字段无效: {e}")),
                     }
                 }
-                if s.mode == "service" {
+                cfg.web_password_hash = prev_web_password_hash;
+                if is_reset || req.is_remote_web {
+                    cfg.web_listen = prev_web_listen;
+                }
+                if s.mode == "service" || req.is_remote_web {
                     cfg.hook_on_login = prev_hook_on_login;
                     cfg.hook_on_offline = prev_hook_on_offline;
                     cfg.hook_timeout_sec = prev_hook_timeout_sec;
@@ -1003,6 +1225,7 @@ impl RequestHandler for ApiHandler {
                     old_profiles != cfg.profiles || old_only_matched != cfg.profiles_only_matched;
                 s.notifier.set_enabled(cfg.notify_enabled);
                 s.ui_mgr.set_theme(&cfg.ui_theme);
+                s.web_auth.set_session_ttl_hours(cfg.web_session_ttl_hours);
                 s.engine.reload(cfg.clone());
                 if cfg.low_balance_enabled
                     && s.engine.low_balance_alert().is_none()
@@ -1042,7 +1265,8 @@ impl RequestHandler for ApiHandler {
                 if profiles_changed {
                     s.engine.trigger_profile_reeval();
                 }
-                s.bus.publish_json("config", &cfg);
+                let safe_cfg = cfg.sanitized_for_api();
+                s.bus.publish_json("config", &safe_cfg);
                 let (accounts, warning) = s.store.load_views();
                 let carrier_options = default_carrier_options(&eff.carriers);
                 if old_eff_carriers != eff.carriers {
@@ -1057,7 +1281,7 @@ impl RequestHandler for ApiHandler {
                 }
                 HttpResponse::ok_json(&json!({
                     "ok": true,
-                    "config": cfg,
+                    "config": safe_cfg,
                     "accounts": accounts,
                     "carrier_options": carrier_options,
                 }))
@@ -1242,7 +1466,7 @@ impl RequestHandler for ApiHandler {
                     self_service_hint: b.self_service_hint,
                     existing_self_service_url: cfg.self_service_url.clone(),
                     captive_probe_urls: Vec::new(),
-                    allow_loopback: b.allow_loopback,
+                    allow_loopback: if req.is_remote_web { false } else { b.allow_loopback },
                 };
                 let res = discovery::discover(&opts, s.net_info.as_ref());
                 *s.last_discovery.lock().unwrap() = Some(res.clone());
@@ -1256,7 +1480,7 @@ impl RequestHandler for ApiHandler {
                     } else {
                         s.engine.reload(next.clone());
                         sync_engine_after_presets_change(s, &old_carriers);
-                        s.bus.publish_json("config", &next);
+                        s.bus.publish_json("config", &next.sanitized_for_api());
                     }
                 }
                 HttpResponse::ok_json(&res)
@@ -1281,7 +1505,8 @@ impl RequestHandler for ApiHandler {
                 let eff = s.engine.effective_config();
                 s.self_service.update_base_url(&eff.self_service_url);
                 s.store.set_carriers(eff.carriers.clone());
-                s.bus.publish_json("config", &next);
+                let safe_next = next.sanitized_for_api();
+                s.bus.publish_json("config", &safe_next);
                 let (accounts, warning) = s.store.load_views();
                 let carrier_options = default_carrier_options(&eff.carriers);
                 if old_carriers != eff.carriers {
@@ -1296,7 +1521,7 @@ impl RequestHandler for ApiHandler {
                 }
                 HttpResponse::ok_json(&json!({
                     "ok": true,
-                    "config": next,
+                    "config": safe_next,
                     "accounts": accounts,
                     "carrier_options": carrier_options,
                 }))
@@ -1309,6 +1534,16 @@ impl RequestHandler for ApiHandler {
             }
 
             ("GET" | "POST", "/api/diag/export") => {
+                let want_save = req
+                    .query
+                    .get("save")
+                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+                if req.is_remote_web && want_save {
+                    return HttpResponse::err_json(
+                        403,
+                        "远程 Web 面板禁止在主机本地保存诊断文件，请直接下载",
+                    );
+                }
                 let cfg = s.engine.config();
                 let (accounts, _) = s.store.load();
                 let status = s.engine.status();
@@ -1323,7 +1558,7 @@ impl RequestHandler for ApiHandler {
                     .replace(['-', ':'], "")
                     .replace(' ', "-");
                 let fname = format!("diag-{stamp}.json");
-                if req.query.get("save").is_some_and(|v| v == "1" || v == "true") {
+                if want_save {
                     let dst = s.data_dir.join(&fname);
                     let bytes = serde_json::to_vec_pretty(&bundle).unwrap_or_else(|_| b"{}".to_vec());
                     if let Err(e) = atomic_write(&dst, &bytes, None) {
@@ -1506,6 +1741,9 @@ impl RequestHandler for ApiHandler {
             })),
 
             ("POST", "/api/autostart") => {
+                if req.is_remote_web {
+                    return HttpResponse::err_json(403, "远程 Web 面板禁止修改本机开机自启配置");
+                }
                 #[derive(Deserialize)]
                 struct Body {
                     enabled: bool,
@@ -1526,6 +1764,9 @@ impl RequestHandler for ApiHandler {
             ("GET", "/api/service") => HttpResponse::ok_json(&platform::query_service_status()),
 
             ("POST", "/api/service/install") => {
+                if req.is_remote_web {
+                    return HttpResponse::err_json(403, "远程 Web 面板禁止安装本机系统服务");
+                }
                 if s.mode == "service" {
                     return HttpResponse::ok_json(&json!({
                         "ok": true,
@@ -1563,6 +1804,9 @@ impl RequestHandler for ApiHandler {
             }
 
             ("POST", "/api/service/uninstall") => {
+                if req.is_remote_web {
+                    return HttpResponse::err_json(403, "远程 Web 面板禁止卸载本机系统服务");
+                }
                 if s.mode == "service" {
                     return HttpResponse::err_json(
                         400,
@@ -1590,6 +1834,12 @@ impl RequestHandler for ApiHandler {
             }
 
             ("POST", "/api/migrate") => {
+                if req.is_remote_web {
+                    return HttpResponse::err_json(
+                        403,
+                        "远程 Web 面板禁止执行本机目录迁移导入，请在本机操作",
+                    );
+                }
                 #[derive(Deserialize)]
                 struct Body {
                     from_dir: String,
@@ -1629,10 +1879,16 @@ impl RequestHandler for ApiHandler {
                 let proxy = platform::system_proxy_url();
                 let res = update::check_latest(VERSION, proxy.as_deref());
                 *s.last_update.lock().unwrap() = Some((res.clone(), Instant::now()));
-                HttpResponse::ok_json(&build_update_check_response(s, &res))
+                HttpResponse::ok_json(&build_update_check_response(s, &res, req.is_remote_web))
             }
 
             ("POST", "/api/update/install") => {
+                if req.is_remote_web {
+                    return HttpResponse::err_json(
+                        403,
+                        "远程 Web 面板不支持拉起安装器升级，请在本机操作",
+                    );
+                }
                 if s.mode == "service" || platform::is_local_system() {
                     return HttpResponse::err_json(
                         403,
@@ -1779,6 +2035,9 @@ impl RequestHandler for ApiHandler {
             }
 
             ("POST", "/api/hooks/test") => {
+                if req.is_remote_web {
+                    return HttpResponse::err_json(403, "远程 Web 面板禁止执行本机脚本 Hook");
+                }
                 if s.mode == "service" {
                     return HttpResponse::err_json(
                         403,
@@ -1854,6 +2113,12 @@ impl RequestHandler for ApiHandler {
             }
 
             ("POST", "/api/open-url") => {
+                if req.is_remote_web {
+                    return HttpResponse::err_json(
+                        403,
+                        "远程 Web 面板禁止在守护进程所在主机打开链接",
+                    );
+                }
                 #[derive(Deserialize)]
                 struct Body {
                     url: String,
@@ -1869,6 +2134,9 @@ impl RequestHandler for ApiHandler {
             }
 
             ("POST", "/api/open-ui") => {
+                if req.is_remote_web {
+                    return HttpResponse::err_json(403, "远程 Web 面板不支持在本机打开桌面窗口");
+                }
                 if s.mode == "service" {
                     s.bus.publish("open-ui", "{}".to_string());
                 } else {
@@ -1878,6 +2146,12 @@ impl RequestHandler for ApiHandler {
             }
 
             ("POST", "/api/quit") => {
+                if req.is_remote_web {
+                    return HttpResponse::err_json(
+                        403,
+                        "远程 Web 面板禁止关闭守护进程，请在本机使用 CLI 或服务管理器停止",
+                    );
+                }
                 if s.mode == "service" {
                     s.bus.publish("quit-tray", "{}".to_string());
                     return HttpResponse::ok_json(&json!({
@@ -1995,13 +2269,20 @@ pub fn run_daemon(opts: DaemonOptions) -> i32 {
         }
     }
 
-    #[cfg(windows)]
     let _single_guard = if !opts.is_service && !opts.allow_multi {
-        match platform::single::acquire() {
+        match platform::acquire_single_instance(&opts.data_dir) {
             Some(g) => Some(g),
             None => {
+                #[cfg(windows)]
                 if opts.open_ui_on_start {
                     let _ = platform::single::signal_show_ui();
+                }
+                #[cfg(not(windows))]
+                if opts.console_log {
+                    eprintln!(
+                        "Halcyon 已在运行（数据目录：{}）；如需强制多开请附加 --allow-multi。",
+                        opts.data_dir.display()
+                    );
                 }
                 return 0;
             }
@@ -2085,6 +2366,10 @@ pub fn run_daemon(opts: DaemonOptions) -> i32 {
     let traffic = Arc::new(TrafficMonitor::new(TRAFFIC_HISTORY_CAP, platform::counter_reader()));
     let ui_mgr = UiChildManager::new(opts.exe_path.clone(), opts.data_dir.clone(), cfg.ui_theme.clone());
     let shutdown = ShutdownGate::new();
+    let web_auth = Arc::new(WebAuthManager::new(
+        cfg.web_password_hash.clone(),
+        cfg.web_session_ttl_hours,
+    ));
 
     let state = Arc::new(AppState {
         data_dir: opts.data_dir.clone(),
@@ -2100,6 +2385,8 @@ pub fn run_daemon(opts: DaemonOptions) -> i32 {
         self_service,
         traffic,
         bus: bus.clone(),
+        web_auth: web_auth.clone(),
+        web_listen_active: Mutex::new(None),
         ui_mgr: ui_mgr.clone(),
         shutdown: shutdown.clone(),
         #[cfg(windows)]
@@ -2116,8 +2403,8 @@ pub fn run_daemon(opts: DaemonOptions) -> i32 {
         cfg_lock: Mutex::new(()),
     });
 
-    let handler = Arc::new(ApiHandler { state: state.clone() });
-    let ipc_server = match IpcServer::start(handler, bus.clone(), None) {
+    let handler: Arc<dyn RequestHandler> = Arc::new(ApiHandler { state: state.clone() });
+    let ipc_server = match IpcServer::start(handler.clone(), bus.clone(), None) {
         Ok(s) => s,
         Err(e) => {
             log.error(format!("启动本机 IPC 服务失败：{e}"));
@@ -2144,6 +2431,53 @@ pub fn run_daemon(opts: DaemonOptions) -> i32 {
         ipc_server.stop();
         return 1;
     }
+
+    // Optional LAN Web management panel (requires PBKDF2 password hash; never crashes daemon).
+    let effective_web_listen = opts
+        .web_listen_override
+        .as_deref()
+        .unwrap_or(&cfg.web_listen)
+        .trim()
+        .to_string();
+    let web_server = if !effective_web_listen.is_empty() {
+        match validate_web_listen_addr(&effective_web_listen) {
+            Ok(Some(bind_addr)) => match WebServer::start(
+                bind_addr,
+                handler.clone(),
+                bus.clone(),
+                web_auth.clone(),
+                VERSION.to_string(),
+            ) {
+                Ok(ws) => {
+                    let bound = ws.addr().to_string();
+                    *state.web_listen_active.lock().unwrap() = Some(bound.clone());
+                    log.ok(format!(
+                        "局域网 Web 管理面板已启动：http://{bound}/（仅限可信内网使用）"
+                    ));
+                    Some(ws)
+                }
+                Err(e) => {
+                    if !web_auth.has_password() {
+                        log.warn(format!(
+                            "局域网 Web 管理面板未启动（{effective_web_listen}）：尚未设置管理口令，请先执行 `halcyon web passwd` 设置口令后重启守护进程。"
+                        ));
+                    } else {
+                        log.error(format!(
+                            "启动局域网 Web 管理面板失败（{effective_web_listen}）：{e}"
+                        ));
+                    }
+                    None
+                }
+            },
+            Ok(None) => None,
+            Err(e) => {
+                log.error(format!("web_listen 配置无效（已跳过启动局域网 Web 面板）：{e}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     // Bridge engine status changes to SSE (+ Windows tray + /drcom/chkstatus sync).
     let (sub_id, sub_rx) = engine.subscribe();
@@ -2190,12 +2524,26 @@ pub fn run_daemon(opts: DaemonOptions) -> i32 {
             }
         });
 
-    // OS network/power watcher (Windows, zero polling).
+    // OS network/power & Unix signal watchers (zero polling).
     #[cfg(windows)]
     {
         let eng_net = engine.clone();
         platform::sysmon::start_network_and_power_watcher(move |reason| {
             eng_net.trigger_network_event(&reason);
+        });
+    }
+    {
+        let eng_net = engine.clone();
+        platform::start_linux_net_watcher(move |reason| {
+            eng_net.trigger_network_event(&reason);
+        });
+    }
+    {
+        let sd = shutdown.clone();
+        let log_sig = log.clone();
+        platform::start_unix_signal_watcher(move || {
+            log_sig.info("收到终止信号（SIGINT/SIGTERM），正在优雅退出…");
+            sd.trigger();
         });
     }
 
@@ -2269,6 +2617,9 @@ pub fn run_daemon(opts: DaemonOptions) -> i32 {
     engine.stop();
     engine.unsubscribe(sub_id);
     log.unsubscribe(log_sub_id);
+    if let Some(ws) = web_server {
+        ws.stop();
+    }
     ipc_server.stop();
     IpcInfo::remove_if_owned(&opts.data_dir, &ipc_info.token);
     if let Some(h) = eng_handle {
@@ -2538,6 +2889,10 @@ mod tests {
         let traffic = Arc::new(TrafficMonitor::new(TRAFFIC_HISTORY_CAP, platform::counter_reader()));
         let ui_mgr = UiChildManager::new(PathBuf::from("Halcyon.exe"), dir.clone(), "light".into());
         let shutdown = ShutdownGate::new();
+        let web_auth = Arc::new(WebAuthManager::new(
+            cfg_copy.web_password_hash.clone(),
+            cfg_copy.web_session_ttl_hours,
+        ));
 
         let state = Arc::new(AppState {
             data_dir: dir.clone(),
@@ -2553,6 +2908,8 @@ mod tests {
             self_service,
             traffic,
             bus,
+            web_auth,
+            web_listen_active: Mutex::new(None),
             ui_mgr,
             shutdown,
             #[cfg(windows)]
@@ -2582,7 +2939,16 @@ mod tests {
             } else {
                 serde_json::to_vec(&body).unwrap()
             },
+            is_remote_web: false,
+            peer_ip: None,
         }
+    }
+
+    fn make_remote_req(method: &str, path: &str, body: Value) -> HttpRequest {
+        let mut req = make_req(method, path, body);
+        req.is_remote_web = true;
+        req.peer_ip = Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 88)));
+        req
     }
 
     #[test]
@@ -2937,5 +3303,288 @@ mod tests {
         assert_eq!(rbody["meta"]["external_count"], 0);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_and_bootstrap_never_leak_web_password_hash() {
+        let hash = halcyon_core::webauth::hash_password_with_iterations("MyRouter#2026", 10_000)
+            .unwrap();
+        let cfg = Config {
+            web_listen: "0.0.0.0:17890".into(),
+            web_password_hash: hash.clone(),
+            ..Default::default()
+        };
+        let (dir, handler) = make_test_handler("user", cfg);
+        let (sse_id, sse_rx) = handler.state.bus.subscribe();
+
+        let cfg_resp = handler.handle(&make_req("GET", "/api/config", json!({})));
+        assert_eq!(cfg_resp.status, 200);
+        let cfg_text = String::from_utf8_lossy(&cfg_resp.body);
+        assert!(!cfg_text.contains(&hash));
+        assert!(!cfg_text.contains("pbkdf2-sha256"));
+
+        let boot_resp = handler.handle(&make_remote_req("GET", "/api/bootstrap", json!({})));
+        assert_eq!(boot_resp.status, 200);
+        let boot_text = String::from_utf8_lossy(&boot_resp.body);
+        assert!(!boot_text.contains(&hash));
+        assert!(!boot_text.contains("pbkdf2-sha256"));
+        let boot_json: Value = serde_json::from_slice(&boot_resp.body).unwrap();
+        assert_eq!(boot_json["web_panel"], Value::Bool(true));
+        assert_eq!(boot_json["web_password_set"], Value::Bool(true));
+        assert_eq!(boot_json["web_listen"], Value::String("0.0.0.0:17890".into()));
+        assert_eq!(boot_json["hooks_allowed"], Value::Bool(false));
+
+        let post_resp = handler.handle(&make_remote_req(
+            "POST",
+            "/api/config",
+            json!({ "interval_seconds": 90 }),
+        ));
+        assert_eq!(post_resp.status, 200);
+        let post_text = String::from_utf8_lossy(&post_resp.body);
+        assert!(!post_text.contains(&hash));
+        assert!(!post_text.contains("pbkdf2-sha256"));
+
+        let sse_msg = sse_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(sse_msg.event, "config");
+        assert!(!sse_msg.data.contains(&hash));
+        assert!(!sse_msg.data.contains("pbkdf2-sha256"));
+        handler.state.bus.unsubscribe(sse_id);
+
+        assert_eq!(handler.state.engine.config().web_password_hash, hash);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_web_blocks_dangerous_endpoints_and_hook_mutations() {
+        let init_cfg = Config {
+            hook_on_login: "/opt/local-login.sh".into(),
+            hook_on_offline: "/opt/local-offline.sh".into(),
+            hook_timeout_sec: 20,
+            web_listen: "192.168.1.1:17890".into(),
+            ..Default::default()
+        };
+        let (dir, handler) = make_test_handler("user", init_cfg);
+
+        for (path, body) in [
+            ("/api/hooks/test", json!({ "event": "login", "path": "/bin/sh" })),
+            ("/api/quit", json!({})),
+            ("/api/open-ui", json!({})),
+            ("/api/open-url", json!({ "url": "https://example.com" })),
+            ("/api/autostart", json!({ "enabled": true })),
+            ("/api/service/install", json!({})),
+            ("/api/service/uninstall", json!({})),
+            ("/api/update/install", json!({})),
+            ("/api/migrate", json!({ "from_dir": "/tmp" })),
+        ] {
+            let resp = handler.handle(&make_remote_req("POST", path, body));
+            assert_eq!(resp.status, 403, "expected 403 on remote POST {path}");
+        }
+
+        // Remote /api/diag/export?save=1 (GET & POST) must be blocked with 403 and write no files
+        for method in ["GET", "POST"] {
+            let mut diag_save = make_remote_req(method, "/api/diag/export", json!({}));
+            diag_save.query.insert("save".into(), "1".into());
+            let resp = handler.handle(&diag_save);
+            assert_eq!(resp.status, 403, "expected 403 on remote {method} /api/diag/export?save=1");
+        }
+        let mut diag_save_true = make_remote_req("GET", "/api/diag/export", json!({}));
+        diag_save_true.query.insert("save".into(), "true".into());
+        assert_eq!(handler.handle(&diag_save_true).status, 403);
+        let written_diags = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("diag-"))
+            .count();
+        assert_eq!(written_diags, 0);
+
+        // Hook mutation via POST /api/config must be rejected with 403
+        let hook_mut = handler.handle(&make_remote_req(
+            "POST",
+            "/api/config",
+            json!({ "hook_on_login": "/tmp/evil.sh" }),
+        ));
+        assert_eq!(hook_mut.status, 403);
+
+        let timeout_mut = handler.handle(&make_remote_req(
+            "POST",
+            "/api/config",
+            json!({ "hook_timeout_sec": 99 }),
+        ));
+        assert_eq!(timeout_mut.status, 403);
+
+        let listen_mut = handler.handle(&make_remote_req(
+            "POST",
+            "/api/config",
+            json!({ "web_listen": "0.0.0.0:9999" }),
+        ));
+        assert_eq!(listen_mut.status, 403);
+
+        // Verify original hooks & web_listen remain untouched
+        let cfg = handler.state.engine.config();
+        assert_eq!(cfg.hook_on_login, "/opt/local-login.sh");
+        assert_eq!(cfg.hook_on_offline, "/opt/local-offline.sh");
+        assert_eq!(cfg.hook_timeout_sec, 20);
+        assert_eq!(cfg.web_listen, "192.168.1.1:17890");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_reset_defaults_preserves_web_password_hash_and_web_listen() {
+        let hash = halcyon_core::webauth::hash_password_with_iterations("KeepMeSafe#1", 10_000)
+            .unwrap();
+        let init_cfg = Config {
+            interval_seconds: 180,
+            hook_on_login: "/opt/local.sh".into(),
+            web_listen: "0.0.0.0:17890".into(),
+            web_password_hash: hash.clone(),
+            ..Default::default()
+        };
+        let (dir, handler) = make_test_handler("user", init_cfg);
+
+        // Remote reset_defaults preserves password hash, web_listen, AND local hooks
+        let r_remote = handler.handle(&make_remote_req(
+            "POST",
+            "/api/config",
+            json!({ "reset_defaults": true }),
+        ));
+        assert_eq!(r_remote.status, 200);
+        let c1 = handler.state.engine.config();
+        assert_eq!(c1.interval_seconds, 60);
+        assert_eq!(c1.web_password_hash, hash);
+        assert_eq!(c1.web_listen, "0.0.0.0:17890");
+        assert_eq!(c1.hook_on_login, "/opt/local.sh");
+
+        // Local reset_defaults also preserves password hash & web_listen
+        let r_local = handler.handle(&make_req(
+            "POST",
+            "/api/config",
+            json!({ "reset_defaults": true }),
+        ));
+        assert_eq!(r_local.status, 200);
+        let c2 = handler.state.engine.config();
+        assert_eq!(c2.web_password_hash, hash);
+        assert_eq!(c2.web_listen, "0.0.0.0:17890");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auth_passwd_and_revoke_all_lifecycle() {
+        let init_hash =
+            halcyon_core::webauth::hash_password_with_iterations("InitialPass#1", 10_000).unwrap();
+        let cfg = Config {
+            web_listen: "127.0.0.1:17890".into(),
+            web_password_hash: init_hash,
+            web_session_ttl_hours: 12,
+            ..Default::default()
+        };
+        let (dir, handler) = make_test_handler("user", cfg);
+        *handler.state.web_listen_active.lock().unwrap() = Some("127.0.0.1:17890".into());
+
+        let (old_sid, _) = handler.state.web_auth.create_session_now(None);
+        assert!(handler.state.web_auth.verify_session(&old_sid));
+
+        // GET /api/web reports active session and listen addr
+        let web_resp = handler.handle(&make_req("GET", "/api/web", json!({})));
+        assert_eq!(web_resp.status, 200);
+        let web_json: Value = serde_json::from_slice(&web_resp.body).unwrap();
+        assert_eq!(web_json["web_password_set"], Value::Bool(true));
+        assert_eq!(web_json["active_sessions"], json!(1));
+        assert_eq!(web_json["active_listen"], json!("127.0.0.1:17890"));
+
+        // Remote passwd without current_password -> 400
+        let missing_cur = handler.handle(&make_remote_req(
+            "POST",
+            "/api/auth/passwd",
+            json!({ "new_password": "NewStrongPass#2" }),
+        ));
+        assert_eq!(missing_cur.status, 400);
+
+        // Remote passwd with wrong current_password -> 403
+        let wrong_cur = handler.handle(&make_remote_req(
+            "POST",
+            "/api/auth/passwd",
+            json!({ "current_password": "WrongPassword!", "new_password": "NewStrongPass#2" }),
+        ));
+        assert_eq!(wrong_cur.status, 403);
+        assert!(handler.state.web_auth.verify_session(&old_sid));
+
+        // Remote passwd with valid current_password -> 200, revokes old session, issues new cookie
+        let ok_remote = handler.handle(&make_remote_req(
+            "POST",
+            "/api/auth/passwd",
+            json!({ "current_password": "InitialPass#1", "new_password": "NewStrongPass#2" }),
+        ));
+        assert_eq!(ok_remote.status, 200);
+        assert!(!handler.state.web_auth.verify_session(&old_sid));
+        assert!(handler.state.web_auth.verify_current_password("NewStrongPass#2"));
+        assert!(!handler.state.web_auth.verify_current_password("InitialPass#1"));
+        let cookie_hdr = ok_remote
+            .extra_headers
+            .iter()
+            .find(|(k, _)| *k == "Set-Cookie")
+            .map(|(_, v)| v.as_str())
+            .expect("Set-Cookie header expected");
+        let new_sid = halcyon_core::webauth::parse_cookie_value(
+            cookie_hdr,
+            halcyon_core::webauth::SESSION_COOKIE_NAME,
+        )
+        .expect("session cookie value");
+        assert!(handler.state.web_auth.verify_session(new_sid));
+
+        // Verify persisted hash on disk matches new password
+        let (disk_cfg, disk_err) = Config::load_read_only(&dir.join("config.json"));
+        assert!(disk_err.is_none());
+        assert!(halcyon_core::webauth::verify_password(
+            "NewStrongPass#2",
+            &disk_cfg.web_password_hash
+        ));
+
+        // Local IPC revoke-all kicks active session
+        let rev_resp = handler.handle(&make_req("POST", "/api/auth/revoke-all", json!({})));
+        assert_eq!(rev_resp.status, 200);
+        assert!(!handler.state.web_auth.verify_session(new_sid));
+        assert_eq!(handler.state.web_auth.active_session_count(), 0);
+
+        // Local IPC passwd reset without current_password succeeds
+        let ok_local = handler.handle(&make_req(
+            "POST",
+            "/api/auth/passwd",
+            json!({ "new_password": "CliResetPass#3" }),
+        ));
+        assert_eq!(ok_local.status, 200);
+        assert!(handler.state.web_auth.verify_current_password("CliResetPass#3"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unix_system_bin_dir_fallback_logic() {
+        assert!(is_unix_system_bin_dir(Path::new("/usr/bin")));
+        assert!(is_unix_system_bin_dir(Path::new("/usr/local/bin")));
+        assert!(is_unix_system_bin_dir(Path::new("/sbin")));
+        assert!(!is_unix_system_bin_dir(Path::new("/opt/halcyon")));
+
+        assert_eq!(
+            resolve_unix_data_dir_fallback(true, Some(OsStr::new("/home/u/.config")), Some(OsStr::new("/home/u"))),
+            PathBuf::from("/etc/halcyon")
+        );
+        assert_eq!(
+            resolve_unix_data_dir_fallback(false, Some(OsStr::new("/home/u/.xdg")), Some(OsStr::new("/home/u"))),
+            PathBuf::from("/home/u/.xdg").join("halcyon")
+        );
+        assert_eq!(
+            resolve_unix_data_dir_fallback(false, None, Some(OsStr::new("/home/u"))),
+            PathBuf::from("/home/u").join(".config").join("halcyon")
+        );
+        assert_eq!(
+            resolve_unix_data_dir_fallback(false, None, Some(OsStr::new("/root"))),
+            PathBuf::from("/etc/halcyon")
+        );
+        assert_eq!(
+            resolve_unix_data_dir_fallback(false, None, None),
+            PathBuf::from("/etc/halcyon")
+        );
     }
 }

@@ -53,6 +53,10 @@ pub struct RedactedConfig {
     pub device_limit_policy: String,
     pub has_hook_on_login: bool,
     pub has_hook_on_offline: bool,
+    #[serde(default)]
+    pub web_panel_enabled: bool,
+    #[serde(default)]
+    pub web_password_set: bool,
     pub ui_theme: String,
 }
 
@@ -145,6 +149,12 @@ pub fn build_bundle(
     }
     if !cfg.hook_on_offline.trim().is_empty() {
         secrets.push(cfg.hook_on_offline.trim().to_string());
+    }
+    if !cfg.web_password_hash.trim().is_empty() {
+        secrets.push(cfg.web_password_hash.trim().to_string());
+    }
+    if !cfg.web_listen.trim().is_empty() {
+        secrets.push(cfg.web_listen.trim().to_string());
     }
     for w in &cfg.quiet_windows {
         let wn = w.name.trim();
@@ -438,6 +448,8 @@ pub fn build_bundle(
             device_limit_policy: cfg.device_limit_policy.clone(),
             has_hook_on_login: !cfg.hook_on_login.trim().is_empty(),
             has_hook_on_offline: !cfg.hook_on_offline.trim().is_empty(),
+            web_panel_enabled: !cfg.web_listen.trim().is_empty(),
+            web_password_set: crate::webauth::is_valid_password_hash(&cfg.web_password_hash),
             ui_theme: cfg.ui_theme.clone(),
         },
         presets: PresetDiagSummary {

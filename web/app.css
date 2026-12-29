@@ -1303,6 +1303,32 @@ select.inp {
   word-break: break-word;
 }
 
+/* LAN Web panel mode */
+.web-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+.web-badge {
+  background: var(--accent-soft);
+  color: var(--accent);
+  margin-right: 4px;
+}
+.web-act {
+  font-size: 0.84rem;
+  padding: 3px 7px;
+}
+.web-panel-card {
+  margin-bottom: 12px;
+}
+.web-pwd-form .ed-field label {
+  cursor: pointer;
+}
+.web-pwd-form .preset-msg {
+  margin-top: 0;
+}
+
 @media (max-width: 740px) {
   .profile-status-row { flex-wrap: wrap; row-gap: 7px; }
   .profile-status-row .who { flex: 1 1 160px; }
@@ -1317,4 +1343,6 @@ select.inp {
   .sidebar { width: 152px; }
   .row.stack-sm { flex-wrap: wrap; }
   .ed-grid { grid-template-columns: 1fr; }
+  .web-badge { display: none; }
+  .web-act { padding: 3px 5px; font-size: 0.82rem; }
 }

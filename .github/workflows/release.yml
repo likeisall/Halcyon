@@ -78,40 +78,114 @@ jobs:
             dist/SHA256SUMS.txt
 
   build-linux:
-    name: Build Linux Headless (linux-x64.tar.gz)
+    name: Build Linux Static musl (${{ matrix.arch }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            arch: x64
+            use_zig: false
+            run_checks: true
+          - target: aarch64-unknown-linux-musl
+            arch: arm64
+            use_zig: true
+            run_checks: false
+          - target: armv7-unknown-linux-musleabihf
+            arch: armv7
+            use_zig: true
+            run_checks: false
 
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Setup Rust
+      - name: Setup Rust (${{ matrix.target }})
         uses: dtolnay/rust-toolchain@stable
         with:
+          targets: ${{ matrix.target }}
           components: clippy
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-${{ matrix.target }}
 
       - name: Clippy & test
+        if: matrix.run_checks
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
 
-      - name: Build & package headless binary
+      - name: Install musl-tools (x86_64 static musl)
+        if: ${{ !matrix.use_zig }}
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Setup Zig (cross musl)
+        if: matrix.use_zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: '0.13.0'
+
+      - name: Install cargo-zigbuild (cross musl)
+        if: matrix.use_zig
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+
+      - name: Build static musl binary (${{ matrix.target }})
+        run: |
+          if [ "${{ matrix.use_zig }}" = "true" ]; then
+            cargo zigbuild --release --target "${{ matrix.target }}" --bin halcyon
+          else
+            CC_x86_64_unknown_linux_musl=musl-gcc \
+            CFLAGS_x86_64_unknown_linux_musl="-fcf-protection=none" \
+            cargo build --release --target "${{ matrix.target }}" --bin halcyon
+          fi
+
+      - name: Verify static linkage & smoke test
+        run: |
+          BIN="target/${{ matrix.target }}/release/halcyon"
+          FILE_OUT=$(file "$BIN")
+          echo "$FILE_OUT"
+          echo "$FILE_OUT" | grep -Eq 'statically linked|static-pie linked'
+          if readelf -l "$BIN" | grep -q 'INTERP'; then
+            echo "ERROR: $BIN is dynamically linked (PT_INTERP found)"
+            exit 1
+          fi
+          if [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ]; then
+            "$BIN" version --json
+          fi
+
+      - name: Package Linux release tarball (${{ matrix.arch }})
         run: |
           VERSION=$(python3 -c 'import pathlib,re; print(re.search(r"(?m)^\s*version\s*=\s*\"([^\"]+)\"", pathlib.Path("Cargo.toml").read_text()).group(1))')
-          cargo build --release --bin halcyon
-          ./target/release/halcyon version --json
-          mkdir -p dist-linux
-          tar -C target/release -czf "dist-linux/halcyon-${VERSION}-linux-x64.tar.gz" halcyon
+          rm -rf stage-linux dist-linux
+          mkdir -p stage-linux/deploy dist-linux
+          cp "target/${{ matrix.target }}/release/halcyon" stage-linux/halcyon
+          chmod 755 stage-linux/halcyon
+          cp LICENSE stage-linux/LICENSE
+          chmod 644 stage-linux/LICENSE
+          cp deploy/linux/halcyon.service stage-linux/deploy/halcyon.service
+          chmod 644 stage-linux/deploy/halcyon.service
+          cp deploy/linux/halcyon.init stage-linux/deploy/halcyon.init
+          chmod 755 stage-linux/deploy/halcyon.init
+          cp deploy/linux/install-linux.sh stage-linux/deploy/install-linux.sh
+          chmod 755 stage-linux/deploy/install-linux.sh
+          cp deploy/linux/install-openwrt.sh stage-linux/deploy/install-openwrt.sh
+          chmod 755 stage-linux/deploy/install-openwrt.sh
+          TARBALL="dist-linux/halcyon-${VERSION}-linux-${{ matrix.arch }}.tar.gz"
+          tar -C stage-linux -czf "$TARBALL" halcyon LICENSE deploy
+          tar -tzvf "$TARBALL"
           ls -lh dist-linux/
 
-      - name: Upload Linux release artifact
+      - name: Upload Linux release artifact (${{ matrix.arch }})
         uses: actions/upload-artifact@v7
         with:
-          name: release-linux
-          path: dist-linux/halcyon-*-linux-x64.tar.gz
+          name: release-linux-${{ matrix.arch }}
+          if-no-files-found: error
+          path: dist-linux/halcyon-*-linux-${{ matrix.arch }}.tar.gz
 
   publish:
     name: Publish GitHub Release & Package Manifests
@@ -131,10 +205,22 @@ jobs:
           name: release-windows
           path: release-out
 
-      - name: Download Linux artifact
+      - name: Download Linux x64 artifact
         uses: actions/download-artifact@v8
         with:
-          name: release-linux
+          name: release-linux-x64
+          path: release-out
+
+      - name: Download Linux arm64 artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: release-linux-arm64
+          path: release-out
+
+      - name: Download Linux armv7 artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: release-linux-armv7
           path: release-out
 
       - name: Merge unified SHA256SUMS.txt
@@ -143,7 +229,10 @@ jobs:
           mv SHA256SUMS.txt SHA256SUMS.win.txt
           {
             grep -E 'Halcyon-.*-win-x64-(setup\.exe|portable\.zip)$' SHA256SUMS.win.txt
-            sha256sum halcyon-*-linux-x64.tar.gz
+            sha256sum \
+              halcyon-*-linux-x64.tar.gz \
+              halcyon-*-linux-arm64.tar.gz \
+              halcyon-*-linux-armv7.tar.gz
             grep -E 'Halcyon/' SHA256SUMS.win.txt
           } > SHA256SUMS.txt
           rm -f SHA256SUMS.win.txt
@@ -188,6 +277,8 @@ jobs:
             release-out/Halcyon-*-win-x64-setup.exe
             release-out/Halcyon-*-win-x64-portable.zip
             release-out/halcyon-*-linux-x64.tar.gz
+            release-out/halcyon-*-linux-arm64.tar.gz
+            release-out/halcyon-*-linux-armv7.tar.gz
             release-out/Halcyon-*-winget-manifests.zip
             release-out/SHA256SUMS.txt
           )

@@ -3781,3 +3781,477 @@ fn blind_review_p2_security_and_edge_regressions() {
     }
 }
 
+fn raw_http_exchange(addr: std::net::SocketAddr, request: &str) -> (u16, String, String) {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    stream.flush().unwrap();
+
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    (status, head.to_string(), body.to_string())
+}
+
+fn extract_set_cookie_sid(head: &str) -> Option<String> {
+    for line in head.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("set-cookie") {
+                if let Some(sid) = halcyon_core::webauth::parse_cookie_value(
+                    v,
+                    halcyon_core::webauth::SESSION_COOKIE_NAME,
+                ) {
+                    return Some(sid.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn open_web_sse(
+    addr: std::net::SocketAddr,
+    sid: &str,
+) -> (std::io::BufReader<std::net::TcpStream>, String) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpStream;
+
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    stream.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+    let req = format!(
+        "GET /api/events HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: {}={sid}\r\n\r\n",
+        addr.port(),
+        halcyon_core::webauth::SESSION_COOKIE_NAME
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    stream.flush().unwrap();
+
+    let mut reader = BufReader::new(stream);
+    let mut header_block = String::new();
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).unwrap();
+        assert!(n > 0, "unexpected EOF while reading SSE response headers");
+        header_block.push_str(&line);
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+    }
+    (reader, header_block)
+}
+
+#[test]
+fn web_server_auth_csrf_rate_limit_sse_revocation_and_caps() {
+    use halcyon_core::ipc::WebServer;
+    use halcyon_core::webauth::{
+        hash_password_with_iterations, WebAuthManager, SESSION_COOKIE_NAME,
+    };
+    use std::io::BufRead;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    struct RemoteEchoHandler;
+    impl RequestHandler for RemoteEchoHandler {
+        fn handle(&self, req: &HttpRequest) -> HttpResponse {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/api/status") => HttpResponse::ok_json(&serde_json::json!({
+                    "ok": true,
+                    "is_remote_web": req.is_remote_web,
+                })),
+                ("POST", "/api/echo") => {
+                    let v: serde_json::Value = req.body_json().unwrap();
+                    HttpResponse::ok_json(&v)
+                }
+                _ => HttpResponse::err_json(404, "not found"),
+            }
+        }
+    }
+
+    let bus = Arc::new(EventBus::new());
+    let bind_lo = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+
+    // 1. Refuses to start without a configured password hash.
+    let unconfigured = Arc::new(WebAuthManager::new(String::new(), 24));
+    let start_err = WebServer::start(
+        bind_lo,
+        Arc::new(RemoteEchoHandler),
+        bus.clone(),
+        unconfigured,
+        "3.2.0".into(),
+    )
+    .err()
+    .expect("WebServer must reject empty password hash");
+    assert_eq!(start_err.kind(), std::io::ErrorKind::PermissionDenied);
+
+    // 2. Start configured WebServer.
+    let initial_hash = hash_password_with_iterations("Admin#2026!", 10_000).unwrap();
+    let auth = Arc::new(WebAuthManager::new(initial_hash, 24));
+    let srv = WebServer::start(
+        bind_lo,
+        Arc::new(RemoteEchoHandler),
+        bus.clone(),
+        auth,
+        "3.2.0".into(),
+    )
+    .unwrap();
+    let addr = srv.addr();
+    let host = format!("127.0.0.1:{}", addr.port());
+
+    // 3. Unauthenticated gating: `/` -> 302 `/login`, `/login` -> 200 HTML, API/SSE -> 401.
+    let (st, head, _) = raw_http_exchange(addr, &format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n"));
+    assert_eq!(st, 302);
+    assert!(head.contains("Location: /login"));
+
+    let (st, _, body) =
+        raw_http_exchange(addr, &format!("GET /login HTTP/1.1\r\nHost: {host}\r\n\r\n"));
+    assert_eq!(st, 200);
+    assert!(body.contains("/api/auth/login"));
+
+    let (st, _, body) = raw_http_exchange(
+        addr,
+        &format!("GET /api/auth/status HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+    );
+    assert_eq!(st, 200);
+    assert!(body.contains("\"authenticated\":false"));
+
+    let (st, _, _) = raw_http_exchange(
+        addr,
+        &format!("GET /api/status HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+    );
+    assert_eq!(st, 401);
+
+    let (st, _, _) = raw_http_exchange(
+        addr,
+        &format!("GET /api/events HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+    );
+    assert_eq!(st, 401);
+
+    // 4. CSRF rejection on login (missing header, wrong Origin, null Origin, smuggled Host userinfo/path).
+    let login_body = r#"{"password":"Admin#2026!"}"#;
+    let (st, _, _) = raw_http_exchange(
+        addr,
+        &format!(
+            "POST /api/auth/login HTTP/1.1\r\nHost: {host}\r\nContent-Length: {}\r\n\r\n{login_body}",
+            login_body.len()
+        ),
+    );
+    assert_eq!(st, 403, "missing X-Requested-With must be rejected");
+
+    for (hdr_host, hdr_origin, desc) in [
+        (host.as_str(), "http://evil.example", "mismatched origin"),
+        (host.as_str(), "null", "null origin"),
+        (&format!("evil.com@{host}"), &format!("http://{host}"), "smuggled Host userinfo"),
+        (&format!("{host}/extra"), &format!("http://{host}"), "smuggled Host path"),
+        (&format!("{host}?q=1"), &format!("http://{host}"), "smuggled Host query"),
+    ] {
+        let (st, _, _) = raw_http_exchange(
+            addr,
+            &format!(
+                "POST /api/auth/login HTTP/1.1\r\nHost: {hdr_host}\r\nOrigin: {hdr_origin}\r\nX-Requested-With: halcyon-web\r\nContent-Length: {}\r\n\r\n{login_body}",
+                login_body.len()
+            ),
+        );
+        assert_eq!(st, 403, "CSRF must reject {desc}");
+    }
+
+    // 5. Valid login sets HttpOnly SameSite=Strict cookie; cookie auth succeeds.
+    let (st, head, _) = raw_http_exchange(
+        addr,
+        &format!(
+            "POST /api/auth/login HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nX-Requested-With: halcyon-web\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{login_body}",
+            login_body.len()
+        ),
+    );
+    assert_eq!(st, 200);
+    assert!(head.contains("HttpOnly; SameSite=Strict; Path=/"));
+    let sid1 = extract_set_cookie_sid(&head).expect("session cookie must be set");
+
+    let (st, _, body) = raw_http_exchange(
+        addr,
+        &format!("GET /api/status HTTP/1.1\r\nHost: {host}\r\nCookie: {SESSION_COOKIE_NAME}={sid1}\r\n\r\n"),
+    );
+    assert_eq!(st, 200);
+    assert!(body.contains("\"is_remote_web\":true"));
+
+    // Authenticated mutating API still enforces CSRF.
+    let echo_body = r#"{"msg":"hi"}"#;
+    let (st, _, _) = raw_http_exchange(
+        addr,
+        &format!(
+            "POST /api/echo HTTP/1.1\r\nHost: {host}\r\nCookie: {SESSION_COOKIE_NAME}={sid1}\r\nContent-Length: {}\r\n\r\n{echo_body}",
+            echo_body.len()
+        ),
+    );
+    assert_eq!(st, 403);
+    let (st, _, body) = raw_http_exchange(
+        addr,
+        &format!(
+            "POST /api/echo HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nX-Requested-With: halcyon-web\r\nCookie: {SESSION_COOKIE_NAME}={sid1}\r\nContent-Length: {}\r\n\r\n{echo_body}",
+            echo_body.len()
+        ),
+    );
+    assert_eq!(st, 200);
+    assert!(body.contains("\"hi\""));
+
+    // 6. Fresh login revokes pre-existing `cookie_sid`.
+    let (st, head, _) = raw_http_exchange(
+        addr,
+        &format!(
+            "POST /api/auth/login HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nX-Requested-With: halcyon-web\r\nCookie: {SESSION_COOKIE_NAME}={sid1}\r\nContent-Length: {}\r\n\r\n{login_body}",
+            login_body.len()
+        ),
+    );
+    assert_eq!(st, 200);
+    let sid2 = extract_set_cookie_sid(&head).expect("new session cookie must be set");
+    assert_ne!(sid1, sid2);
+    let (st, _, _) = raw_http_exchange(
+        addr,
+        &format!("GET /api/status HTTP/1.1\r\nHost: {host}\r\nCookie: {SESSION_COOKIE_NAME}={sid1}\r\n\r\n"),
+    );
+    assert_eq!(st, 401, "pre-existing sid must be revoked on fresh login");
+    let (st, _, _) = raw_http_exchange(
+        addr,
+        &format!("GET /api/status HTTP/1.1\r\nHost: {host}\r\nCookie: {SESSION_COOKIE_NAME}={sid2}\r\n\r\n"),
+    );
+    assert_eq!(st, 200);
+
+    // 7. SSE live disconnect on logout (and no post-logout events leaked).
+    let (mut sse_reader, sse_head) = open_web_sse(addr, &sid2);
+    assert!(sse_head.starts_with("HTTP/1.1 200 OK"));
+    let mut line = String::new();
+    sse_reader.read_line(&mut line).unwrap();
+    assert!(line.contains(": connected"));
+    line.clear();
+    sse_reader.read_line(&mut line).unwrap(); // blank separator
+
+    bus.publish("status", r#"{"phase":"before_logout"}"#.to_string());
+    let mut ev_buf = String::new();
+    for _ in 0..3 {
+        line.clear();
+        sse_reader.read_line(&mut line).unwrap();
+        ev_buf.push_str(&line);
+        if line == "\n" {
+            break;
+        }
+    }
+    assert!(ev_buf.contains("before_logout"), "expected SSE event, got: {ev_buf}");
+
+    let (st, _, _) = raw_http_exchange(
+        addr,
+        &format!(
+            "POST /api/auth/logout HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nX-Requested-With: halcyon-web\r\nCookie: {SESSION_COOKIE_NAME}={sid2}\r\nContent-Length: 0\r\n\r\n"
+        ),
+    );
+    assert_eq!(st, 200);
+    std::thread::sleep(Duration::from_millis(60));
+    bus.publish("status", r#"{"phase":"after_logout"}"#.to_string());
+
+    let mut rest = String::new();
+    loop {
+        line.clear();
+        let n = sse_reader.read_line(&mut line).unwrap();
+        if n == 0 {
+            break;
+        }
+        rest.push_str(&line);
+    }
+    assert!(
+        !rest.contains("after_logout"),
+        "revoked SSE stream must close without delivering post-logout event: {rest}"
+    );
+
+    // 8. SSE live disconnect on password change (`update_password_hash(..., true)`).
+    let (st, head, _) = raw_http_exchange(
+        addr,
+        &format!(
+            "POST /api/auth/login HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nX-Requested-With: halcyon-web\r\nContent-Length: {}\r\n\r\n{login_body}",
+            login_body.len()
+        ),
+    );
+    assert_eq!(st, 200);
+    let sid3 = extract_set_cookie_sid(&head).unwrap();
+    let (mut sse_pw_reader, _) = open_web_sse(addr, &sid3);
+    line.clear();
+    sse_pw_reader.read_line(&mut line).unwrap();
+    assert!(line.contains(": connected"));
+
+    let rotated_hash = hash_password_with_iterations("Rotated#2026!", 10_000).unwrap();
+    srv.auth().update_password_hash(rotated_hash, true);
+    std::thread::sleep(Duration::from_millis(60));
+    bus.publish("log", r#"{"phase":"after_passwd"}"#.to_string());
+
+    let mut rest_pw = String::new();
+    loop {
+        line.clear();
+        let n = sse_pw_reader.read_line(&mut line).unwrap();
+        if n == 0 {
+            break;
+        }
+        rest_pw.push_str(&line);
+    }
+    assert!(
+        !rest_pw.contains("after_passwd"),
+        "SSE stream must close on password change: {rest_pw}"
+    );
+
+    // 9. Bounded concurrent SSE cap (8) prevents open tabs from starving HTTP API calls.
+    let rotated_login = r#"{"password":"Rotated#2026!"}"#;
+    let (st, head, _) = raw_http_exchange(
+        addr,
+        &format!(
+            "POST /api/auth/login HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nX-Requested-With: halcyon-web\r\nContent-Length: {}\r\n\r\n{rotated_login}",
+            rotated_login.len()
+        ),
+    );
+    assert_eq!(st, 200);
+    let sid4 = extract_set_cookie_sid(&head).unwrap();
+
+    let mut open_streams = Vec::new();
+    for _ in 0..8 {
+        let (mut rdr, h) = open_web_sse(addr, &sid4);
+        assert!(h.starts_with("HTTP/1.1 200 OK"));
+        let mut l = String::new();
+        rdr.read_line(&mut l).unwrap();
+        assert!(l.contains(": connected"));
+        open_streams.push(rdr);
+    }
+    // 9th SSE stream is capped with 503.
+    let (st, _, _) = raw_http_exchange(
+        addr,
+        &format!("GET /api/events HTTP/1.1\r\nHost: {host}\r\nCookie: {SESSION_COOKIE_NAME}={sid4}\r\n\r\n"),
+    );
+    assert_eq!(st, 503, "9th concurrent SSE stream must return 503");
+
+    // Normal HTTP API call still succeeds while all 8 SSE streams are open!
+    let (st, _, _) = raw_http_exchange(
+        addr,
+        &format!("GET /api/status HTTP/1.1\r\nHost: {host}\r\nCookie: {SESSION_COOKIE_NAME}={sid4}\r\n\r\n"),
+    );
+    assert_eq!(st, 200, "HTTP API must remain responsive while SSE cap is saturated");
+
+    srv.auth().revoke_all_sessions();
+    drop(open_streams);
+
+    // 10. Rate limit returns HTTP 429 with Retry-After after 5 failed logins.
+    let bad_login = r#"{"password":"WrongPassword!"}"#;
+    for _ in 0..4 {
+        let (st, _, _) = raw_http_exchange(
+            addr,
+            &format!(
+                "POST /api/auth/login HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nX-Requested-With: halcyon-web\r\nContent-Length: {}\r\n\r\n{bad_login}",
+                bad_login.len()
+            ),
+        );
+        assert_eq!(st, 401);
+    }
+    let (st, head, _) = raw_http_exchange(
+        addr,
+        &format!(
+            "POST /api/auth/login HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nX-Requested-With: halcyon-web\r\nContent-Length: {}\r\n\r\n{bad_login}",
+            bad_login.len()
+        ),
+    );
+    assert_eq!(st, 429);
+    assert!(
+        head.to_ascii_lowercase().contains("retry-after:"),
+        "429 response must include Retry-After header: {head}"
+    );
+
+    srv.stop();
+}
+
+#[test]
+fn web_server_wildcard_bind_stop_wakeup() {
+    use halcyon_core::ipc::WebServer;
+    use halcyon_core::webauth::{hash_password_with_iterations, WebAuthManager};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+
+    struct DummyHandler;
+    impl RequestHandler for DummyHandler {
+        fn handle(&self, _req: &HttpRequest) -> HttpResponse {
+            HttpResponse::ok_json(&serde_json::json!({"ok": true}))
+        }
+    }
+
+    let hash = hash_password_with_iterations("Wildcard#2026!", 10_000).unwrap();
+    let auth = Arc::new(WebAuthManager::new(hash, 24));
+    let bus = Arc::new(EventBus::new());
+    let srv = WebServer::start(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        Arc::new(DummyHandler),
+        bus,
+        auth,
+        "3.2.0".into(),
+    )
+    .unwrap();
+    let port = srv.addr().port();
+    assert!(srv.addr().ip().is_unspecified());
+
+    let lo_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let (st, _, _) = raw_http_exchange(
+        lo_addr,
+        &format!("GET /api/auth/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+    );
+    assert_eq!(st, 200);
+
+    srv.stop();
+
+    // Confirm accept loop exited promptly via 0.0.0.0 -> 127.0.0.1 wake-up.
+    let mut closed = false;
+    for _ in 0..40 {
+        if TcpStream::connect_timeout(&lo_addr, Duration::from_millis(50)).is_err() {
+            closed = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(closed, "WebServer bound to 0.0.0.0 did not stop promptly");
+}
+
+#[test]
+fn sanitize_secrets_covers_current_password_and_literal_pbkdf2_mask() {
+    use halcyon_core::util::sanitize_secrets;
+
+    let sample = r#"{"current_password":"curSecret1","new_password":"newSecret2","web_password_hash":"pbkdf2-sha256$100000$0011223344556677$aabbccdd"} current_password=curForm1&web_password=webForm2 pbkdf2-sha256$100000$abcd$ef01"#;
+    let red = sanitize_secrets(sample);
+    for secret in ["curSecret1", "newSecret2", "0011223344556677", "aabbccdd", "curForm1", "webForm2", "abcd", "ef01"] {
+        assert!(!red.contains(secret), "leaked `{secret}` in `{red}`");
+    }
+    assert!(
+        red.contains("pbkdf2-sha256$***"),
+        "expected literal `pbkdf2-sha256$***` in `{red}`"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn config_save_and_atomic_write_use_0600_on_unix() {
+    use halcyon_core::util::atomic_write;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("unix_0600");
+    let cfg_path = dir.join("config.json");
+    let mut cfg = Config::default();
+    cfg.web_password_hash = "pbkdf2-sha256$10000$0011223344556677$aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899".into();
+    cfg.save(&cfg_path).unwrap();
+    let cfg_mode = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(cfg_mode, 0o600, "config.json must be 0600 on Unix");
+
+    let secret_path = dir.join("secret.txt");
+    atomic_write(&secret_path, b"secret", Some(&|_| {})).unwrap();
+    let sec_mode = fs::metadata(&secret_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(sec_mode, 0o600, "restricted atomic_write must create temp file with mode 0600");
+    let _ = fs::remove_dir_all(dir);
+}
+

@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
@@ -23,6 +24,9 @@ use halcyon_core::schedule::{
 use halcyon_core::selfservice::SelfServiceClient;
 use halcyon_core::update;
 use halcyon_core::util::{format_local_datetime, format_local_hm, now_unix_secs};
+use halcyon_core::webauth::{
+    hash_password, is_valid_password_hash, validate_password_policy, validate_web_listen_addr,
+};
 use halcyon_core::VERSION;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -66,6 +70,8 @@ struct Flags {
     threshold: Option<f64>,
     cooldown: Option<i32>,
     path: Option<String>,
+    web_listen: Option<String>,
+    password_stdin: bool,
 }
 
 fn parse_args(raw: &[String]) -> Result<(Vec<String>, Flags), String> {
@@ -93,7 +99,9 @@ fn parse_args(raw: &[String]) -> Result<(Vec<String>, Flags), String> {
             "--refresh-captcha" => f.refresh_captcha = true,
             "--include-host" => f.include_host = true,
             "--external" => f.external_only = true,
+            "--password-stdin" => f.password_stdin = true,
             "--data-dir" | "-data-dir" => f.data_dir = Some(PathBuf::from(next(&mut i, a)?)),
+            "--web-listen" => f.web_listen = Some(next(&mut i, a)?),
             "--hint" => f.hint = Some(next(&mut i, a)?),
             "--self-hint" => f.self_hint = Some(next(&mut i, a)?),
             "--captcha" => f.captcha = Some(next(&mut i, a)?),
@@ -167,6 +175,9 @@ fn parse_args(raw: &[String]) -> Result<(Vec<String>, Flags), String> {
             "-h" | "-help" | "--help" => pos.push("help".into()),
             other if other.starts_with("--data-dir=") => {
                 f.data_dir = Some(PathBuf::from(&other["--data-dir=".len()..]));
+            }
+            other if other.starts_with("--web-listen=") => {
+                f.web_listen = Some(other["--web-listen=".len()..].to_string());
             }
             other if other.starts_with('-') && other.len() > 1 => {
                 return Err(format!("未知参数：{other}（使用 --help 查看帮助）"));
@@ -242,6 +253,7 @@ pub fn run() -> i32 {
             open_ui_on_start: true,
             allow_multi: flags.allow_multi,
             console_log: flags.headless,
+            web_listen_override: flags.web_listen.clone(),
         }),
         Some("background") | Some("tray") => runtime::run_daemon(DaemonOptions {
             data_dir,
@@ -251,6 +263,7 @@ pub fn run() -> i32 {
             open_ui_on_start: false,
             allow_multi: flags.allow_multi,
             console_log: false,
+            web_listen_override: flags.web_listen.clone(),
         }),
         Some("daemon") => runtime::run_daemon(DaemonOptions {
             data_dir,
@@ -260,7 +273,9 @@ pub fn run() -> i32 {
             open_ui_on_start: flags.open_ui,
             allow_multi: flags.allow_multi,
             console_log: flags.headless,
+            web_listen_override: flags.web_listen.clone(),
         }),
+        Some("web") => cmd_web(&data_dir, pos.get(1..).unwrap_or(&[]), &flags),
         Some("ui") => cmd_open_window(&data_dir, &exe_path, false, &flags),
         Some("panel") => cmd_open_window(&data_dir, &exe_path, true, &flags),
         Some("status") => cmd_status(&data_dir, &flags),
@@ -2526,6 +2541,7 @@ fn cmd_service(data_dir: &Path, exe_path: &Path, sub: Option<&str>, flags: &Flag
             #[cfg(windows)]
             {
                 let exe = exe_path.to_path_buf();
+                let web_listen_override = flags.web_listen.clone();
                 let res = platform::service::dispatch(data_dir.to_path_buf(), move |dir, _stop| {
                     runtime::run_daemon(DaemonOptions {
                         data_dir: dir,
@@ -2535,6 +2551,7 @@ fn cmd_service(data_dir: &Path, exe_path: &Path, sub: Option<&str>, flags: &Flag
                         open_ui_on_start: false,
                         allow_multi: true,
                         console_log: false,
+                        web_listen_override: web_listen_override.clone(),
                     });
                 });
                 if res.is_ok() { 0 } else { 1 }
@@ -2901,6 +2918,495 @@ fn cmd_update(args: &[String], data_dir: &Path, exe_path: &Path, flags: &Flags) 
     }
 }
 
+fn read_password_from_stdin_line() -> Result<String, String> {
+    let stdin = io::stdin();
+    let mut line = String::new();
+    let n = stdin
+        .lock()
+        .read_line(&mut line)
+        .map_err(|e| format!("读取标准输入失败：{e}"))?;
+    if n == 0 {
+        return Err("标准输入为空，未读取到管理口令".to_string());
+    }
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
+}
+
+fn read_password_interactive(prompt: &str) -> Result<String, String> {
+    eprint!("{prompt}");
+    let _ = io::stderr().flush();
+
+    #[cfg(windows)]
+    let (res, echo_disabled) = {
+        use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Console::{
+            GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_ECHO_INPUT, STD_INPUT_HANDLE,
+        };
+        struct ConsoleEchoGuard {
+            handle: HANDLE,
+            orig_mode: u32,
+        }
+        impl Drop for ConsoleEchoGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = SetConsoleMode(self.handle, self.orig_mode);
+                }
+            }
+        }
+        let mut _guard = None;
+        let mut disabled = false;
+        unsafe {
+            let h = GetStdHandle(STD_INPUT_HANDLE);
+            if !h.is_null() && h != INVALID_HANDLE_VALUE {
+                let mut mode: u32 = 0;
+                if GetConsoleMode(h, &mut mode) != 0
+                    && SetConsoleMode(h, mode & !ENABLE_ECHO_INPUT) != 0
+                {
+                    disabled = true;
+                    _guard = Some(ConsoleEchoGuard {
+                        handle: h,
+                        orig_mode: mode,
+                    });
+                }
+            }
+        }
+        let r = read_password_from_stdin_line();
+        drop(_guard);
+        (r, disabled)
+    };
+
+    #[cfg(unix)]
+    let (res, echo_disabled) = {
+        struct TermiosEchoGuard {
+            orig: libc::termios,
+        }
+        impl Drop for TermiosEchoGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.orig);
+                }
+            }
+        }
+        let mut _guard = None;
+        let mut disabled = false;
+        unsafe {
+            let mut orig: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(libc::STDIN_FILENO, &mut orig) == 0 {
+                let mut no_echo = orig;
+                no_echo.c_lflag &= !libc::ECHO;
+                if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &no_echo) == 0 {
+                    disabled = true;
+                    _guard = Some(TermiosEchoGuard { orig });
+                }
+            }
+        }
+        let r = read_password_from_stdin_line();
+        drop(_guard);
+        (r, disabled)
+    };
+
+    #[cfg(not(any(windows, unix)))]
+    let (res, echo_disabled) = (read_password_from_stdin_line(), false);
+
+    if echo_disabled {
+        eprintln!();
+    }
+    res
+}
+
+fn load_disk_config_strict(data_dir: &Path) -> Result<Config, String> {
+    let cfg_path = data_dir.join("config.json");
+    let (cfg, err) = Config::load_read_only(&cfg_path);
+    if let Some(e) = err {
+        return Err(format!(
+            "读取 config.json 失败（{e}），为避免覆盖原配置已中止；请修复或备份该文件后重试。"
+        ));
+    }
+    Ok(cfg)
+}
+
+fn cmd_web(data_dir: &Path, rest: &[String], flags: &Flags) -> i32 {
+    let sub = rest
+        .first()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "status".into());
+
+    match sub.as_str() {
+        "status" | "show" => {
+            let client = IpcClient::from_dir(data_dir);
+            let disk_cfg = match load_disk_config_strict(data_dir) {
+                Ok(c) => c,
+                Err(e) => {
+                    if client.is_none() {
+                        print_err(flags.json, &e);
+                        return 1;
+                    }
+                    Config::default()
+                }
+            };
+            let (daemon_running, web_listen, active_listen, web_password_set, ttl_hours, active_sessions) =
+                if let Some(ref c) = client {
+                    match c.get_json("/api/web") {
+                        Ok(v) => (
+                            true,
+                            v.get("web_listen")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or(&disk_cfg.web_listen)
+                                .to_string(),
+                            v.get("active_listen")
+                                .and_then(|x| x.as_str())
+                                .map(str::to_string),
+                            v.get("web_password_set")
+                                .and_then(|x| x.as_bool())
+                                .unwrap_or_else(|| is_valid_password_hash(&disk_cfg.web_password_hash)),
+                            v.get("web_session_ttl_hours")
+                                .and_then(|x| x.as_u64())
+                                .unwrap_or(u64::from(disk_cfg.web_session_ttl_hours)),
+                            v.get("active_sessions").and_then(|x| x.as_u64()).unwrap_or(0),
+                        ),
+                        Err(e) => {
+                            print_err(flags.json, &e);
+                            return 1;
+                        }
+                    }
+                } else {
+                    (
+                        false,
+                        disk_cfg.web_listen.clone(),
+                        None,
+                        is_valid_password_hash(&disk_cfg.web_password_hash),
+                        u64::from(disk_cfg.web_session_ttl_hours),
+                        0,
+                    )
+                };
+
+            if flags.json {
+                print_json(&json!({
+                    "ok": true,
+                    "daemon_running": daemon_running,
+                    "web_listen": web_listen,
+                    "active_listen": active_listen,
+                    "web_password_set": web_password_set,
+                    "web_session_ttl_hours": ttl_hours,
+                    "active_sessions": active_sessions,
+                }));
+            } else {
+                println!(
+                    "配置监听地址：{}",
+                    if web_listen.is_empty() {
+                        "(未启用)"
+                    } else {
+                        web_listen.as_str()
+                    }
+                );
+                println!(
+                    "管理口令：{}",
+                    if web_password_set {
+                        "已设置"
+                    } else {
+                        "未设置（请先运行 halcyon web passwd）"
+                    }
+                );
+                println!("会话有效期：{ttl_hours} 小时");
+                if daemon_running {
+                    if let Some(ref active) = active_listen {
+                        println!("运行状态：已监听 http://{active}/（活跃会话：{active_sessions}）");
+                    } else if !web_listen.is_empty() {
+                        println!("运行状态：守护进程运行中，但 Web 面板未监听（请重启守护进程使其生效）");
+                    } else {
+                        println!("运行状态：守护进程运行中，Web 面板未启用");
+                    }
+                } else {
+                    println!("运行状态：守护进程未运行");
+                }
+            }
+            0
+        }
+        "passwd" | "password" => {
+            let new_password = if flags.password_stdin {
+                match read_password_from_stdin_line() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        print_err(flags.json, &e);
+                        return 2;
+                    }
+                }
+            } else {
+                let pw1 = match read_password_interactive("请输入新的 Web 管理口令（至少 8 位）：") {
+                    Ok(p) => p,
+                    Err(e) => {
+                        print_err(flags.json, &e);
+                        return 2;
+                    }
+                };
+                if let Err(e) = validate_password_policy(&pw1) {
+                    print_err(flags.json, &e);
+                    return 2;
+                }
+                let pw2 = match read_password_interactive("请再次输入管理口令以确认：") {
+                    Ok(p) => p,
+                    Err(e) => {
+                        print_err(flags.json, &e);
+                        return 2;
+                    }
+                };
+                if pw1 != pw2 {
+                    print_err(flags.json, "两次输入的管理口令不一致");
+                    return 2;
+                }
+                pw1
+            };
+
+            if let Err(e) = validate_password_policy(&new_password) {
+                print_err(flags.json, &e);
+                return 2;
+            }
+
+            if let Some(client) = IpcClient::from_dir(data_dir) {
+                match client.post_json(
+                    "/api/auth/passwd",
+                    &json!({ "new_password": new_password }),
+                ) {
+                    Ok(_) => {
+                        let web_info = client.get_json("/api/web").ok();
+                        let web_listen = web_info
+                            .as_ref()
+                            .and_then(|v| v.get("web_listen"))
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let active_listen = web_info
+                            .as_ref()
+                            .and_then(|v| v.get("active_listen"))
+                            .and_then(|x| x.as_str())
+                            .map(str::to_string);
+                        if flags.json {
+                            print_json(&json!({
+                                "ok": true,
+                                "web_password_set": true,
+                                "daemon_notified": true,
+                                "web_listen": web_listen,
+                                "active_listen": active_listen,
+                            }));
+                        } else {
+                            println!("已更新 Web 管理口令并通知运行中的守护进程生效（旧会话已全部注销）。");
+                            if !web_listen.is_empty() && active_listen.is_none() {
+                                println!("提示：已配置监听地址 {web_listen}，请重启守护进程/服务以启动 Web 面板。");
+                            } else if web_listen.is_empty() {
+                                println!("提示：可执行 `halcyon web enable 0.0.0.0:17890` 启用局域网 Web 面板。");
+                            }
+                        }
+                        return 0;
+                    }
+                    Err(e) => {
+                        let (_, msg) = extract_ipc_error_detail(&e);
+                        print_err(flags.json, &msg);
+                        return 1;
+                    }
+                }
+            }
+
+            let hash = match hash_password(&new_password) {
+                Ok(h) => h,
+                Err(e) => {
+                    print_err(flags.json, &e);
+                    return 2;
+                }
+            };
+            let _ = fs::create_dir_all(data_dir);
+            let mut cfg = match load_disk_config_strict(data_dir) {
+                Ok(c) => c,
+                Err(e) => {
+                    print_err(flags.json, &e);
+                    return 1;
+                }
+            };
+            cfg.web_password_hash = hash;
+            let cfg_path = data_dir.join("config.json");
+            if let Err(e) = cfg.save(&cfg_path) {
+                print_err(flags.json, &format!("保存 config.json 失败：{e}"));
+                return 1;
+            }
+            if flags.json {
+                print_json(&json!({
+                    "ok": true,
+                    "web_password_set": true,
+                    "daemon_notified": false,
+                    "web_listen": cfg.web_listen,
+                    "active_listen": Value::Null,
+                }));
+            } else {
+                println!("已保存 Web 管理口令至 {}。", cfg_path.display());
+                if cfg.web_listen.is_empty() {
+                    println!("提示：可执行 `halcyon web enable 0.0.0.0:17890` 启用局域网 Web 面板。");
+                }
+            }
+            0
+        }
+        "enable" => {
+            let addr_raw = rest
+                .get(1)
+                .map(String::as_str)
+                .or(flags.web_listen.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let Some(addr_raw) = addr_raw else {
+                print_err(
+                    flags.json,
+                    "用法：halcyon web enable <IP:端口>（例如 0.0.0.0:17890 或 192.168.1.1:17890）",
+                );
+                return 2;
+            };
+            let sock_addr = match validate_web_listen_addr(addr_raw) {
+                Ok(Some(a)) => a,
+                Ok(None) => {
+                    print_err(flags.json, "监听地址不能为空，请提供 IP:端口（例如 0.0.0.0:17890）");
+                    return 2;
+                }
+                Err(e) => {
+                    print_err(flags.json, &e);
+                    return 2;
+                }
+            };
+            let normalized = sock_addr.to_string();
+            let client = IpcClient::from_dir(data_dir);
+            let password_set = if let Some(ref c) = client {
+                c.get_json("/api/web")
+                    .ok()
+                    .and_then(|v| v.get("web_password_set").and_then(|x| x.as_bool()))
+                    .unwrap_or_else(|| {
+                        load_disk_config_strict(data_dir)
+                            .is_ok_and(|cfg| is_valid_password_hash(&cfg.web_password_hash))
+                    })
+            } else {
+                match load_disk_config_strict(data_dir) {
+                    Ok(cfg) => is_valid_password_hash(&cfg.web_password_hash),
+                    Err(e) => {
+                        print_err(flags.json, &e);
+                        return 1;
+                    }
+                }
+            };
+            if !password_set {
+                print_err(
+                    flags.json,
+                    "尚未设置 Web 管理口令，拒绝启用局域网监听；请先执行 `halcyon web passwd` 设置口令。",
+                );
+                return 1;
+            }
+            if let Some(ref c) = client {
+                if let Err(e) = c.post_json("/api/config", &json!({ "web_listen": normalized })) {
+                    let (_, msg) = extract_ipc_error_detail(&e);
+                    print_err(flags.json, &msg);
+                    return 1;
+                }
+            } else {
+                let _ = fs::create_dir_all(data_dir);
+                let mut cfg = match load_disk_config_strict(data_dir) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        print_err(flags.json, &e);
+                        return 1;
+                    }
+                };
+                cfg.web_listen = normalized.clone();
+                if let Err(e) = cfg.save(&data_dir.join("config.json")) {
+                    print_err(flags.json, &format!("保存 config.json 失败：{e}"));
+                    return 1;
+                }
+            }
+            if flags.json {
+                print_json(&json!({
+                    "ok": true,
+                    "web_listen": normalized,
+                    "restart_required": true,
+                }));
+            } else {
+                println!("已设置局域网 Web 监听地址：{normalized}");
+                println!("提示：请重启 Halcyon 守护进程或系统服务以绑定新地址并启用 Web 面板。");
+            }
+            0
+        }
+        "disable" => {
+            let client = IpcClient::from_dir(data_dir);
+            let mut sessions_revoked = false;
+            if let Some(ref c) = client {
+                if let Err(e) = c.post_json("/api/config", &json!({ "web_listen": "" })) {
+                    let (_, msg) = extract_ipc_error_detail(&e);
+                    print_err(flags.json, &msg);
+                    return 1;
+                }
+                if c.post_json("/api/auth/revoke-all", &json!({})).is_ok() {
+                    sessions_revoked = true;
+                }
+            } else {
+                let mut cfg = match load_disk_config_strict(data_dir) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        print_err(flags.json, &e);
+                        return 1;
+                    }
+                };
+                cfg.web_listen.clear();
+                if let Err(e) = cfg.save(&data_dir.join("config.json")) {
+                    print_err(flags.json, &format!("保存 config.json 失败：{e}"));
+                    return 1;
+                }
+            }
+            let running = client.is_some();
+            if flags.json {
+                print_json(&json!({
+                    "ok": true,
+                    "web_listen": "",
+                    "sessions_revoked": sessions_revoked,
+                    "restart_required": running,
+                }));
+            } else if running {
+                println!("已关闭局域网 Web 监听配置，并已注销当前全部在线会话。重启守护进程后将停止监听端口。");
+            } else {
+                println!("已关闭局域网 Web 监听配置。");
+            }
+            0
+        }
+        "revoke" => {
+            let Some(client) = IpcClient::from_dir(data_dir) else {
+                if flags.json {
+                    print_json(&json!({
+                        "ok": true,
+                        "daemon_running": false,
+                        "revoked": 0,
+                    }));
+                } else {
+                    println!("守护进程未运行，当前无活跃 Web 会话。");
+                }
+                return 0;
+            };
+            match client.post_json("/api/auth/revoke-all", &json!({})) {
+                Ok(v) => {
+                    let revoked = v.get("revoked").and_then(|x| x.as_u64()).unwrap_or(0);
+                    if flags.json {
+                        print_json(&v);
+                    } else {
+                        println!("已强制注销全部活跃 Web 会话（共 {revoked} 个）。");
+                    }
+                    0
+                }
+                Err(e) => {
+                    let (_, msg) = extract_ipc_error_detail(&e);
+                    print_err(flags.json, &msg);
+                    1
+                }
+            }
+        }
+        _ => {
+            print_err(
+                flags.json,
+                "用法：halcyon web [status|passwd [--password-stdin]|enable <IP:端口>|disable|revoke]",
+            );
+            2
+        }
+    }
+}
+
 fn print_help() {
     println!(
         "Halcyon v{VERSION} — 轻量级校园网自动登录守护与 CLI
@@ -2927,10 +3433,13 @@ fn print_help() {
   accounts [list|add|remove|move]     管理账号列表（永不回显密码）
   migrate <旧版目录>                  从 WinUI 3 / Go v1 目录安全导入（先备份）
   service <status|install|uninstall>  管理 Windows 系统服务（登录前联网）
+  web [status|passwd|enable <地址>|disable|revoke]
+                                      管理可选局域网 Web 面板与访问口令
   install / uninstall                 开启 / 关闭当前用户开机自启
   update [--install|--download [目录]] 手动检查更新 / SHA256 校验后升级或下载
   quit                                优雅退出当前用户态守护与托盘
-  daemon [--headless] [--open-ui]     启动后台守护进程
+  daemon [--headless] [--open-ui] [--web-listen <地址>]
+                                      启动后台守护进程
   ui / panel                          独立打开主窗口 / Mini 悬浮窗
   version / help                      显示版本 / 帮助
 
@@ -2940,6 +3449,8 @@ fn print_help() {
 通用选项：
   --json                              以 JSON 输出结果
   --data-dir <目录>                   指定配置与数据目录（默认程序所在目录）
+  --web-listen <IP:端口>              覆盖启动时的局域网 Web 监听地址
+  --password-stdin                    从标准输入读取口令（配合 web passwd 使用）
   --allow-multi                       允许运行多个实例
 
 退出码：
@@ -3044,5 +3555,100 @@ mod tests {
         assert!(flags.export_set);
         assert_eq!(flags.export.as_deref(), Some("demo.json"));
         assert!(flags.json);
+    }
+
+    #[test]
+    fn parse_args_supports_web_flags() {
+        let raw1: Vec<String> = [
+            "daemon",
+            "--headless",
+            "--web-listen",
+            "0.0.0.0:17890",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let (pos1, flags1) = parse_args(&raw1).unwrap();
+        assert_eq!(pos1, vec!["daemon"]);
+        assert!(flags1.headless);
+        assert_eq!(flags1.web_listen.as_deref(), Some("0.0.0.0:17890"));
+
+        let raw2: Vec<String> = [
+            "web",
+            "passwd",
+            "--password-stdin",
+            "--web-listen=192.168.1.1:17890",
+            "--json",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let (pos2, flags2) = parse_args(&raw2).unwrap();
+        assert_eq!(pos2, vec!["web", "passwd"]);
+        assert!(flags2.password_stdin);
+        assert_eq!(flags2.web_listen.as_deref(), Some("192.168.1.1:17890"));
+        assert!(flags2.json);
+    }
+
+    #[test]
+    fn cmd_web_enable_requires_password_and_disable_preserves_hash() {
+        let dir = std::env::temp_dir().join(format!(
+            "cn_cli_web_{}",
+            halcyon_core::util::random_hex(6)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let flags = Flags {
+            json: true,
+            ..Default::default()
+        };
+
+        // Enable without password must be refused
+        assert_eq!(
+            cmd_web(&dir, &["enable".into(), "0.0.0.0:17890".into()], &flags),
+            1
+        );
+
+        // Write valid password hash to config.json
+        let hash =
+            halcyon_core::webauth::hash_password_with_iterations("RouterPass#2026", 10_000)
+                .unwrap();
+        let mut cfg = Config {
+            web_password_hash: hash.clone(),
+            ..Default::default()
+        };
+        cfg.save(&dir.join("config.json")).unwrap();
+
+        // Invalid listen address rejected with exit code 2
+        assert_eq!(
+            cmd_web(&dir, &["enable".into(), "0.0.0.0:0".into()], &flags),
+            2
+        );
+        assert_eq!(
+            cmd_web(&dir, &["enable".into(), "not-an-addr".into()], &flags),
+            2
+        );
+
+        // Valid listen address succeeds and preserves password hash
+        assert_eq!(
+            cmd_web(&dir, &["enable".into(), "192.168.1.1:17890".into()], &flags),
+            0
+        );
+        let (after_en, err1) = Config::load_read_only(&dir.join("config.json"));
+        assert!(err1.is_none());
+        assert_eq!(after_en.web_listen, "192.168.1.1:17890");
+        assert_eq!(after_en.web_password_hash, hash);
+
+        // Status and revoke succeed cleanly offline
+        assert_eq!(cmd_web(&dir, &["status".into()], &flags), 0);
+        assert_eq!(cmd_web(&dir, &["revoke".into()], &flags), 0);
+
+        // Disable clears web_listen while preserving web_password_hash
+        assert_eq!(cmd_web(&dir, &["disable".into()], &flags), 0);
+        let (after_dis, err2) = Config::load_read_only(&dir.join("config.json"));
+        assert!(err2.is_none());
+        assert!(after_dis.web_listen.is_empty());
+        assert_eq!(after_dis.web_password_hash, hash);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

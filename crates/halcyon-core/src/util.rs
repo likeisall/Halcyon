@@ -135,24 +135,34 @@ pub fn sanitize_secrets(input: &str) -> String {
     static JSON_PWD_RE: OnceLock<Regex> = OnceLock::new();
     static BEARER_RE: OnceLock<Regex> = OnceLock::new();
     static DPAPI_RE: OnceLock<Regex> = OnceLock::new();
+    static SESSION_RE: OnceLock<Regex> = OnceLock::new();
+    static PBKDF2_RE: OnceLock<Regex> = OnceLock::new();
     let param_re = PARAM_RE.get_or_init(|| {
         Regex::new(
-            r#"(?i)((?:user_|old_|new_)?password|upass|passwd|pwd|token|username|chksum|info)=[^&\s"'<>]*"#,
+            r#"(?i)((?:user_|old_|new_|current_|web_)?(?:password_hash|password)|upass|passwd|pwd|token|username|chksum|info)=[^&\s"'<>]*"#,
         )
         .unwrap()
     });
     let json_pwd_re = JSON_PWD_RE.get_or_init(|| {
-        Regex::new(r#"(?i)("(?:user_|old_|new_)?(?:password|upass|passwd|pwd|token)"\s*:\s*")[^"]*(")"#)
+        Regex::new(r#"(?i)("(?:user_|old_|new_|current_|web_)?(?:password_hash|password|upass|passwd|pwd|token)"\s*:\s*")[^"]*(")"#)
             .unwrap()
     });
     let bearer_re =
         BEARER_RE.get_or_init(|| Regex::new(r#"(?i)(bearer\s+)[A-Za-z0-9._\-+/=]+"#).unwrap());
     let dpapi_re =
         DPAPI_RE.get_or_init(|| Regex::new(r"(?i)dpapi(?:-lm)?:[A-Za-z0-9+/=]{6,}").unwrap());
+    let session_re = SESSION_RE
+        .get_or_init(|| Regex::new(r#"(?i)(halcyon_session=)[^;\s"'<>]*"#).unwrap());
+    let pbkdf2_re = PBKDF2_RE
+        .get_or_init(|| Regex::new(r#"(?i)pbkdf2-sha256\$[^\s"'<>]*"#).unwrap());
     let step1 = param_re.replace_all(input, "${1}=***");
     let step2 = json_pwd_re.replace_all(&step1, "${1}***${2}");
     let step3 = bearer_re.replace_all(&step2, "${1}***");
-    dpapi_re.replace_all(&step3, "dpapi:***").into_owned()
+    let step4 = dpapi_re.replace_all(&step3, "dpapi:***");
+    let step5 = session_re.replace_all(&step4, "${1}***");
+    pbkdf2_re
+        .replace_all(&step5, regex_lite::NoExpand("pbkdf2-sha256$***"))
+        .into_owned()
 }
 
 pub fn decode_utf8_or_gbk(bytes: &[u8]) -> String {
@@ -328,6 +338,12 @@ pub fn build_query(pairs: &[(&str, &str)]) -> String {
     ser.finish()
 }
 
+#[cfg(unix)]
+pub fn restrict_unix_0600(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+}
+
 /// Atomically writes `data` to `path` using a same-directory temp file and rename with retry.
 pub fn atomic_write(
     path: &Path,
@@ -345,10 +361,14 @@ pub fn atomic_write(
         .unwrap_or_else(|| "file".to_string());
     let tmp_path = path.with_file_name(format!("{file_name}.{}.tmp", random_hex(6)));
     {
-        let mut f = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp_path)?;
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        if restrict.is_some() {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp_path)?;
         f.write_all(data)?;
         f.sync_all().ok();
     }

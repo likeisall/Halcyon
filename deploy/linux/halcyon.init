@@ -1,0 +1,33 @@
+#!/bin/sh /etc/rc.common
+# OpenWrt procd init script for Halcyon campus network auto-login daemon.
+
+START=95
+STOP=15
+USE_PROCD=1
+
+PROG="/usr/bin/halcyon"
+DATA_DIR="/etc/halcyon"
+
+start_service() {
+	if [ ! -x "$PROG" ]; then
+		logger -t halcyon "halcyon binary not found or not executable: $PROG"
+		return 1
+	fi
+
+	umask 077
+	mkdir -p "$DATA_DIR"
+	chmod 700 "$DATA_DIR"
+
+	procd_open_instance halcyon
+	procd_set_param command "$PROG" daemon --headless --data-dir "$DATA_DIR"
+	procd_set_param respawn 3600 5 5
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_set_param term_timeout 15
+	procd_close_instance
+}
+
+reload_service() {
+	stop
+	start
+}

@@ -160,10 +160,16 @@
       <div class="sub-seg" id="settingsSubNav" role="tablist" aria-label="设置分类" hidden>
         <button type="button" role="tab" class="on" data-sub="general" aria-selected="true">常规</button>
         <button type="button" role="tab" data-sub="network" aria-selected="false">网络与门户</button>
-        <button type="button" role="tab" data-sub="system" aria-selected="false">迁移与诊断</button>
+        <button type="button" role="tab" id="settingsSubSystemBtn" data-sub="system" aria-selected="false">迁移与诊断</button>
       </div>
 
       <div class="top-acts">
+        <div class="web-bar" id="webPanelBar" hidden>
+          <span class="tag xs web-badge">局域网面板</span>
+          <button type="button" class="text web-act" id="webPasswdNavBtn" title="修改面板管理口令">修改口令</button>
+          <button type="button" class="text web-act" id="webLogoutTopBtn" title="退出当前登录会话">退出登录</button>
+          <span class="win-sep" aria-hidden="true"></span>
+        </div>
         <button type="button" class="icon-btn" id="wRefreshBtn" title="刷新状态与会话" aria-label="刷新状态">
           <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2v3h-3" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </button>
@@ -653,8 +659,8 @@
             </div>
 
             <div class="hook-locked-banner" id="hookLockedBanner" hidden>
-              <span class="tag warn">服务模式已禁用</span>
-              <span>Windows 系统服务模式下已禁用本地脚本 Hook</span>
+              <span class="tag warn" id="hookLockedTag">服务模式已禁用</span>
+              <span id="hookLockedMsg">Windows 系统服务模式下已禁用本地脚本 Hook</span>
             </div>
 
             <div class="row pref stack-sm">
@@ -744,8 +750,49 @@
 
         <!-- SUB-PAGE 3: MIGRATION, DIAG & UPDATE -->
         <section id="set-system" hidden>
-          <div class="list">
+          <div class="list web-panel-card" id="webPanelCard" hidden>
             <div class="row pref stack-sm">
+              <div class="who">
+                <div class="name-row">
+                  <div class="name">局域网 Web 面板</div>
+                  <span class="tag xs" id="webPanelStateTag">运行中</span>
+                </div>
+                <div class="sub mono" id="webPanelSub">—</div>
+              </div>
+              <div class="inline-grp">
+                <button type="button" class="btn ghost sm" id="webPasswdToggleBtn" aria-expanded="false" aria-controls="webPasswdFold">修改口令</button>
+                <button type="button" class="btn ghost sm" id="webLogoutBtn" hidden>退出登录</button>
+              </div>
+            </div>
+            <div class="fold" id="webPasswdFold">
+              <div class="fold-inner">
+                <form class="editor-body web-pwd-form" id="webPasswdForm" autocomplete="off">
+                  <div class="ed-field" id="webCurPwdField">
+                    <label for="webCurPwd">当前口令</label>
+                    <input type="password" id="webCurPwd" class="inp full" placeholder="输入当前管理口令" autocomplete="current-password">
+                  </div>
+                  <div class="ed-grid">
+                    <div class="ed-field">
+                      <label for="webNewPwd">新口令（至少 8 位）</label>
+                      <input type="password" id="webNewPwd" class="inp full" placeholder="输入 8 位以上新口令" autocomplete="new-password">
+                    </div>
+                    <div class="ed-field">
+                      <label for="webConfirmPwd">确认新口令</label>
+                      <input type="password" id="webConfirmPwd" class="inp full" placeholder="再次输入新口令" autocomplete="new-password">
+                    </div>
+                  </div>
+                  <div class="preset-msg" id="webPasswdMsg" hidden></div>
+                  <div class="ed-foot">
+                    <button type="button" class="btn ghost sm" id="webPasswdCancelBtn">取消</button>
+                    <button type="submit" class="btn primary sm" id="webPasswdSaveBtn">保存新口令</button>
+                  </div>
+                </form>
+              </div>
+            </div>
+          </div>
+
+          <div class="list">
+            <div class="row pref stack-sm" id="migrateRow">
               <div class="who">
                 <div class="name">导入旧版配置</div>
                 <div class="sub">覆盖前自动备份</div>

@@ -20,6 +20,9 @@ url = "2"
 [target.'cfg(not(windows))'.dependencies]
 halcyon-core = { path = "../halcyon-core", features = ["unix-rustls"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 tao = "0.31"
 tray-icon = "0.19"

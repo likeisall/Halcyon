@@ -133,6 +133,54 @@ pub fn enter_background_efficiency() {
     }
 }
 
+pub struct SingleInstanceGuard {
+    #[cfg(windows)]
+    _inner: single::SingleInstance,
+    #[cfg(unix)]
+    _inner: unix::UnixSingleLock,
+    #[cfg(all(not(windows), not(unix)))]
+    _inner: (),
+}
+
+pub fn acquire_single_instance(data_dir: &Path) -> Option<SingleInstanceGuard> {
+    #[cfg(windows)]
+    {
+        let _ = data_dir;
+        single::acquire().map(|_inner| SingleInstanceGuard { _inner })
+    }
+    #[cfg(unix)]
+    {
+        unix::acquire_single_instance(data_dir).map(|_inner| SingleInstanceGuard { _inner })
+    }
+    #[cfg(all(not(windows), not(unix)))]
+    {
+        let _ = data_dir;
+        Some(SingleInstanceGuard { _inner: () })
+    }
+}
+
+pub fn start_linux_net_watcher<F: Fn(String) + Send + Sync + 'static>(on_event: F) {
+    #[cfg(target_os = "linux")]
+    {
+        unix::start_linux_net_watcher(on_event);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = on_event;
+    }
+}
+
+pub fn start_unix_signal_watcher<F: Fn() + Send + 'static>(on_shutdown: F) {
+    #[cfg(unix)]
+    {
+        unix::start_unix_signal_watcher(on_shutdown);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = on_shutdown;
+    }
+}
+
 pub fn user_password_protector() -> Arc<dyn PasswordProtector> {
     #[cfg(windows)]
     {

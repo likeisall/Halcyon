@@ -483,7 +483,7 @@ fn check_url_inner(
 
     let expected_setup = format!("Halcyon-{latest}-win-x64-setup.exe");
     let expected_portable = format!("Halcyon-{latest}-win-x64-portable.zip");
-    let expected_linux = format!("halcyon-{latest}-linux-x64.tar.gz");
+    let expected_linux = linux_asset_name_for_arch(&latest, std::env::consts::ARCH);
 
     if let Some(assets) = val.get("assets").and_then(|v| v.as_array()) {
         for item in assets {
@@ -520,7 +520,7 @@ fn check_url_inner(
                     url: dl_url.to_string(),
                     size,
                 });
-            } else if name == expected_linux {
+            } else if expected_linux.as_deref() == Some(name) {
                 out.linux_asset = Some(UpdateAsset {
                     name: name.to_string(),
                     url: dl_url.to_string(),
@@ -784,6 +784,16 @@ fn compare_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
+fn linux_asset_name_for_arch(latest: &str, arch: &str) -> Option<String> {
+    let arch_tag = match arch {
+        "x86_64" => "linux-x64",
+        "aarch64" => "linux-arm64",
+        "arm" => "linux-armv7",
+        _ => return None,
+    };
+    Some(format!("halcyon-{latest}-{arch_tag}.tar.gz"))
+}
+
 fn parse_semver_full(s: &str) -> ((u32, u32, u32), Option<String>) {
     let trimmed = s.trim().trim_start_matches('v').split('+').next().unwrap_or("");
     let (core, pre) = match trimmed.split_once('-') {
@@ -798,4 +808,28 @@ fn parse_semver_full(s: &str) -> ((u32, u32, u32), Option<String>) {
         it.next().unwrap_or(0),
     );
     (tup, pre)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linux_arch_asset_returns_none_for_unknown_arches() {
+        assert_eq!(
+            linux_asset_name_for_arch("3.2.0", "x86_64").as_deref(),
+            Some("halcyon-3.2.0-linux-x64.tar.gz")
+        );
+        assert_eq!(
+            linux_asset_name_for_arch("3.2.0", "aarch64").as_deref(),
+            Some("halcyon-3.2.0-linux-arm64.tar.gz")
+        );
+        assert_eq!(
+            linux_asset_name_for_arch("3.2.0", "arm").as_deref(),
+            Some("halcyon-3.2.0-linux-armv7.tar.gz")
+        );
+        assert_eq!(linux_asset_name_for_arch("3.2.0", "riscv64"), None);
+        assert_eq!(linux_asset_name_for_arch("3.2.0", "mips"), None);
+        assert_eq!(linux_asset_name_for_arch("3.2.0", "x86"), None);
+    }
 }

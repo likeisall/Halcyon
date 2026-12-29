@@ -13,6 +13,7 @@ import argparse
 import pathlib
 import re
 import sys
+import tempfile
 
 REPO_DEFAULT = "likeisall/Halcyon"
 SECTION_RE = re.compile(r"^##\s+v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b.*$", re.MULTILINE)
@@ -86,8 +87,11 @@ def render_release_notes(
 
     setup_name = f"Halcyon-{version}-win-x64-setup.exe"
     portable_name = f"Halcyon-{version}-win-x64-portable.zip"
-    linux_name = f"halcyon-{version}-linux-x64.tar.gz"
+    linux_x64_name = f"halcyon-{version}-linux-x64.tar.gz"
+    linux_arm64_name = f"halcyon-{version}-linux-arm64.tar.gz"
+    linux_armv7_name = f"halcyon-{version}-linux-armv7.tar.gz"
     winget_name = f"Halcyon-{version}-winget-manifests.zip"
+    linux_guide_url = f"https://github.com/{repo}/blob/HEAD/docs/LINUX_ROUTER_GUIDE.md"
 
     lines.append("### 下载与安装")
     lines.append(
@@ -104,7 +108,16 @@ def render_release_notes(
             f"- **Winget 清单**：本版本附带标准 Winget 清单压缩包 `{winget_name}`。"
         )
     lines.append(
-        f"- **Linux 无头版**：下载 `{linux_name}`，解压后运行 `./halcyon daemon --headless` 与 CLI。"
+        f"- **Linux / OpenWrt 路由器无头版（全静态 musl，内置 `deploy/` 一键安装与服务脚本，详见 [部署指南]({linux_guide_url})）**："
+    )
+    lines.append(
+        f"  - `x86_64`（软路由 / Linux 服务器）：`{linux_x64_name}`"
+    )
+    lines.append(
+        f"  - `ARM64`（MT798x / IPQ60xx / RK3568 / 树莓派 64 位）：`{linux_arm64_name}`"
+    )
+    lines.append(
+        f"  - `ARMv7`（硬浮点 32 位路由器 / 开发板）：`{linux_armv7_name}`"
     )
     lines.append("")
 
@@ -112,7 +125,13 @@ def render_release_notes(
         sums = parse_sha256sums(sums_path)
         shown = [
             name
-            for name in (setup_name, portable_name, linux_name)
+            for name in (
+                setup_name,
+                portable_name,
+                linux_x64_name,
+                linux_arm64_name,
+                linux_armv7_name,
+            )
             if name in sums
         ]
         if shown:
@@ -144,6 +163,27 @@ def verify_repo(root: pathlib.Path, repo: str) -> None:
     rendered = render_release_notes(root, f"v{cargo_ver}", repo, None)
     assert f"## Halcyon v{cargo_ver}" in rendered
     assert "### 下载与安装" in rendered
+    for arch in ("x64", "arm64", "armv7"):
+        assert f"halcyon-{cargo_ver}-linux-{arch}.tar.gz" in rendered, (
+            f"Missing linux-{arch} tarball in rendered release notes"
+        )
+    with tempfile.TemporaryDirectory() as tmp:
+        sums_file = pathlib.Path(tmp) / "SHA256SUMS.txt"
+        sample_names = [
+            f"Halcyon-{cargo_ver}-win-x64-setup.exe",
+            f"Halcyon-{cargo_ver}-win-x64-portable.zip",
+            f"halcyon-{cargo_ver}-linux-x64.tar.gz",
+            f"halcyon-{cargo_ver}-linux-arm64.tar.gz",
+            f"halcyon-{cargo_ver}-linux-armv7.tar.gz",
+        ]
+        sums_lines = [f"{str(i) * 64}  {name}" for i, name in enumerate(sample_names, start=1)]
+        sums_file.write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
+        rendered_with_sums = render_release_notes(root, f"v{cargo_ver}", repo, sums_file)
+        assert "### SHA-256 校验与 SmartScreen 放行" in rendered_with_sums
+        for i, name in enumerate(sample_names, start=1):
+            assert f"- `{name}`: `{str(i) * 64}`" in rendered_with_sums, (
+                f"Missing SHA-256 entry for {name}"
+            )
     print(f"[OK] Release notes verified (CHANGELOG.md covers v{cargo_ver}, {len(versions)} releases total)")
 
 

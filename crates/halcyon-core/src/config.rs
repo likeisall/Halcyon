@@ -103,6 +103,13 @@ pub struct Config {
     #[serde(default = "default_hook_timeout_sec")]
     pub hook_timeout_sec: i32,
 
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub web_listen: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub web_password_hash: String,
+    #[serde(default = "default_web_session_ttl_hours")]
+    pub web_session_ttl_hours: u32,
+
     #[serde(skip_serializing_if = "String::is_empty")]
     pub ui_theme: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -166,6 +173,9 @@ impl Default for Config {
             hook_on_login: String::new(),
             hook_on_offline: String::new(),
             hook_timeout_sec: default_hook_timeout_sec(),
+            web_listen: String::new(),
+            web_password_hash: String::new(),
+            web_session_ttl_hours: default_web_session_ttl_hours(),
             ui_theme: "light".to_string(),
             ui_accent: "mono".to_string(),
             ui_font_scale: 100,
@@ -261,6 +271,8 @@ pub struct ConfigPatch {
     pub hook_on_login: Option<String>,
     pub hook_on_offline: Option<String>,
     pub hook_timeout_sec: Option<i32>,
+    pub web_listen: Option<String>,
+    pub web_session_ttl_hours: Option<u32>,
     pub ui_theme: Option<String>,
     pub ui_accent: Option<String>,
     pub ui_font_scale: Option<u16>,
@@ -321,6 +333,8 @@ impl ConfigPatch {
         set_if!(hook_on_login);
         set_if!(hook_on_offline);
         set_if!(hook_timeout_sec);
+        set_if!(web_listen);
+        set_if!(web_session_ttl_hours);
         set_if!(ui_theme);
         set_if!(ui_accent);
         set_if!(ui_font_scale);
@@ -483,6 +497,13 @@ impl Config {
         self.hook_on_login = self.hook_on_login.trim().to_string();
         self.hook_on_offline = self.hook_on_offline.trim().to_string();
         self.hook_timeout_sec = self.hook_timeout_sec.clamp(1, 120);
+        self.web_listen = self.web_listen.trim().to_string();
+        self.web_password_hash = self.web_password_hash.trim().to_string();
+        if self.web_session_ttl_hours == 0 {
+            self.web_session_ttl_hours = default_web_session_ttl_hours();
+        } else {
+            self.web_session_ttl_hours = self.web_session_ttl_hours.clamp(1, 168);
+        }
         self.ui_theme = normalize_choice(&self.ui_theme, &["light", "dark", "system"], "light");
         self.ui_accent = normalize_choice(
             &self.ui_accent,
@@ -542,6 +563,13 @@ impl Config {
         self.carriers = p.carriers.clone();
         self.custom_rule = p.custom_rule.clone();
         self.normalize();
+    }
+
+    /// Returns a copy safe to expose via HTTP API or SSE (strips `web_password_hash`).
+    pub fn sanitized_for_api(&self) -> Self {
+        let mut copy = self.clone();
+        copy.web_password_hash.clear();
+        copy
     }
 
     pub fn formatted_host(&self) -> String {
@@ -617,7 +645,11 @@ impl Config {
         self.normalize();
         let mut bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
         bytes.push(b'\n');
-        atomic_write(path, &bytes, None).map_err(|e| e.to_string())
+        #[cfg(unix)]
+        let res = atomic_write(path, &bytes, Some(&crate::util::restrict_unix_0600));
+        #[cfg(not(unix))]
+        let res = atomic_write(path, &bytes, None);
+        res.map_err(|e| e.to_string())
     }
 }
 
@@ -722,6 +754,10 @@ fn default_device_limit_policy() -> String {
 
 fn default_hook_timeout_sec() -> i32 {
     15
+}
+
+fn default_web_session_ttl_hours() -> u32 {
+    crate::webauth::DEFAULT_WEB_SESSION_TTL_HOURS
 }
 
 fn normalize_choice(val: &str, allowed: &[&str], fallback: &str) -> String {

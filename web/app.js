@@ -27,8 +27,19 @@
     return false;
   }
 
+  let authRedirecting = false;
+  function redirectToLogin() {
+    if (authRedirecting) return;
+    authRedirecting = true;
+    if (trafficTimer) { clearInterval(trafficTimer); trafficTimer = null; }
+    if (cdTimer) { clearInterval(cdTimer); cdTimer = null; }
+    if (es) { try { es.close(); } catch (_) {} es = null; }
+    location.replace('/login');
+  }
+
   async function api(path, opts = {}) {
     const headers = Object.assign({}, opts.headers || {});
+    headers['X-Requested-With'] = 'halcyon-web';
     if (TOKEN) headers['Authorization'] = `Bearer ${TOKEN}`;
     let body = opts.body;
     if (body !== undefined && typeof body !== 'string') {
@@ -39,6 +50,16 @@
     const text = await resp.text();
     let data = {};
     try { data = text ? JSON.parse(text) : {}; } catch (_) { data = { raw: text }; }
+    if (resp.status === 401 && (state.webPanel || !TOKEN)) {
+      const isPasswdMismatch = path === '/api/auth/passwd'
+        && typeof data.error === 'string'
+        && data.error !== ''
+        && data.error.toLowerCase() !== 'unauthorized';
+      if (!isPasswdMismatch) {
+        redirectToLogin();
+        throw new Error(data.error || '登录已过期，请重新登录');
+      }
+    }
     if (!resp.ok) {
       throw new Error(data.error || data.message || `HTTP ${resp.status}`);
     }
@@ -205,6 +226,11 @@
     version: '3.2.0',
     mode: 'user',
     isWindows: true,
+    webPanel: false,
+    webListen: '',
+    webPasswordSet: false,
+    webActiveSessions: 0,
+    webPasswdOpen: false,
     status: null,
     session: null,
     config: null,
@@ -488,7 +514,7 @@
   let es = null;
   function connectSse() {
     if (es) { try { es.close(); } catch (_) {} }
-    const url = `/api/events?token=${encodeURIComponent(TOKEN)}`;
+    const url = TOKEN ? `/api/events?token=${encodeURIComponent(TOKEN)}` : '/api/events';
     es = new EventSource(url);
     es.addEventListener('status', (e) => {
       try {
@@ -572,7 +598,17 @@
       } catch (_) {}
     });
     es.addEventListener('shutdown', () => {
+      if (state.webPanel) toast('后台守护进程已停止', 4000);
       postHost('close');
+    });
+    es.addEventListener('error', () => {
+      if (!state.webPanel || authRedirecting) return;
+      if (es && es.readyState === 2) {
+        fetch('/api/auth/status', { headers: { 'X-Requested-With': 'halcyon-web' } })
+          .then((r) => r.json())
+          .then((d) => { if (d && d.authenticated === false) redirectToLogin(); })
+          .catch(() => {});
+      }
     });
   }
 
@@ -2273,7 +2309,18 @@
   function syncHooksAllowedUi() {
     const allowed = state.hooksAllowed !== false;
     const banner = $('hookLockedBanner');
-    if (banner) banner.hidden = allowed;
+    if (banner) {
+      banner.hidden = allowed;
+      const tag = $('hookLockedTag');
+      const msg = $('hookLockedMsg');
+      if (state.webPanel) {
+        if (tag) tag.textContent = '远程面板已禁用';
+        if (msg) msg.textContent = '远程 Web 面板为安全已禁止修改或测试本机脚本 Hook，请通过本机 CLI 或 config.json 配置。';
+      } else {
+        if (tag) tag.textContent = '服务模式已禁用';
+        if (msg) msg.textContent = 'Windows 系统服务模式下已禁用本地脚本 Hook';
+      }
+    }
     ['cfgHookOnLogin', 'cfgHookOnOffline', 'cfgHookTimeout', 'hookTestLoginBtn', 'hookTestOfflineBtn'].forEach((id) => {
       const node = $(id);
       if (node) node.disabled = !allowed;
@@ -2282,7 +2329,9 @@
 
   async function runHookTest(eventType) {
     if (state.hooksAllowed === false) {
-      toast('Windows 系统服务模式下已禁用本地脚本 Hook');
+      toast(state.webPanel
+        ? '远程 Web 面板为安全已禁止修改或测试本机脚本 Hook，请通过本机 CLI 或 config.json 配置。'
+        : 'Windows 系统服务模式下已禁用本地脚本 Hook');
       return;
     }
     const isLogin = eventType === 'login';
@@ -2352,9 +2401,178 @@
     }
   }
 
+  function setWebPasswdMsg(msg, cls) {
+    const el = $('webPasswdMsg');
+    if (!el) return;
+    el.textContent = msg || '';
+    el.className = `preset-msg${cls ? ` ${cls}` : ''}`;
+    el.hidden = !msg;
+  }
+
+  function toggleWebPasswdFold(force) {
+    const next = typeof force === 'boolean' ? force : !state.webPasswdOpen;
+    state.webPasswdOpen = next;
+    const fold = $('webPasswdFold');
+    const btn = $('webPasswdToggleBtn');
+    if (fold) fold.classList.toggle('open', next);
+    if (btn) btn.setAttribute('aria-expanded', String(next));
+    if (!next) {
+      if ($('webCurPwd')) $('webCurPwd').value = '';
+      if ($('webNewPwd')) $('webNewPwd').value = '';
+      if ($('webConfirmPwd')) $('webConfirmPwd').value = '';
+      setWebPasswdMsg('', '');
+    }
+  }
+
+  async function refreshWebPanelStatus() {
+    if (!state.webPanel && state.isWindows) return;
+    try {
+      const info = await api('/api/web');
+      if (info && typeof info === 'object') {
+        if (typeof info.active_listen === 'string' && info.active_listen) state.webListen = info.active_listen;
+        else if (typeof info.web_listen === 'string') state.webListen = info.web_listen;
+        if (typeof info.web_password_set === 'boolean') state.webPasswordSet = info.web_password_set;
+        if (typeof info.active_sessions === 'number') state.webActiveSessions = info.active_sessions;
+        renderWebPanelUi();
+      }
+    } catch (_) {}
+  }
+
+  async function logoutWebPanel() {
+    const topBtn = $('webLogoutTopBtn');
+    const cardBtn = $('webLogoutBtn');
+    if (topBtn) topBtn.disabled = true;
+    if (cardBtn) cardBtn.disabled = true;
+    try {
+      await api('/api/auth/logout', { method: 'POST', body: {} });
+    } catch (_) {
+    } finally {
+      redirectToLogin();
+    }
+  }
+
+  async function submitWebPasswd(e) {
+    e.preventDefault();
+    setWebPasswdMsg('', '');
+    const cur = $('webCurPwd')?.value || '';
+    const nextPwd = $('webNewPwd')?.value || '';
+    const confirmPwd = $('webConfirmPwd')?.value || '';
+
+    if (state.webPanel && !cur) {
+      setWebPasswdMsg('请输入当前管理口令', 'err');
+      $('webCurPwd')?.focus();
+      return;
+    }
+    const charLen = Array.from(nextPwd).length;
+    if (charLen < 8) {
+      setWebPasswdMsg('新口令长度不能少于 8 位', 'err');
+      $('webNewPwd')?.focus();
+      return;
+    }
+    if (charLen > 128) {
+      setWebPasswdMsg('新口令长度不能超过 128 位', 'err');
+      $('webNewPwd')?.focus();
+      return;
+    }
+    if (/[\x00-\x1f\x7f]/.test(nextPwd)) {
+      setWebPasswdMsg('新口令不能包含控制字符或换行符', 'err');
+      $('webNewPwd')?.focus();
+      return;
+    }
+    if (nextPwd !== confirmPwd) {
+      setWebPasswdMsg('两次输入的新口令不一致', 'err');
+      $('webConfirmPwd')?.focus();
+      return;
+    }
+
+    const btn = $('webPasswdSaveBtn');
+    if (btn) { btn.disabled = true; btn.textContent = '保存中…'; }
+    try {
+      await api('/api/auth/passwd', {
+        method: 'POST',
+        body: {
+          current_password: state.webPanel ? cur : '',
+          new_password: nextPwd,
+        },
+      });
+      state.webPasswordSet = true;
+      if (state.webPanel) state.webActiveSessions = 1;
+      await refreshWebPanelStatus();
+      renderWebPanelUi();
+      toggleWebPasswdFold(false);
+      toast(state.webPanel ? '管理口令已更新，其他设备会话已退出' : '管理口令已更新', 3000);
+    } catch (err) {
+      const msg = err?.message || '修改口令失败';
+      setWebPasswdMsg(msg, 'err');
+      toast(msg, 3200);
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = '保存新口令'; }
+    }
+  }
+
+  function renderWebPanelUi() {
+    const isWeb = !!state.webPanel;
+    document.title = isWeb ? 'Halcyon · 局域网面板' : 'Halcyon';
+    const bar = $('webPanelBar');
+    if (bar) bar.hidden = !isWeb;
+
+    if (isWeb) {
+      const shell = $('winShell');
+      if (shell) shell.classList.add('no-native');
+      if ($('winCtls')) $('winCtls').hidden = true;
+      if ($('wPinBtn')) $('wPinBtn').hidden = true;
+    }
+
+    const subSysBtn = $('settingsSubSystemBtn');
+    if (subSysBtn) {
+      subSysBtn.textContent = (isWeb || !state.isWindows) ? '系统与诊断' : '迁移与诊断';
+    }
+
+    const card = $('webPanelCard');
+    if (!card) return;
+    const showCard = isWeb || !state.isWindows;
+    card.hidden = !showCard;
+    if (!showCard) return;
+
+    const tag = $('webPanelStateTag');
+    const sub = $('webPanelSub');
+    const listen = String(state.webListen || '').trim();
+    const sessions = Number(state.webActiveSessions) || 0;
+    if (tag) {
+      if (isWeb || (listen && state.webPasswordSet)) {
+        tag.textContent = '运行中';
+        tag.className = 'tag xs ok';
+      } else if (listen && !state.webPasswordSet) {
+        tag.textContent = '未设口令';
+        tag.className = 'tag xs warn';
+      } else {
+        tag.textContent = '未开启';
+        tag.className = 'tag xs';
+      }
+    }
+    if (sub) {
+      const parts = [];
+      parts.push(listen ? `监听 ${listen}` : '未配置监听地址');
+      if (isWeb || sessions > 0) parts.push(`活跃会话 ${sessions}`);
+      if (!state.webPasswordSet) parts.push('需先设置口令');
+      sub.textContent = parts.join(' · ');
+    }
+
+    const logoutBtn = $('webLogoutBtn');
+    if (logoutBtn) logoutBtn.hidden = !isWeb;
+    const curField = $('webCurPwdField');
+    if (curField) curField.hidden = !isWeb;
+    const toggleBtn = $('webPasswdToggleBtn');
+    if (toggleBtn) {
+      toggleBtn.textContent = (!isWeb && !state.webPasswordSet) ? '设置口令' : '修改口令';
+    }
+  }
+
   function renderSystemSettings() {
-    $('autostartRow').hidden = !state.isWindows;
-    $('serviceRow').hidden = !state.isWindows;
+    const showWinDesktop = state.isWindows && !state.webPanel;
+    $('autostartRow').hidden = !showWinDesktop;
+    $('serviceRow').hidden = !showWinDesktop;
+    if ($('migrateRow')) $('migrateRow').hidden = !showWinDesktop;
     $('autostartToggle').checked = !!state.autostart;
     syncBoolSeg('autostartToggle');
     const svc = state.service || {};
@@ -2363,10 +2581,11 @@
     tag.textContent = svc.state_text || '未安装';
     tag.className = `tag ${svc.running ? 'ok' : (svc.installed ? 'warn' : '')}`;
     btn.textContent = svc.installed ? '卸载服务' : '安装服务';
+    renderWebPanelUi();
     renderUpdateState();
 
     const lc = $('legacyChips');
-    if (state.legacyDirs && state.legacyDirs.length) {
+    if (showWinDesktop && state.legacyDirs && state.legacyDirs.length) {
       lc.hidden = false;
       lc.innerHTML = `<div class="chips"><span class="sec-label">发现旧版目录：</span>${
         state.legacyDirs.map((d) => `<button type="button" class="chip" data-leg="${esc(d)}">${esc(d)}</button>`).join('')
@@ -2713,6 +2932,20 @@
 
   async function exportDiag() {
     try {
+      if (state.webPanel) {
+        const bundle = await api('/api/diag/export');
+        const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
+        const fname = `diag-${stamp}.json`;
+        const blob = new Blob([`${JSON.stringify(bundle, null, 2)}\n`], { type: 'application/json;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = fname;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        toast(`已下载脱敏诊断：${fname}`, 3000);
+        return;
+      }
       const res = await api('/api/diag/export?save=1');
       toast(`已导出脱敏诊断：${res.filename || 'diag.json'}`, 3000);
     } catch (e) { toast(e.message); }
@@ -2788,7 +3021,9 @@
     const el = $('pageCrumb');
     if (!el) return;
     if (state.activeTab === 'settings') {
-      const subName = SUB_TITLES[state.settingsSub] || '常规';
+      const subName = state.settingsSub === 'system'
+        ? ((state.webPanel || !state.isWindows) ? '系统与诊断' : '迁移与诊断')
+        : (SUB_TITLES[state.settingsSub] || '常规');
       el.innerHTML = `<span class="crumb-root">设置</span><span class="crumb-sep">/</span>${esc(subName)}`;
     } else {
       el.textContent = TAB_TITLES[state.activeTab] || '状态';
@@ -2811,6 +3046,7 @@
       if (sec) sec.hidden = k !== s;
     });
     if (s === 'network') ensurePresetsLoaded();
+    if (s === 'system') refreshWebPanelStatus();
     updateCrumb();
     const bar = $('cfgDirtyBar');
     if (bar) bar.hidden = !(state.cfgDirty && state.activeTab === 'settings' && s === 'network');
@@ -2864,7 +3100,9 @@
     $('pBalRow').addEventListener('click', () => refreshSelfService());
     $('pOpenMain').addEventListener('click', () => {
       if (!postHost('open-main')) {
-        location.href = `${location.pathname}?token=${encodeURIComponent(TOKEN)}&mode=window`;
+        location.href = TOKEN
+          ? `${location.pathname}?token=${encodeURIComponent(TOKEN)}&mode=window`
+          : `${location.pathname}?mode=window`;
       }
     });
     $('pQuit').addEventListener('click', async () => {
@@ -2953,6 +3191,25 @@
     $('settingsSubNav')?.querySelectorAll('button[data-sub]').forEach((b) => {
       b.addEventListener('click', () => switchSettingsSub(b.dataset.sub));
     });
+
+    $('webPasswdNavBtn')?.addEventListener('click', () => {
+      switchTab('settings', 'system');
+      toggleWebPasswdFold(true);
+      setTimeout(() => {
+        $('webPanelCard')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        (state.webPanel ? $('webCurPwd') : $('webNewPwd'))?.focus();
+      }, 60);
+    });
+    $('webLogoutTopBtn')?.addEventListener('click', () => logoutWebPanel());
+    $('webLogoutBtn')?.addEventListener('click', () => logoutWebPanel());
+    $('webPasswdToggleBtn')?.addEventListener('click', () => {
+      toggleWebPasswdFold();
+      if (state.webPasswdOpen) {
+        setTimeout(() => (state.webPanel ? $('webCurPwd') : $('webNewPwd'))?.focus(), 60);
+      }
+    });
+    $('webPasswdCancelBtn')?.addEventListener('click', () => toggleWebPasswdFold(false));
+    $('webPasswdForm')?.addEventListener('submit', submitWebPasswd);
 
     $('wRefreshBtn').addEventListener('click', async () => {
       const btn = $('wRefreshBtn');
@@ -3541,7 +3798,7 @@
       finally { btn.disabled = false; btn.textContent = '检查更新'; }
     });
     $('updateInstallBtn').addEventListener('click', async () => {
-      if (state.updateInstalling) return;
+      if (state.updateInstalling || state.webPanel) return;
       const r = state.lastUpdate;
       if (!r || !r.has_update || !r.can_install) return;
       state.updateInstalling = true;
@@ -3576,6 +3833,14 @@
     });
     $('updateOpenBtn').addEventListener('click', async () => {
       if (!state.updateUrl) return;
+      if (state.webPanel) {
+        if (/^https?:\/\//i.test(state.updateUrl)) {
+          window.open(state.updateUrl, '_blank', 'noopener,noreferrer');
+        } else {
+          toast('不支持的下载链接协议');
+        }
+        return;
+      }
       try { await api('/api/open-url', { method: 'POST', body: { url: state.updateUrl } }); }
       catch (e) { toast(e.message); }
     });
@@ -3640,12 +3905,16 @@
       sub.textContent = `发现新版本 v${r.latest_version}（当前 v${r.current_version} · ${kindLabel}）`;
       state.updateUrl = r.release_url || '';
       openBtn.hidden = !state.updateUrl;
-      instBtn.hidden = !r.can_install;
-      if (r.can_install) {
+      const canInstall = !!r.can_install && !state.webPanel;
+      instBtn.hidden = !canInstall;
+      if (canInstall) {
         instBtn.textContent = r.install_kind === 'inno' ? '校验并升级' : '下载安装器';
       }
       if (!keepBox) {
-        const hint = r.install_hint || '';
+        let hint = r.install_hint || '';
+        if (state.webPanel && r.can_install) {
+          hint = '远程 Web 面板不支持拉起本机安装器，请点击「前往下载 ↗」并在本机升级';
+        }
         if (hint) {
           box.hidden = false;
           box.textContent = hint;
@@ -3670,6 +3939,10 @@
       state.installKind = b.install_kind || 'portable';
       state.lastUpdate = b.last_update || null;
       state.isWindows = !!b.is_windows;
+      state.webPanel = !!b.web_panel;
+      state.webListen = typeof b.web_listen === 'string' ? b.web_listen : '';
+      state.webPasswordSet = !!b.web_password_set;
+      state.webActiveSessions = Number(b.web_active_sessions) || 0;
       state.status = b.status;
       state.session = b.session;
       state.config = b.config;
@@ -3680,7 +3953,7 @@
       state.autostart = !!b.autostart;
       state.service = b.service || state.service;
       state.selfService = b.self_service || null;
-      state.hooksAllowed = b.hooks_allowed !== false;
+      state.hooksAllowed = b.hooks_allowed !== false && !state.webPanel;
       state.lowBalanceAlert = b.low_balance_alert || null;
       state.legacyDirs = b.legacy_dirs || [];
       state.logs = b.logs || [];
@@ -3723,6 +3996,7 @@
       }
       signalReady();
     } catch (e) {
+      if (authRedirecting) return;
       if (IS_PANEL) {
         $('pStateText').textContent = '无法连接后台';
         $('pDot').dataset.state = 'failed';
@@ -3751,6 +4025,7 @@
   });
 
   bootstrap().then(() => {
+    if (authRedirecting) return;
     connectSse();
     syncTrafficTimer();
     if (!IS_PANEL) {

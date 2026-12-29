@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -14,10 +14,21 @@ use serde_json::Value;
 use url::Url;
 
 use crate::util::{atomic_write, build_http_agent, constant_time_eq, random_hex};
+use crate::webauth::{
+    build_clear_session_cookie, build_session_cookie, parse_cookie_value, render_login_html,
+    LoginError, WebAuthManager, SESSION_COOKIE_NAME,
+};
 
 pub const IPC_FILE_NAME: &str = ".ipc.json";
 const MAX_REQ_BODY: usize = 2 * 1024 * 1024;
+const MAX_HEADER_LINE: usize = 16 * 1024;
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const REQ_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const OVERLOAD_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
+const MAX_WEB_CONNS: usize = 32;
+const MAX_WEB_SSE_CONNS: usize = 8;
 const SSE_HEARTBEAT_SECS: u64 = 25;
+const WEB_SSE_POLL_MS: u64 = 250;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IpcInfo {
@@ -61,6 +72,8 @@ pub struct HttpRequest {
     pub query: HashMap<String, String>,
     pub headers: HashMap<String, String>,
     pub body: Vec<u8>,
+    pub is_remote_web: bool,
+    pub peer_ip: Option<IpAddr>,
 }
 
 impl HttpRequest {
@@ -110,6 +123,12 @@ impl HttpResponse {
 
     pub fn text(status: u16, msg: &str) -> Self {
         Self::bytes(status, "text/plain; charset=utf-8", msg.as_bytes().to_vec())
+    }
+
+    pub fn redirect(location: &str) -> Self {
+        let mut r = Self::bytes(302, "text/plain; charset=utf-8", Vec::new());
+        r.extra_headers.push(("Location", location.to_string()));
+        r
     }
 }
 
@@ -244,8 +263,335 @@ impl IpcServer {
         self.stopped.store(true, Ordering::SeqCst);
         self.bus.publish("shutdown", "{}".to_string());
         // Wake blocking `accept()`.
-        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(100));
+        let _ = TcpStream::connect_timeout(&wake_addr_for(self.addr), Duration::from_millis(100));
     }
+}
+
+/// Optional LAN-accessible Web management panel server isolated from the loopback `IpcServer`.
+/// Enforces password-based HttpOnly/SameSite=Strict session cookies, rate limiting, CSRF checks,
+/// and bounded concurrency suitable for low-memory routers.
+pub struct WebServer {
+    addr: SocketAddr,
+    stopped: Arc<AtomicBool>,
+    auth: Arc<WebAuthManager>,
+}
+
+struct ConnSlotGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for ConnSlotGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl WebServer {
+    pub fn start(
+        bind_addr: SocketAddr,
+        handler: Arc<dyn RequestHandler>,
+        bus: Arc<EventBus>,
+        auth: Arc<WebAuthManager>,
+        version: String,
+    ) -> io::Result<Self> {
+        if !auth.has_password() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "未设置 Web 管理口令，拒绝启动局域网 Web 管理面板（请先执行 halcyon web passwd）",
+            ));
+        }
+        let listener = TcpListener::bind(bind_addr)?;
+        let addr = listener.local_addr()?;
+        let stopped = Arc::new(AtomicBool::new(false));
+        let active_conns = Arc::new(AtomicUsize::new(0));
+        let active_sse = Arc::new(AtomicUsize::new(0));
+
+        let srv_stopped = stopped.clone();
+        let srv_bus = bus.clone();
+        let srv_auth = auth.clone();
+        let srv_conns = active_conns.clone();
+        let srv_sse = active_sse.clone();
+
+        thread::Builder::new()
+            .name("web-accept".into())
+            .spawn(move || {
+                for incoming in listener.incoming() {
+                    if srv_stopped.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(mut stream) = incoming else { continue };
+                    let prev = srv_conns.fetch_add(1, Ordering::AcqRel);
+                    if prev >= MAX_WEB_CONNS {
+                        srv_conns.fetch_sub(1, Ordering::AcqRel);
+                        let _ = stream.set_nodelay(true);
+                        let _ = stream.set_write_timeout(Some(OVERLOAD_WRITE_TIMEOUT));
+                        let resp = HttpResponse::err_json(503, "服务器繁忙，请稍后重试");
+                        let _ = write_http_response(&mut stream, &resp);
+                        continue;
+                    }
+                    let guard = ConnSlotGuard {
+                        counter: srv_conns.clone(),
+                    };
+                    let h = handler.clone();
+                    let s = srv_stopped.clone();
+                    let b = srv_bus.clone();
+                    let a = srv_auth.clone();
+                    let sse = srv_sse.clone();
+                    let v = version.clone();
+                    let spawn_res = thread::Builder::new().name("web-conn".into()).spawn(move || {
+                        let _guard = guard;
+                        handle_web_conn(stream, &h, &s, &b, &a, &sse, &v);
+                    });
+                    if spawn_res.is_err() {
+                        // Guard drops with closure if thread spawn fails.
+                    }
+                }
+            })?;
+
+        Ok(Self {
+            addr,
+            stopped,
+            auth,
+        })
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn auth(&self) -> &Arc<WebAuthManager> {
+        &self.auth
+    }
+
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect_timeout(&wake_addr_for(self.addr), Duration::from_millis(100));
+    }
+}
+
+fn wake_addr_for(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), v4.port())
+        }
+        SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), v6.port())
+        }
+        other => other,
+    }
+}
+
+fn handle_web_conn(
+    mut stream: TcpStream,
+    handler: &Arc<dyn RequestHandler>,
+    stopped: &Arc<AtomicBool>,
+    bus: &Arc<EventBus>,
+    auth: &Arc<WebAuthManager>,
+    active_sse: &Arc<AtomicUsize>,
+    version: &str,
+) {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(REQ_READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+
+    let peer_ip = stream.peer_addr().ok().map(|a| a.ip());
+    let Some(req) = read_http_request(&mut stream, true, peer_ip) else {
+        return;
+    };
+
+    if req.method == "GET" && req.path == "/favicon.ico" {
+        let resp = handler.handle(&req);
+        let _ = write_http_response(&mut stream, &resp);
+        return;
+    }
+
+    let cookie_sid = req
+        .headers
+        .get("cookie")
+        .and_then(|c| parse_cookie_value(c, SESSION_COOKIE_NAME))
+        .map(str::to_string);
+    let authenticated = cookie_sid
+        .as_deref()
+        .is_some_and(|sid| auth.verify_session(sid));
+
+    if req.method == "GET" && req.path == "/login" {
+        let resp = if authenticated {
+            HttpResponse::redirect("/")
+        } else {
+            HttpResponse::bytes(
+                200,
+                "text/html; charset=utf-8",
+                render_login_html(version).into_bytes(),
+            )
+        };
+        let _ = write_http_response(&mut stream, &resp);
+        return;
+    }
+
+    if req.method == "GET" && req.path == "/api/auth/status" {
+        let resp = HttpResponse::ok_json(&serde_json::json!({
+            "ok": true,
+            "authenticated": authenticated,
+            "web_panel": true,
+            "version": version,
+        }));
+        let _ = write_http_response(&mut stream, &resp);
+        return;
+    }
+
+    if req.method == "POST" && req.path == "/api/auth/login" {
+        if !check_web_csrf(&req) {
+            let _ = write_http_response(&mut stream, &HttpResponse::err_json(403, "请求来源校验失败"));
+            return;
+        }
+        #[derive(Deserialize)]
+        struct LoginBody {
+            #[serde(default)]
+            password: String,
+        }
+        let body: LoginBody = match req.body_json() {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = write_http_response(&mut stream, &HttpResponse::err_json(400, &e));
+                return;
+            }
+        };
+        let resp = match auth.attempt_login(&body.password, req.peer_ip) {
+            Ok((sid, ttl)) => {
+                if let Some(ref old_sid) = cookie_sid {
+                    auth.revoke_session(old_sid);
+                }
+                let mut r = HttpResponse::ok_json(&serde_json::json!({
+                    "ok": true,
+                    "ttl_secs": ttl,
+                }));
+                r.extra_headers
+                    .push(("Set-Cookie", build_session_cookie(&sid, ttl)));
+                r
+            }
+            Err(LoginError::NotConfigured) => {
+                HttpResponse::err_json(503, "未配置管理口令，请在本机运行 halcyon web passwd")
+            }
+            Err(LoginError::InvalidPassword) => HttpResponse::err_json(401, "管理口令错误"),
+            Err(LoginError::RateLimited { retry_after_secs }) => {
+                let mut r = HttpResponse::err_json(
+                    429,
+                    &format!("尝试过于频繁，请 {retry_after_secs} 秒后再试"),
+                );
+                r.extra_headers
+                    .push(("Retry-After", retry_after_secs.to_string()));
+                r
+            }
+        };
+        let _ = write_http_response(&mut stream, &resp);
+        return;
+    }
+
+    if req.method == "POST" && req.path == "/api/auth/logout" {
+        if !check_web_csrf(&req) {
+            let _ = write_http_response(&mut stream, &HttpResponse::err_json(403, "请求来源校验失败"));
+            return;
+        }
+        if let Some(ref sid) = cookie_sid {
+            auth.revoke_session(sid);
+        }
+        let mut r = HttpResponse::ok_json(&serde_json::json!({ "ok": true }));
+        r.extra_headers
+            .push(("Set-Cookie", build_clear_session_cookie()));
+        let _ = write_http_response(&mut stream, &r);
+        return;
+    }
+
+    if !authenticated {
+        let resp = if req.method == "GET" && (req.path == "/" || req.path == "/index.html") {
+            HttpResponse::redirect("/login")
+        } else {
+            HttpResponse::err_json(401, "unauthorized")
+        };
+        let _ = write_http_response(&mut stream, &resp);
+        return;
+    }
+
+    if !matches!(req.method.as_str(), "GET" | "HEAD") && !check_web_csrf(&req) {
+        let _ = write_http_response(
+            &mut stream,
+            &HttpResponse::err_json(403, "CSRF 校验失败（缺少 X-Requested-With 或 Origin 不匹配）"),
+        );
+        return;
+    }
+
+    if req.method == "GET" && req.path == "/api/events" {
+        let prev_sse = active_sse.fetch_add(1, Ordering::AcqRel);
+        if prev_sse >= MAX_WEB_SSE_CONNS {
+            active_sse.fetch_sub(1, Ordering::AcqRel);
+            let _ = write_http_response(
+                &mut stream,
+                &HttpResponse::err_json(503, "实时事件连接数已达上限，请关闭多余标签页后重试"),
+            );
+            return;
+        }
+        let _sse_guard = ConnSlotGuard {
+            counter: active_sse.clone(),
+        };
+        let sid = cookie_sid.as_deref().unwrap_or("");
+        serve_sse(stream, stopped, bus, Some((auth, sid)));
+        return;
+    }
+
+    let resp = handler.handle(&req);
+    let _ = write_http_response(&mut stream, &resp);
+}
+
+fn check_web_csrf(req: &HttpRequest) -> bool {
+    let has_xhr = req
+        .headers
+        .get("x-requested-with")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("halcyon-web"));
+    if !has_xhr {
+        return false;
+    }
+    if let Some(origin) = req.headers.get("origin") {
+        let o = origin.trim();
+        if o.is_empty() || o.eq_ignore_ascii_case("null") {
+            return false;
+        }
+        let Ok(origin_url) = Url::parse(o) else {
+            return false;
+        };
+        if !matches!(origin_url.scheme(), "http" | "https")
+            || !origin_url.username().is_empty()
+            || origin_url.password().is_some()
+            || origin_url.path() != "/"
+            || origin_url.query().is_some()
+            || origin_url.fragment().is_some()
+        {
+            return false;
+        }
+        let Some(host_hdr) = req.headers.get("host").map(|s| s.trim()).filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        let Ok(host_url) = Url::parse(&format!("{}://{host_hdr}", origin_url.scheme())) else {
+            return false;
+        };
+        if !host_url.username().is_empty()
+            || host_url.password().is_some()
+            || host_url.path() != "/"
+            || host_url.query().is_some()
+            || host_url.fragment().is_some()
+        {
+            return false;
+        }
+        let origin_host = origin_url.host_str().unwrap_or("").to_ascii_lowercase();
+        let req_host = host_url.host_str().unwrap_or("").to_ascii_lowercase();
+        if origin_host.is_empty()
+            || origin_host != req_host
+            || origin_url.port_or_known_default() != host_url.port_or_known_default()
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn handle_conn(
@@ -259,7 +605,8 @@ fn handle_conn(
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
-    let Some(req) = read_http_request(&mut stream) else {
+    let peer_ip = stream.peer_addr().ok().map(|a| a.ip());
+    let Some(req) = read_http_request(&mut stream, false, peer_ip) else {
         return;
     };
 
@@ -274,7 +621,7 @@ fn handle_conn(
     }
 
     if req.method == "GET" && req.path == "/api/events" {
-        serve_sse(stream, stopped, bus);
+        serve_sse(stream, stopped, bus, None);
         return;
     }
 
@@ -319,7 +666,31 @@ fn is_authorized(req: &HttpRequest, expected: &str) -> bool {
     false
 }
 
-fn serve_sse(mut stream: TcpStream, stopped: &Arc<AtomicBool>, bus: &Arc<EventBus>) {
+struct BusSubGuard<'a> {
+    bus: &'a EventBus,
+    id: u64,
+}
+
+impl Drop for BusSubGuard<'_> {
+    fn drop(&mut self) {
+        self.bus.unsubscribe(self.id);
+    }
+}
+
+fn serve_sse(
+    mut stream: TcpStream,
+    stopped: &Arc<AtomicBool>,
+    bus: &Arc<EventBus>,
+    web_session: Option<(&Arc<WebAuthManager>, &str)>,
+) {
+    if let Some((auth, sid)) = web_session {
+        if !auth.verify_session(sid) {
+            return;
+        }
+    }
+    // Subscribe before writing `: connected` so clients never miss events published right after handshake.
+    let (id, rx) = bus.subscribe();
+    let _sub_guard = BusSubGuard { bus, id };
     let hdr = "HTTP/1.1 200 OK\r\n\
 Content-Type: text/event-stream; charset=utf-8\r\n\
 Cache-Control: no-cache, no-store\r\n\
@@ -331,14 +702,31 @@ X-Content-Type-Options: nosniff\r\n\
         return;
     }
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let (id, rx) = bus.subscribe();
     let mut last_ping = Instant::now();
+    let poll_timeout = if web_session.is_some() {
+        Duration::from_millis(WEB_SSE_POLL_MS)
+    } else {
+        Duration::from_secs(5)
+    };
     loop {
         if stopped.load(Ordering::SeqCst) {
             break;
         }
-        match rx.recv_timeout(Duration::from_secs(5)) {
+        if let Some((auth, sid)) = web_session {
+            if !auth.verify_session(sid) {
+                break;
+            }
+        }
+        match rx.recv_timeout(poll_timeout) {
             Ok(msg) => {
+                if stopped.load(Ordering::SeqCst) {
+                    break;
+                }
+                if let Some((auth, sid)) = web_session {
+                    if !auth.verify_session(sid) {
+                        break;
+                    }
+                }
                 if msg.event == "shutdown" {
                     let _ = stream.write_all(b"event: shutdown\ndata: {}\n\n");
                     let _ = stream.flush();
@@ -357,6 +745,11 @@ X-Content-Type-Options: nosniff\r\n\
                 last_ping = Instant::now();
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Some((auth, sid)) = web_session {
+                    if !auth.verify_session(sid) {
+                        break;
+                    }
+                }
                 if last_ping.elapsed() >= Duration::from_secs(SSE_HEARTBEAT_SECS) {
                     if stream.write_all(b": ping\n\n").is_err() || stream.flush().is_err() {
                         break;
@@ -367,15 +760,39 @@ X-Content-Type-Options: nosniff\r\n\
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-    bus.unsubscribe(id);
 }
 
-const MAX_HEADER_LINE: usize = 16 * 1024;
+struct DeadlineStream<'a> {
+    stream: &'a mut TcpStream,
+    deadline: Instant,
+}
 
-fn read_line_bounded(reader: &mut BufReader<&mut TcpStream>, max: usize) -> Option<String> {
+impl Read for DeadlineStream<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let remaining = self.deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "request read deadline exceeded",
+                ));
+            }
+            let _ = self.stream.set_read_timeout(Some(remaining));
+            match self.stream.read(buf) {
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                res => return res,
+            }
+        }
+    }
+}
+
+fn read_line_bounded<R: BufRead>(reader: &mut R, max: usize, deadline: Instant) -> Option<String> {
     let mut buf = Vec::with_capacity(256);
     let mut total = 0usize;
     loop {
+        if Instant::now() >= deadline {
+            return None;
+        }
         let avail = reader.fill_buf().ok()?;
         if avail.is_empty() {
             break;
@@ -401,12 +818,27 @@ fn read_line_bounded(reader: &mut BufReader<&mut TcpStream>, max: usize) -> Opti
     String::from_utf8(buf).ok()
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Option<HttpRequest> {
-    let mut reader = BufReader::new(stream);
-    let first = read_line_bounded(&mut reader, MAX_HEADER_LINE)?;
-    if first.is_empty() {
+fn read_http_request(
+    stream: &mut TcpStream,
+    is_remote_web: bool,
+    peer_ip: Option<IpAddr>,
+) -> Option<HttpRequest> {
+    read_http_request_with_timeout(stream, is_remote_web, peer_ip, REQ_READ_TIMEOUT)
+}
+
+fn read_http_request_with_timeout(
+    stream: &mut TcpStream,
+    is_remote_web: bool,
+    peer_ip: Option<IpAddr>,
+    timeout: Duration,
+) -> Option<HttpRequest> {
+    let deadline = Instant::now() + timeout;
+    let mut reader = BufReader::new(DeadlineStream { stream, deadline });
+    let first = read_line_bounded(&mut reader, MAX_HEADER_LINE, deadline)?;
+    if first.is_empty() || !first.ends_with('\n') {
         return None;
     }
+    let mut header_bytes = first.len();
     let mut parts = first.trim_end_matches(['\r', '\n']).split_whitespace();
     let method = parts.next()?.to_ascii_uppercase();
     let target = parts.next()?;
@@ -414,9 +846,13 @@ fn read_http_request(stream: &mut TcpStream) -> Option<HttpRequest> {
     let mut headers = HashMap::new();
     let mut header_count = 0usize;
     loop {
-        let line = read_line_bounded(&mut reader, MAX_HEADER_LINE)?;
-        if line.is_empty() {
-            break;
+        let line = read_line_bounded(&mut reader, MAX_HEADER_LINE, deadline)?;
+        if line.is_empty() || !line.ends_with('\n') {
+            return None;
+        }
+        header_bytes += line.len();
+        if header_bytes > MAX_HEADER_BYTES {
+            return None;
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
@@ -431,16 +867,22 @@ fn read_http_request(stream: &mut TcpStream) -> Option<HttpRequest> {
         }
     }
 
-    let content_len: usize = headers
-        .get("content-length")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0);
+    let content_len: usize = match headers.get("content-length") {
+        Some(v) => v.trim().parse::<usize>().ok()?,
+        None => 0,
+    };
     if content_len > MAX_REQ_BODY {
         return None;
     }
-    let mut body = vec![0u8; content_len];
+    let mut body = Vec::with_capacity(content_len.min(8192));
     if content_len > 0 {
-        reader.read_exact(&mut body).ok()?;
+        (&mut reader)
+            .take(content_len as u64)
+            .read_to_end(&mut body)
+            .ok()?;
+        if body.len() != content_len {
+            return None;
+        }
     }
 
     let (path, query) = match Url::parse(&format!("http://127.0.0.1{target}")) {
@@ -460,6 +902,8 @@ fn read_http_request(stream: &mut TcpStream) -> Option<HttpRequest> {
         query,
         headers,
         body,
+        is_remote_web,
+        peer_ip,
     })
 }
 
@@ -467,13 +911,16 @@ fn status_reason(code: u16) -> &'static str {
     match code {
         200 => "OK",
         204 => "No Content",
+        302 => "Found",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
+        429 => "Too Many Requests",
         500 => "Internal Server Error",
+        503 => "Service Unavailable",
         _ => "OK",
     }
 }
@@ -576,5 +1023,72 @@ impl IpcClient {
             Err(e) => return Err(e.to_string()),
         };
         resp.into_json::<Value>().map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_http_request_enforces_overall_slowloris_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let client = thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            let _ = s.set_nodelay(true);
+            let _ = s.write_all(b"GET /api/status HTTP/1.1\r\n");
+            let _ = s.flush();
+            for i in 0..30 {
+                thread::sleep(Duration::from_millis(40));
+                if s.write_all(format!("X-Slow-{i}: a\r\n").as_bytes()).is_err() {
+                    break;
+                }
+                let _ = s.flush();
+            }
+        });
+
+        let (mut srv_stream, _) = listener.accept().unwrap();
+        let start = Instant::now();
+        let req = read_http_request_with_timeout(
+            &mut srv_stream,
+            true,
+            Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            Duration::from_millis(180),
+        );
+        let elapsed = start.elapsed();
+        drop(srv_stream);
+        let _ = client.join();
+
+        assert!(req.is_none(), "slowloris trickle must be rejected at overall deadline");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "overall deadline took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn read_http_request_rejects_truncated_large_content_length() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let client = thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            let _ = s.write_all(
+                b"POST /api/auth/login HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2000000\r\n\r\nabcd",
+            );
+            let _ = s.flush();
+        });
+
+        let (mut srv_stream, _) = listener.accept().unwrap();
+        let req = read_http_request_with_timeout(
+            &mut srv_stream,
+            true,
+            Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            Duration::from_secs(2),
+        );
+        let _ = client.join();
+        assert!(req.is_none(), "truncated body must be rejected");
     }
 }

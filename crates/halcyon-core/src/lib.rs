@@ -16,5 +16,6 @@ pub mod selfservice;
 pub mod traffic;
 pub mod update;
 pub mod util;
+pub mod webauth;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
