@@ -51,7 +51,7 @@
 - **断网自愈与情境自适应**：监听网卡变动与系统休眠唤醒事件自动重连，支持多账号按优先级故障转移；按 Wi-Fi SSID / 网关网段 / 网卡自动切换门户与账号情境，离开校园网自动静默退居后台。
 - **贴合校园作息**：支持多时段跨夜/按星期定时免打扰与复网准点重连、按需低余额提醒、在线设备满额策略（提示 / 自动踢旧 / 切号）及登录断网轻量脚本 Hook（服务模式自动锁定防提权）。
 - **双模式运行**：默认随当前用户登录自启（零管理员权限）；可选安装 Windows 系统服务（`HalcyonService`），开机进入桌面即联网。
-- **33+ 所高校兼容**：内置 34 条预设（33 所高校 + 1 项通用预设），覆盖 `eportal`、`eportal_legacy`、`acsetting`、`drcom` 四种协议；支持自动探测门户、识别深澜 Srun / 锐捷等未内置系统并一键导出脱敏诊断包。
+- **全主流协议与社区预设外置化**：内置 38 条预设（33 所高校 + 5 项通用模板），原生覆盖 `eportal`、`eportal_legacy`、`acsetting`、`drcom`、**深澜（Srun）** 与 **锐捷（Ruijie ePortal）**，并支持声明式 `custom` 自定义规则与数据目录 `presets/` 外部预设热加载、导入校验与纯净导出（详见 [社区适配指南](docs/ADAPTATION_GUIDE.md)）。
 - **安全与隐私**：密码通过 Windows DPAPI 本地加密，接口与命令行永不回显明文；校园网认证与自助查询显式直连不走系统代理；诊断包自动抹除学号、密码、姓名与 IP；更新坚持手动触发并强制核对 `SHA256SUMS.txt`。
 - **跨平台核心**：核心库 `halcyon-core` 零 Windows 依赖，可在 Linux 或路由器直接编译为无头守护与 CLI。
 
@@ -132,7 +132,7 @@ scoop update halcyon
 
 ## 兼容高校
 
-内置 **33 项高校预设** + 1 项通用预设，覆盖 `eportal`、`eportal_legacy`、`acsetting`、`drcom` 四种协议。未在表中的 Dr.COM / 华为 ePortal 高校可直接选用「通用 Dr.COM 新版 ePortal」并点击 **开始探测** 自动适配；若为深澜 Srun / 锐捷 ePortal 等暂未内置系统，程序会自动识别并引导导出脱敏诊断包，欢迎前往 [提交高校适配请求](https://github.com/likeisall/Halcyon/issues/new?template=school_request.yml)。
+内置 **38 条预设**（33 项高校预设 + 5 项通用模板），原生覆盖 `eportal`、`eportal_legacy`、`acsetting`、`drcom`、**深澜（Srun）**、**锐捷（Ruijie ePortal）** 及声明式 `custom` 规则。未在表中的高校可直接选用对应通用模板并点击 **开始探测**，或按 [社区适配指南](docs/ADAPTATION_GUIDE.md) 通过 `presets/` 外置预设 JSON 热加载与纯净导出分享，亦可导出脱敏诊断包前往 [提交高校适配请求](https://github.com/likeisall/Halcyon/issues/new?template=school_request.yml)。
 
 <details>
 <summary><strong>展开查看全部 33 项内置高校预设明细</strong></summary>
@@ -193,7 +193,8 @@ scoop update halcyon
   selfservice [序号|学号] [--captcha] 查询余额、套餐与在线设备
   kick <session_id> [--uid U]         下线指定在线设备
   accounts [list|add|remove|move]     管理账号列表（永不回显密码）
-  presets [关键词]                    搜索内置高校预设
+  presets [关键词|list|dir|validate|import|remove|reload|export]
+                                      搜索内置与外部高校预设、校验导入与纯净导出
   profiles [list|snapshot|ignore-current|remove|mode]
                                       管理多网络情境与自动静默规则
   schedule [status|quiet|policy|balance|hook]

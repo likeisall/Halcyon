@@ -3254,3 +3254,305 @@ fn selfservice_login_history_parsing_fallback_and_device_aggregation() {
     assert!(only_online[0].online_now);
 }
 
+#[test]
+fn custom_portal_rule_validation_and_security_guards() {
+    use halcyon_core::portal::custom::{CustomPortalRule, CustomRequestRule};
+
+    let mut rule = CustomPortalRule {
+        version: 1,
+        login: CustomRequestRule {
+            method: "post_json".into(),
+            path: "/portal/login".into(),
+            params: BTreeMap::from([
+                ("u".into(), "{{account}}".into()),
+                ("p".into(), "{{password_b64}}".into()),
+            ]),
+            success_json: BTreeMap::from([("code".into(), "0".into())]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert!(rule.validate().is_ok());
+
+    // SSRF / external URL rejected
+    rule.login.path = "https://evil.example/steal".into();
+    assert!(rule.validate().is_err());
+
+    // Protocol-relative URL rejected
+    rule.login.path = "//evil.example/steal".into();
+    assert!(rule.validate().is_err());
+
+    // Path traversal rejected
+    rule.login.path = "/portal/../admin".into();
+    assert!(rule.validate().is_err());
+
+    // Forbidden header rejected
+    rule.login.path = "/portal/login".into();
+    rule.login.headers.insert("Host".into(), "evil.example".into());
+    assert!(rule.validate().is_err());
+
+    // CRLF header value rejected
+    rule.login.headers.clear();
+    rule.login.headers.insert("X-Test".into(), "a\r\nEvil: 1".into());
+    assert!(rule.validate().is_err());
+
+    // Invalid regex rejected
+    rule.login.headers.clear();
+    rule.login.success_regex = "([unclosed".into();
+    assert!(rule.validate().is_err());
+
+    // Missing success matcher rejected
+    rule.login.success_regex.clear();
+    rule.login.success_json.clear();
+    assert!(rule.validate().is_err());
+}
+
+#[test]
+fn custom_portal_rule_json_template_escaping_and_secret_scrubbing() {
+    use halcyon_core::config::PROTO_CUSTOM;
+    use halcyon_core::portal::custom::{CustomPortalRule, CustomRequestRule};
+
+    let captured_body = Arc::new(Mutex::new(String::new()));
+    let cap_clone = captured_body.clone();
+    let srv = MockHttp::start(move |_method, _path, body| {
+        *cap_clone.lock().unwrap() = body.to_string();
+        http_ok(r#"{"ok":true,"msg":"放行成功"}"#)
+    });
+
+    let rule = CustomPortalRule {
+        version: 1,
+        login: CustomRequestRule {
+            method: "post_json".into(),
+            path: "/api/auth".into(),
+            body_template: r#"{"user":"{{account}}","pass":"{{password}}"}"#.into(),
+            success_json: BTreeMap::from([("ok".into(), "true".into())]),
+            msg_json_path: "msg".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut cfg = Config {
+        protocol: PROTO_CUSTOM.into(),
+        portal_host: "127.0.0.1".into(),
+        portal_port: srv.port,
+        custom_rule: Some(rule),
+        ..Default::default()
+    };
+    cfg.normalize();
+
+    let adapter = create_adapter(&cfg, Some(halcyon_core::portal::default_portal_agent(false)), srv.port);
+    let special_pwd = "p\"a\\s\ns";
+    let res = adapter
+        .login(&LoginRequest {
+            account_full: "20260001",
+            password: special_pwd,
+            ip: "192.0.2.11",
+            mac: "00005e005301",
+        })
+        .unwrap();
+    assert!(res.ok);
+    assert_eq!(res.msg, "放行成功");
+
+    // Verify JSON remained valid and properly escaped special quotes/backslashes/newlines
+    let sent = captured_body.lock().unwrap().clone();
+    let parsed: serde_json::Value = serde_json::from_str(&sent).expect("valid escaped JSON");
+    assert_eq!(parsed["user"], "20260001");
+    assert_eq!(parsed["pass"], special_pwd);
+
+    // Unreachable portal must scrub secret password from returned error
+    let bad_cfg = Config {
+        protocol: PROTO_CUSTOM.into(),
+        portal_host: "127.0.0.1".into(),
+        portal_port: 1,
+        custom_rule: cfg.custom_rule.clone(),
+        ..Default::default()
+    };
+    let bad_adapter = create_adapter(&bad_cfg, Some(halcyon_core::portal::default_portal_agent(false)), 1);
+    let err = bad_adapter
+        .login(&LoginRequest {
+            account_full: "20260001",
+            password: "UltraSecretPwd987!",
+            ip: "192.0.2.11",
+            mac: "00005e005301",
+        })
+        .unwrap_err();
+    assert!(!err.contains("UltraSecretPwd987!"));
+}
+
+#[test]
+fn external_presets_registry_hot_merge_override_import_remove_and_export() {
+    use halcyon_core::config::PROTO_CUSTOM;
+    use halcyon_core::presets::{
+        export_config_as_preset, import_presets_json, remove_external_preset,
+        validate_presets_json, PresetRegistry, ORIGIN_BUILTIN, ORIGIN_EXTERNAL, ORIGIN_OVERRIDE,
+    };
+
+    let dir = temp_dir("ext_presets");
+    // 1. Write one valid custom preset, one builtin override, and one malformed JSON file.
+    fs::write(
+        dir.join("01-custom.json"),
+        r#"{
+          "id": "demo-custom-u",
+          "name": "示例自定义大学",
+          "campus": "北校区",
+          "vendor": "Custom",
+          "protocol": "custom",
+          "portal_scheme": "http",
+          "portal_host": "192.0.2.88",
+          "portal_port": 80,
+          "custom_rule": {
+            "version": 1,
+            "login": {
+              "method": "post",
+              "path": "/login",
+              "params": { "u": "{{account}}", "p": "{{password}}" },
+              "success_contains": ["OK"]
+            }
+          }
+        }"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("02-override.json"),
+        r#"{"presets":[{
+          "id": "tust",
+          "name": "天津科技大学（本地覆盖）",
+          "vendor": "Dr.COM",
+          "protocol": "eportal",
+          "portal_scheme": "http",
+          "portal_host": "",
+          "portal_port": 801
+        }]}"#,
+    )
+    .unwrap();
+    fs::write(dir.join("99-broken.json"), "{ invalid json").unwrap();
+
+    let mut reg = PresetRegistry::with_external_dir(&dir);
+    let rep = reg.report();
+    assert_eq!(rep.builtin_count, 38);
+    assert_eq!(rep.external_count, 2);
+    assert_eq!(rep.override_count, 1);
+    assert_eq!(rep.total_count, 39);
+    assert_eq!(rep.warnings.len(), 1);
+    assert!(rep.warnings[0].contains("99-broken.json"));
+
+    let custom = reg.find("demo-custom-u").unwrap();
+    assert_eq!(custom.origin, ORIGIN_EXTERNAL);
+    assert_eq!(custom.source_file, "01-custom.json");
+    assert_eq!(custom.protocol, PROTO_CUSTOM);
+    assert!(custom.custom_rule.is_some());
+
+    let tust_ov = reg.find("tust").unwrap();
+    assert_eq!(tust_ov.origin, ORIGIN_OVERRIDE);
+    assert_eq!(tust_ov.name, "天津科技大学（本地覆盖）");
+
+    // 2. Validate & import another preset via helper
+    let import_json = r#"{"id":"demo-srun-u","name":"示例深澜大学","protocol":"srun","portal_scheme":"http","portal_port":80,"ac_id":"2"}"#;
+    let vres = validate_presets_json(import_json).unwrap();
+    assert!(vres.ok);
+    assert_eq!(vres.presets.len(), 1);
+
+    let imp = import_presets_json(&dir, import_json, Some("demo-srun-u.json")).unwrap();
+    assert_eq!(imp.imported_ids, vec!["demo-srun-u"]);
+    assert_eq!(imp.saved_file, "demo-srun-u.json");
+    reg.reload();
+    assert!(reg.find("demo-srun-u").is_some());
+
+    // 3. Removing the override restores the builtin preset cleanly
+    let (removed, _) = remove_external_preset(&dir, "tust").unwrap();
+    assert!(removed);
+    reg.reload();
+    let tust_restored = reg.find("tust").unwrap();
+    assert_eq!(tust_restored.origin, ORIGIN_BUILTIN);
+    assert_eq!(tust_restored.name, "天津科技大学");
+    assert!(tust_restored.portal_host.is_empty());
+
+    // 4. Clean export never includes user IP/MAC/self_service/hooks and hides host by default
+    let mut cfg = Config {
+        protocol: "srun".into(),
+        portal_scheme: "https".into(),
+        portal_host: "198.51.100.77".into(),
+        portal_port: 443,
+        insecure_tls: true,
+        ac_id: "5".into(),
+        wlan_user_ip: "192.0.2.99".into(),
+        wlan_user_mac: "001122334455".into(),
+        self_service_url: "http://198.51.100.77:8080/Self".into(),
+        hook_on_login: "C:\\secret\\script.cmd".into(),
+        ..Default::default()
+    };
+    cfg.normalize();
+    let exported = export_config_as_preset(&cfg, "my-school", "我的高校", "本部", false).unwrap();
+    assert_eq!(exported.id, "my-school");
+    assert_eq!(exported.protocol, "srun");
+    assert_eq!(exported.ac_id, "5");
+    assert!(exported.portal_host.is_empty());
+    let exported_str = serde_json::to_string(&exported).unwrap();
+    assert!(!exported_str.contains("198.51.100.77"));
+    assert!(!exported_str.contains("192.0.2.99"));
+    assert!(!exported_str.contains("001122334455"));
+    assert!(!exported_str.contains("secret"));
+
+    let exported_with_host = export_config_as_preset(&cfg, "my-school", "我的高校", "", true).unwrap();
+    assert_eq!(exported_with_host.portal_host, "198.51.100.77");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn diag_bundle_includes_presets_summary_and_custom_rule_flag_without_leaks() {
+    use halcyon_core::config::PROTO_CUSTOM;
+    use halcyon_core::portal::custom::{CustomPortalRule, CustomRequestRule};
+
+    let cfg = Config {
+        preset_id: "generic-srun".into(),
+        protocol: PROTO_CUSTOM.into(),
+        portal_host: "198.51.100.42".into(),
+        portal_port: 80,
+        custom_rule: Some(CustomPortalRule {
+            version: 1,
+            login: CustomRequestRule {
+                method: "post".into(),
+                path: "/login".into(),
+                success_contains: vec!["ok".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let store = Arc::new(AccountStore::new(
+        temp_dir("diag_custom").join("a.txt"),
+        Arc::new(PlaintextProtector),
+        None,
+    ));
+    let eng = LoginEngine::new(
+        cfg.clone(),
+        store,
+        Arc::new(NetAddrResolver::new("".into(), 0, "".into(), "".into(), Arc::new(DefaultNetInfo))),
+        Arc::new(Logger::new(None)),
+        Arc::new(NoopNotifier),
+    );
+    let bundle = build_bundle(
+        "3.2.0",
+        "user",
+        &cfg,
+        &[],
+        eng.status(),
+        DiagResult {
+            probe_results: vec![],
+            portal_ok: false,
+            self_check: vec![],
+            accounts: 0,
+            online: false,
+        },
+        None,
+        &[],
+    );
+    assert!(bundle.config.has_custom_rule);
+    assert_eq!(bundle.config.preset_origin, "builtin");
+    assert_eq!(bundle.presets.builtin_count, 38);
+    let dumped = serde_json::to_string(&bundle).unwrap();
+    assert!(!dumped.contains("198.51.100.42"));
+}
+

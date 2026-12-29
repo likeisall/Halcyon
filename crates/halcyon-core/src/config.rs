@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
+use crate::portal::custom::CustomPortalRule;
 use crate::presets::Preset;
 use crate::profiles::{normalize_profiles, NetworkProfile};
 use crate::schedule::{
@@ -21,6 +22,7 @@ pub const PROTO_ACSETTING: &str = "acsetting";
 pub const PROTO_DRCOM: &str = "drcom";
 pub const PROTO_SRUN: &str = "srun";
 pub const PROTO_RUIJIE: &str = "ruijie";
+pub const PROTO_CUSTOM: &str = "custom";
 
 fn is_false(v: &bool) -> bool {
     !*v
@@ -59,6 +61,8 @@ pub struct Config {
     pub js_version: String,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub carriers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_rule: Option<CustomPortalRule>,
 
     pub probe_urls: Vec<String>,
     pub interval_seconds: i32,
@@ -141,6 +145,7 @@ impl Default for Config {
             ruijie_service: String::new(),
             js_version: "4.1.3".to_string(),
             carriers: BTreeMap::new(),
+            custom_rule: None,
             probe_urls: default_probe_urls(),
             interval_seconds: 60,
             login_retry_count: 3,
@@ -235,6 +240,7 @@ pub struct ConfigPatch {
     pub ruijie_service: Option<String>,
     pub js_version: Option<String>,
     pub carriers: Option<BTreeMap<String, String>>,
+    pub custom_rule: Option<CustomPortalRule>,
     pub probe_urls: Option<Vec<String>>,
     pub interval_seconds: Option<i32>,
     pub login_retry_count: Option<i32>,
@@ -292,6 +298,9 @@ impl ConfigPatch {
         set_if!(ruijie_service);
         set_if!(js_version);
         set_if!(carriers);
+        if let Some(ref v) = self.custom_rule {
+            cfg.custom_rule = Some(v.clone());
+        }
         set_if!(probe_urls);
         set_if!(interval_seconds);
         set_if!(login_retry_count);
@@ -350,6 +359,7 @@ impl Config {
                 PROTO_DRCOM,
                 PROTO_SRUN,
                 PROTO_RUIJIE,
+                PROTO_CUSTOM,
             ],
             PROTO_EPORTAL,
         );
@@ -358,6 +368,7 @@ impl Config {
             self.portal_port = if self.protocol == PROTO_DRCOM
                 || self.protocol == PROTO_SRUN
                 || self.protocol == PROTO_RUIJIE
+                || self.protocol == PROTO_CUSTOM
             {
                 if self.portal_scheme == "https" {
                     443
@@ -524,6 +535,7 @@ impl Config {
             self.js_version = p.js_version.clone();
         }
         self.carriers = p.carriers.clone();
+        self.custom_rule = p.custom_rule.clone();
         self.normalize();
     }
 

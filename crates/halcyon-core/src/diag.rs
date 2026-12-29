@@ -4,12 +4,25 @@ use crate::accounts::Account;
 use crate::config::Config;
 use crate::engine::{DiagResult, EngineStatus};
 use crate::portal::discovery::DiscoveryResult;
+use crate::presets;
 use crate::util::{format_local_datetime, now_unix_secs, sanitize_secrets};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PresetDiagSummary {
+    pub builtin_count: usize,
+    pub external_count: usize,
+    pub override_count: usize,
+    pub warnings_count: usize,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RedactedConfig {
     pub preset_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub preset_origin: String,
     pub protocol: String,
+    #[serde(default)]
+    pub has_custom_rule: bool,
     pub portal_scheme: String,
     pub portal_host_masked: String,
     pub portal_port: u16,
@@ -60,6 +73,8 @@ pub struct DiagBundle {
     pub daemon_mode: String,
     pub generated_at: String,
     pub config: RedactedConfig,
+    #[serde(default)]
+    pub presets: PresetDiagSummary,
     pub accounts: Vec<RedactedAccountSummary>,
     pub status: EngineStatus,
     pub diag: DiagResult,
@@ -322,6 +337,15 @@ pub fn build_bundle(
         })
         .collect();
 
+    let preset_report = presets::load_report();
+    let preset_origin = if cfg.preset_id.trim().is_empty() {
+        String::new()
+    } else {
+        presets::find(&cfg.preset_id)
+            .map(|p| p.origin)
+            .unwrap_or_default()
+    };
+
     DiagBundle {
         version: version.to_string(),
         os: std::env::consts::OS.to_string(),
@@ -330,7 +354,9 @@ pub fn build_bundle(
         generated_at: format_local_datetime(now_unix_secs()),
         config: RedactedConfig {
             preset_id: cfg.preset_id.clone(),
+            preset_origin,
             protocol: cfg.protocol.clone(),
+            has_custom_rule: cfg.custom_rule.is_some(),
             portal_scheme: cfg.portal_scheme.clone(),
             portal_host_masked: mask_host(&cfg.portal_host),
             portal_port: cfg.portal_port,
@@ -360,6 +386,12 @@ pub fn build_bundle(
             has_hook_on_login: !cfg.hook_on_login.trim().is_empty(),
             has_hook_on_offline: !cfg.hook_on_offline.trim().is_empty(),
             ui_theme: cfg.ui_theme.clone(),
+        },
+        presets: PresetDiagSummary {
+            builtin_count: preset_report.builtin_count,
+            external_count: preset_report.external_count,
+            override_count: preset_report.override_count,
+            warnings_count: preset_report.warnings.len(),
         },
         accounts: acct_summary,
         status,

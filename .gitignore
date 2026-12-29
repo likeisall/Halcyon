@@ -21,4 +21,5 @@ backup-before-migrate-*/
 .ipc.json
 .webview2/
 /icons/
+/presets/
 diag*.json

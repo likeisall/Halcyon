@@ -59,6 +59,10 @@ struct Flags {
     end: Option<String>,
     days: Option<String>,
     name: Option<String>,
+    id: Option<String>,
+    campus: Option<String>,
+    include_host: bool,
+    external_only: bool,
     threshold: Option<f64>,
     cooldown: Option<i32>,
     path: Option<String>,
@@ -87,6 +91,8 @@ fn parse_args(raw: &[String]) -> Result<(Vec<String>, Flags), String> {
             "--apply" | "-apply" => f.apply = true,
             "--allow-loopback" => f.allow_loopback = true,
             "--refresh-captcha" => f.refresh_captcha = true,
+            "--include-host" => f.include_host = true,
+            "--external" => f.external_only = true,
             "--data-dir" | "-data-dir" => f.data_dir = Some(PathBuf::from(next(&mut i, a)?)),
             "--hint" => f.hint = Some(next(&mut i, a)?),
             "--self-hint" => f.self_hint = Some(next(&mut i, a)?),
@@ -99,6 +105,8 @@ fn parse_args(raw: &[String]) -> Result<(Vec<String>, Flags), String> {
             "--end" => f.end = Some(next(&mut i, a)?),
             "--days" => f.days = Some(next(&mut i, a)?),
             "--name" => f.name = Some(next(&mut i, a)?),
+            "--id" => f.id = Some(next(&mut i, a)?),
+            "--campus" => f.campus = Some(next(&mut i, a)?),
             "--path" => f.path = Some(next(&mut i, a)?),
             "--threshold" => {
                 let v = next(&mut i, a)?;
@@ -221,6 +229,10 @@ pub fn run() -> i32 {
         platform::attach_parent_console();
     }
 
+    if !matches!(cmd.as_deref(), Some("version") | Some("help")) {
+        let _ = presets::configure_external_dir(&data_dir.join("presets"));
+    }
+
     match cmd.as_deref() {
         None => runtime::run_daemon(DaemonOptions {
             data_dir,
@@ -259,7 +271,7 @@ pub fn run() -> i32 {
         Some("diag") => cmd_diag(&data_dir, &flags),
         Some("selfservice") => cmd_selfservice(&data_dir, pos.get(1).map(String::as_str), &flags),
         Some("kick") => cmd_kick(&data_dir, pos.get(1).map(String::as_str), &flags),
-        Some("presets") => cmd_presets(pos.get(1..).unwrap_or(&[]), &flags),
+        Some("presets") => cmd_presets(&data_dir, pos.get(1..).unwrap_or(&[]), &flags),
         Some("profiles") => cmd_profiles(&data_dir, pos.get(1..).unwrap_or(&[]), &flags),
         Some("schedule") => cmd_schedule(&data_dir, pos.get(1..).unwrap_or(&[]), &flags),
         Some("accounts") => cmd_accounts(&data_dir, pos.get(1..).unwrap_or(&[]), &flags),
@@ -874,31 +886,310 @@ fn cmd_kick(data_dir: &Path, sid: Option<&str>, flags: &Flags) -> i32 {
     }
 }
 
-fn cmd_presets(rest: &[String], flags: &Flags) -> i32 {
-    let q = rest.join(" ");
-    let list = presets::search(&q);
-    if flags.json {
-        print_json(&list);
-        return 0;
+fn cmd_presets(data_dir: &Path, rest: &[String], flags: &Flags) -> i32 {
+    let sub = rest.first().map(|s| s.to_ascii_lowercase());
+    let ext_dir = data_dir.join("presets");
+    match sub.as_deref() {
+        Some("dir" | "info" | "meta") => {
+            if let Some(client) = IpcClient::from_dir(data_dir) {
+                if let Ok(v) = client.get_json("/api/presets/meta") {
+                    if flags.json {
+                        print_json(&v);
+                    } else {
+                        let d = v.get("external_dir").and_then(|x| x.as_str()).unwrap_or("");
+                        let bi = v.get("builtin_count").and_then(|x| x.as_u64()).unwrap_or(0);
+                        let ex = v.get("external_count").and_then(|x| x.as_u64()).unwrap_or(0);
+                        let ov = v.get("override_count").and_then(|x| x.as_u64()).unwrap_or(0);
+                        let tot = v.get("total_count").and_then(|x| x.as_u64()).unwrap_or(0);
+                        println!("外部预设目录：{d}");
+                        println!("预设统计：共 {tot} 条（内置 {bi}，外部 {ex}，覆盖内置 {ov}）");
+                        if let Some(arr) = v.get("warnings").and_then(|x| x.as_array()) {
+                            for w in arr {
+                                if let Some(s) = w.as_str() {
+                                    println!("  警告：{s}");
+                                }
+                            }
+                        }
+                    }
+                    return 0;
+                }
+            }
+            let report = presets::load_report();
+            if flags.json {
+                print_json(&report);
+            } else {
+                println!("外部预设目录：{}", ext_dir.display());
+                println!(
+                    "预设统计：共 {} 条（内置 {}，外部 {}，覆盖内置 {}）",
+                    report.total_count, report.builtin_count, report.external_count, report.override_count
+                );
+                for w in &report.warnings {
+                    println!("  警告：{w}");
+                }
+            }
+            0
+        }
+        Some("validate") => {
+            let Some(file) = rest.get(1).map(String::as_str) else {
+                print_err(flags.json, "用法：halcyon presets validate <预设文件.json>");
+                return 2;
+            };
+            let raw = match fs::read(file) {
+                Ok(b) => b,
+                Err(e) => {
+                    print_err(flags.json, &format!("读取预设文件失败：{e}"));
+                    return 1;
+                }
+            };
+            let text = halcyon_core::util::decode_text_bytes(&raw);
+            match presets::validate_presets_json(&text) {
+                Ok(res) => {
+                    if flags.json {
+                        print_json(&res);
+                    } else {
+                        println!("校验通过：共 {} 条有效预设：", res.presets.len());
+                        for p in &res.presets {
+                            println!("  - {} ({}) [{}]", p.id, p.display_name(), p.protocol);
+                        }
+                        for w in &res.warnings {
+                            println!("  提示：{w}");
+                        }
+                    }
+                    0
+                }
+                Err(e) => {
+                    print_err(flags.json, &e);
+                    1
+                }
+            }
+        }
+        Some("import") => {
+            let Some(file) = rest.get(1).map(String::as_str) else {
+                print_err(flags.json, "用法：halcyon presets import <预设文件.json>");
+                return 2;
+            };
+            let raw = match fs::read(file) {
+                Ok(b) => b,
+                Err(e) => {
+                    print_err(flags.json, &format!("读取预设文件失败：{e}"));
+                    return 1;
+                }
+            };
+            let text = halcyon_core::util::decode_text_bytes(&raw);
+            let fname = Path::new(file)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(str::to_string);
+            if let Some(client) = IpcClient::from_dir(data_dir) {
+                match client.post_json(
+                    "/api/presets/import",
+                    &json!({ "json": text, "filename": fname }),
+                ) {
+                    Ok(v) => {
+                        if flags.json {
+                            print_json(&v);
+                        } else {
+                            let saved = v.get("saved_file").and_then(|x| x.as_str()).unwrap_or("");
+                            let cnt = v
+                                .get("imported_ids")
+                                .and_then(|x| x.as_array())
+                                .map(|a| a.len())
+                                .unwrap_or(0);
+                            println!("已导入 {cnt} 条外部预设（保存为 {saved}，守护已热重载）");
+                        }
+                        return 0;
+                    }
+                    Err(e) => {
+                        print_err(flags.json, &e);
+                        return 1;
+                    }
+                }
+            }
+            match presets::import_presets_json(&ext_dir, &text, fname.as_deref()) {
+                Ok(res) => {
+                    if flags.json {
+                        print_json(&res);
+                    } else {
+                        println!(
+                            "已导入 {} 条外部预设（保存至 {}）",
+                            res.imported_ids.len(),
+                            ext_dir.join(&res.saved_file).display()
+                        );
+                    }
+                    0
+                }
+                Err(e) => {
+                    print_err(flags.json, &e);
+                    1
+                }
+            }
+        }
+        Some("remove" | "rm" | "delete") => {
+            let Some(id) = rest.get(1).map(String::as_str) else {
+                print_err(flags.json, "用法：halcyon presets remove <预设ID>");
+                return 2;
+            };
+            if let Some(client) = IpcClient::from_dir(data_dir) {
+                match client.post_json("/api/presets/remove", &json!({ "id": id })) {
+                    Ok(v) => {
+                        if flags.json {
+                            print_json(&v);
+                        } else {
+                            println!("已移除外部预设：{id}（守护已热重载）");
+                        }
+                        return 0;
+                    }
+                    Err(e) => {
+                        print_err(flags.json, &e);
+                        return 1;
+                    }
+                }
+            }
+            match presets::remove_external_preset(&ext_dir, id) {
+                Ok((true, report)) => {
+                    if flags.json {
+                        print_json(&json!({ "ok": true, "id": id, "meta": report }));
+                    } else {
+                        println!("已移除外部预设：{id}");
+                    }
+                    0
+                }
+                Ok((false, _)) => {
+                    print_err(flags.json, "未找到对应的外部预设");
+                    1
+                }
+                Err(e) => {
+                    print_err(flags.json, &e);
+                    1
+                }
+            }
+        }
+        Some("reload") => {
+            if let Some(client) = IpcClient::from_dir(data_dir) {
+                match client.post_json("/api/presets/reload", &json!({})) {
+                    Ok(v) => {
+                        if flags.json {
+                            print_json(&v);
+                        } else {
+                            let meta = v.get("meta");
+                            let tot = meta.and_then(|m| m.get("total_count")).and_then(|x| x.as_u64()).unwrap_or(0);
+                            let ex = meta.and_then(|m| m.get("external_count")).and_then(|x| x.as_u64()).unwrap_or(0);
+                            println!("守护已重新加载预设：共 {tot} 条（外部 {ex} 条）");
+                        }
+                        return 0;
+                    }
+                    Err(e) => {
+                        print_err(flags.json, &e);
+                        return 1;
+                    }
+                }
+            }
+            let report = presets::reload();
+            if flags.json {
+                print_json(&report);
+            } else {
+                println!(
+                    "已扫描外部预设目录：共 {} 条（内置 {}，外部 {}）",
+                    report.total_count, report.builtin_count, report.external_count
+                );
+            }
+            0
+        }
+        Some("export") => {
+            let id = flags.id.as_deref().unwrap_or("");
+            let name = flags.name.as_deref().unwrap_or("");
+            let campus = flags.campus.as_deref().unwrap_or("");
+            let preset_res = if let Some(client) = IpcClient::from_dir(data_dir) {
+                client
+                    .post_json(
+                        "/api/presets/export",
+                        &json!({
+                            "id": id,
+                            "name": name,
+                            "campus": campus,
+                            "include_host": flags.include_host,
+                        }),
+                    )
+                    .and_then(|v| {
+                        v.get("preset")
+                            .cloned()
+                            .ok_or_else(|| "导出响应缺少 preset 字段".to_string())
+                    })
+            } else {
+                let (cfg, _) = Config::load_read_only(&data_dir.join("config.json"));
+                presets::export_config_as_preset(&cfg, id, name, campus, flags.include_host)
+                    .and_then(|p| serde_json::to_value(p).map_err(|e| e.to_string()))
+            };
+            let val = match preset_res {
+                Ok(v) => v,
+                Err(e) => {
+                    print_err(flags.json, &e);
+                    return 1;
+                }
+            };
+            let pretty = serde_json::to_string_pretty(&val).unwrap_or_default();
+            if flags.export_set {
+                let pid = val.get("id").and_then(|x| x.as_str()).unwrap_or("preset");
+                let dst = flags
+                    .export
+                    .as_ref()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| data_dir.join(format!("preset-{pid}.json")));
+                if let Err(e) = fs::write(&dst, format!("{pretty}\n").as_bytes()) {
+                    print_err(flags.json, &format!("写出预设文件失败：{e}"));
+                    return 1;
+                }
+                if flags.json {
+                    print_json(&json!({ "ok": true, "path": dst.display().to_string(), "preset": val }));
+                } else {
+                    println!("已导出纯净预设文件：{}", dst.display());
+                }
+            } else {
+                println!("{pretty}");
+            }
+            0
+        }
+        _ => {
+            let query_slice = if sub.as_deref() == Some("list") {
+                rest.get(1..).unwrap_or(&[])
+            } else {
+                rest
+            };
+            let q = query_slice.join(" ");
+            let mut list = presets::search(&q);
+            if flags.external_only {
+                list.retain(|p| p.is_external());
+            }
+            if flags.json {
+                print_json(&list);
+                return 0;
+            }
+            println!("共匹配 {} 条高校预设：", list.len());
+            for p in list {
+                let host = if p.portal_host.is_empty() {
+                    "(待填写/探测)"
+                } else {
+                    &p.portal_host
+                };
+                let origin_tag = match p.origin.as_str() {
+                    presets::ORIGIN_EXTERNAL => " [外部]",
+                    presets::ORIGIN_OVERRIDE => " [覆盖]",
+                    _ => "",
+                };
+                println!(
+                    "  {:<20} {:<24} {:<14} {}://{}:{}{}",
+                    p.id,
+                    p.display_name(),
+                    p.protocol,
+                    p.portal_scheme,
+                    host,
+                    p.portal_port,
+                    origin_tag
+                );
+            }
+            0
+        }
     }
-    println!("共匹配 {} 条高校预设：", list.len());
-    for p in list {
-        let host = if p.portal_host.is_empty() {
-            "(待填写/探测)"
-        } else {
-            &p.portal_host
-        };
-        println!(
-            "  {:<20} {:<24} {:<14} {}://{}:{}",
-            p.id,
-            p.display_name(),
-            p.protocol,
-            p.portal_scheme,
-            host,
-            p.portal_port
-        );
-    }
-    0
 }
 
 fn collect_network_snapshot(data_dir: &Path) -> NetworkSnapshot {
@@ -2576,7 +2867,8 @@ fn print_help() {
   diag [--export [文件]]              运行网络诊断或导出脱敏诊断包
   selfservice [序号|学号] [--captcha] 查询余额、套餐与在线设备
   kick <session_id> [--uid U]         强制下线指定在线设备
-  presets [关键词]                    查看/搜索内置 33+ 所高校预设
+  presets [关键词|list|dir|validate|import|remove|reload|export]
+                                      搜索内置与外部高校预设、校验导入与纯净导出
   profiles [list|snapshot|ignore-current|remove|mode]
                                       管理多网络情境与自动静默规则
   schedule [status|quiet|policy|balance|hook]
@@ -2671,5 +2963,35 @@ mod tests {
         assert_eq!(pos2, vec!["update"]);
         assert!(flags2.download_set);
         assert_eq!(flags2.download_dir.as_deref(), Some(Path::new("out_dir")));
+    }
+
+    #[test]
+    fn parse_args_supports_preset_flags() {
+        let raw: Vec<String> = [
+            "presets",
+            "export",
+            "--id",
+            "demo-u",
+            "--name",
+            "示例大学",
+            "--campus",
+            "南区",
+            "--include-host",
+            "--export",
+            "demo.json",
+            "--json",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let (pos, flags) = parse_args(&raw).unwrap();
+        assert_eq!(pos, vec!["presets", "export"]);
+        assert_eq!(flags.id.as_deref(), Some("demo-u"));
+        assert_eq!(flags.name.as_deref(), Some("示例大学"));
+        assert_eq!(flags.campus.as_deref(), Some("南区"));
+        assert!(flags.include_host);
+        assert!(flags.export_set);
+        assert_eq!(flags.export.as_deref(), Some("demo.json"));
+        assert!(flags.json);
     }
 }

@@ -1,3 +1,4 @@
+pub mod custom;
 pub mod discovery;
 pub mod ruijie;
 pub mod srun;
@@ -11,8 +12,10 @@ use serde_json::Value;
 use url::Url;
 
 use crate::config::{
-    Config, PROTO_ACSETTING, PROTO_DRCOM, PROTO_EPORTAL_LEGACY, PROTO_RUIJIE, PROTO_SRUN,
+    Config, PROTO_ACSETTING, PROTO_CUSTOM, PROTO_DRCOM, PROTO_EPORTAL_LEGACY, PROTO_RUIJIE,
+    PROTO_SRUN,
 };
+pub use custom::CustomRuleAdapter;
 pub use ruijie::RuijieAdapter;
 pub use srun::SrunAdapter;
 use crate::util::{
@@ -89,6 +92,8 @@ pub fn create_adapter(cfg: &Config, agent: Option<ureq::Agent>, status_port: u16
         Box::new(SrunAdapter::new(cfg.clone(), agent))
     } else if cfg.protocol.eq_ignore_ascii_case(PROTO_RUIJIE) {
         Box::new(RuijieAdapter::new(cfg.clone(), agent))
+    } else if cfg.protocol.eq_ignore_ascii_case(PROTO_CUSTOM) {
+        Box::new(CustomRuleAdapter::new(cfg.clone(), agent))
     } else {
         Box::new(DrComAdapter::new(cfg.clone(), agent, status_port))
     }

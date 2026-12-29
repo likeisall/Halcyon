@@ -1,0 +1,272 @@
+{
+  "schema": 1,
+  "id": "portal_custom_rule",
+  "kind": "portal",
+  "description": "Declarative custom portal rule (protocol=custom) replay: pre_login CSRF token extraction, post_json login with password_b64/password_md5 and mac_colon, form login already_online and hard_fail classification, session status, logout, and self_check.",
+  "cases": [
+    {
+      "id": "custom_prelogin_csrf_and_post_json",
+      "description": "GET pre_login extracts csrf token; POST JSON login interpolates account, password_b64, password_md5, ip, mac_colon, and csrf; matches success_json and msg_json_path",
+      "strict": true,
+      "config": {
+        "protocol": "custom",
+        "account_prefix": ",0,",
+        "custom_rule": {
+          "version": 1,
+          "pre_login": {
+            "method": "get",
+            "path": "/portal/init",
+            "extract": {
+              "csrf": "name=\"csrf_token\" value=\"([^\"]+)\""
+            }
+          },
+          "login": {
+            "method": "post_json",
+            "path": "/portal/api/login",
+            "headers": {
+              "X-Requested-With": "XMLHttpRequest"
+            },
+            "params": {
+              "user": "{{account}}",
+              "pass_b64": "{{password_b64}}",
+              "pass_md5": "{{password_md5}}",
+              "ip": "{{ip}}",
+              "mac": "{{mac_colon}}",
+              "csrf": "{{csrf}}"
+            },
+            "success_status": [200],
+            "success_json": {
+              "code": "0",
+              "data.ok": "true"
+            },
+            "msg_json_path": "msg"
+          }
+        }
+      },
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/portal/init",
+          "times": 1,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=utf-8"
+            },
+            "body_text": "<html><input type=\"hidden\" name=\"csrf_token\" value=\"tok_9f8e7d\"></html>"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/portal/api/login",
+          "times": 1,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/json; charset=utf-8"
+            },
+            "body_text": "{\"code\":0,\"msg\":\"登录放行\",\"data\":{\"ok\":true}}"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "login",
+          "args": {
+            "account": "20260001@unicom",
+            "password": "demo-pass-custom",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": true,
+            "msg": "登录放行",
+            "ret_code": "0"
+          },
+          "expect_requests": [
+            {
+              "method": "GET",
+              "path": "/portal/init"
+            },
+            {
+              "method": "POST",
+              "path": "/portal/api/login",
+              "headers": {
+                "x-requested-with": "XMLHttpRequest"
+              },
+              "body_contains": [
+                "\"user\":\",0,20260001@unicom\"",
+                "\"pass_b64\":\"ZGVtby1wYXNzLWN1c3RvbQ==\"",
+                "\"ip\":\"192.0.2.45\"",
+                "\"mac\":\"00:00:5e:00:53:01\"",
+                "\"csrf\":\"tok_9f8e7d\""
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "custom_form_already_online_and_hard_fail",
+      "description": "Form POST distinguishes already_online_contains (ret_code=2) and hard_fail_contains (ret_code=1) even on HTTP 200",
+      "strict": true,
+      "config": {
+        "protocol": "custom",
+        "custom_rule": {
+          "version": 1,
+          "login": {
+            "method": "post",
+            "path": "/auth/submit",
+            "params": {
+              "username": "{{account}}",
+              "password": "{{password}}"
+            },
+            "success_status": [200],
+            "success_contains": ["AUTH_OK"],
+            "already_online_contains": ["ALREADY_LOGGED_IN"],
+            "hard_fail_contains": ["INVALID_PASSWORD"],
+            "msg_regex": "message=([^;]+)"
+          }
+        }
+      },
+      "routes": [
+        {
+          "method": "POST",
+          "path": "/auth/submit",
+          "times": 1,
+          "response": {
+            "status": 200,
+            "body_text": "status=ALREADY_LOGGED_IN;message=终端已在线;"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/auth/submit",
+          "times": 1,
+          "response": {
+            "status": 200,
+            "body_text": "status=INVALID_PASSWORD;message=密码错误;"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "login",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-1",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": false,
+            "ret_code": "2",
+            "failure_kind": "AlreadyOnline",
+            "msg": "终端已在线"
+          }
+        },
+        {
+          "op": "login",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-wrong",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": false,
+            "ret_code": "1",
+            "failure_kind": "Hard",
+            "msg": "密码错误"
+          }
+        }
+      ]
+    },
+    {
+      "id": "custom_status_logout_and_self_check",
+      "description": "Custom rule session_status, logout, and self_check roundtrip",
+      "strict": true,
+      "config": {
+        "protocol": "custom",
+        "wlan_user_ip": "192.0.2.45",
+        "custom_rule": {
+          "version": 1,
+          "login": {
+            "method": "post",
+            "path": "/auth/login",
+            "params": { "u": "{{account}}", "p": "{{password}}" },
+            "success_contains": ["ok"]
+          },
+          "logout": {
+            "method": "get",
+            "path": "/auth/logout",
+            "query": { "ip": "{{ip}}" },
+            "success_json": { "status": "bye" },
+            "msg_json_path": "msg"
+          },
+          "status": {
+            "path": "/auth/status",
+            "online_json": { "online": "true" },
+            "uid_json_path": "uid"
+          }
+        }
+      },
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/auth/status",
+          "times": 2,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/json; charset=utf-8"
+            },
+            "body_text": "{\"online\":true,\"uid\":\"20260001\"}"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/auth/logout",
+          "query_contains": ["ip=192.0.2.45"],
+          "times": 1,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/json; charset=utf-8"
+            },
+            "body_text": "{\"status\":\"bye\",\"msg\":\"已成功注销\"}"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "session_status",
+          "expect": {
+            "session": {
+              "online": true,
+              "uid": "20260001"
+            }
+          }
+        },
+        {
+          "op": "logout",
+          "args": {
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": true,
+            "msg": "已成功注销",
+            "ret_code": "0"
+          }
+        },
+        {
+          "op": "self_check",
+          "expect": {
+            "issues#": 2
+          }
+        }
+      ]
+    }
+  ]
+}

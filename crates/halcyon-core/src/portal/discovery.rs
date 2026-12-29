@@ -9,8 +9,8 @@ use serde_json::Value;
 use url::Url;
 
 use crate::config::{
-    sanitize_host, Config, PROTO_ACSETTING, PROTO_DRCOM, PROTO_EPORTAL, PROTO_EPORTAL_LEGACY,
-    PROTO_RUIJIE, PROTO_SRUN,
+    sanitize_host, Config, PROTO_ACSETTING, PROTO_CUSTOM, PROTO_DRCOM, PROTO_EPORTAL,
+    PROTO_EPORTAL_LEGACY, PROTO_RUIJIE, PROTO_SRUN,
 };
 use crate::netaddr::NetInfoProvider;
 use crate::portal::PortalConfigInfo;
@@ -155,6 +155,7 @@ pub fn discover_with_agents(
         source: String,
         hint_srun: bool,
         hint_ruijie: bool,
+        hint_redirect_url: Option<String>,
     }
     let mut candidates: Vec<HostCandidate> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -163,6 +164,11 @@ pub fn discover_with_agents(
         if host.is_empty() || is_ignored_host(&host, opts.allow_loopback) {
             return;
         }
+        let redirect_hint = if raw.contains("://") && raw.contains('/') {
+            Some(raw.to_string())
+        } else {
+            None
+        };
         let key = host.to_ascii_lowercase();
         if seen.insert(key) {
             candidates.push(HostCandidate {
@@ -172,8 +178,9 @@ pub fn discover_with_agents(
                 source: src.to_string(),
                 hint_srun,
                 hint_ruijie,
+                hint_redirect_url: redirect_hint,
             });
-        } else if hint_srun || hint_ruijie {
+        } else if hint_srun || hint_ruijie || redirect_hint.is_some() {
             if let Some(item) = candidates
                 .iter_mut()
                 .find(|c| c.host.eq_ignore_ascii_case(&host))
@@ -189,6 +196,9 @@ pub fn discover_with_agents(
                 }
                 if item.port.is_none() {
                     item.port = port;
+                }
+                if item.hint_redirect_url.is_none() {
+                    item.hint_redirect_url = redirect_hint;
                 }
             }
         }
@@ -285,6 +295,7 @@ pub fn discover_with_agents(
             cand.port,
             cand.hint_srun,
             cand.hint_ruijie,
+            cand.hint_redirect_url.as_deref(),
             opts.existing_portal_port,
             opts.allow_loopback,
             agent,
@@ -319,11 +330,28 @@ pub fn discover_with_agents(
             for u in hit.extracted_urls {
                 scraped_urls.push((u, format!("登录页脚本提取（{source}）")));
             }
-            if let Some(p) = presets::match_host(&res.portal_host) {
+            if !hit.matched_preset_id.is_empty() {
+                if let Some(p) = presets::find(&hit.matched_preset_id) {
+                    res.matched_preset_id = p.id.clone();
+                    res.matched_preset_name = p.display_name();
+                } else {
+                    res.matched_preset_id = hit.matched_preset_id.clone();
+                }
+            } else if let Some(p) = presets::match_host(&res.portal_host) {
                 res.matched_preset_id = p.id.clone();
                 res.matched_preset_name = p.display_name();
             }
-            if res.protocol == PROTO_SRUN {
+            if res.protocol == PROTO_CUSTOM {
+                let label = if res.matched_preset_name.is_empty() {
+                    res.matched_preset_id.clone()
+                } else {
+                    res.matched_preset_name.clone()
+                };
+                res.notes.push(format!(
+                    "已匹配外部自定义规则预设「{}」：{}://{}:{}（协议=custom，来源={}）",
+                    label, res.portal_scheme, res.portal_host, res.portal_port, source
+                ));
+            } else if res.protocol == PROTO_SRUN {
                 let ver_part = if hit.srun_ver.is_empty() {
                     String::new()
                 } else {
@@ -447,6 +475,7 @@ pub fn discover_with_agents(
     res
 }
 
+#[derive(Default)]
 struct HostHit {
     scheme: String,
     port: u16,
@@ -463,6 +492,7 @@ struct HostHit {
     warnings: Vec<String>,
     extracted_urls: Vec<String>,
     unsupported_vendor: String,
+    matched_preset_id: String,
 }
 
 struct SrunProbeHit {
@@ -505,6 +535,7 @@ impl HostHit {
             warnings,
             extracted_urls,
             unsupported_vendor: String::new(),
+            matched_preset_id: String::new(),
         }
     }
 
@@ -535,6 +566,33 @@ impl HostHit {
             warnings,
             extracted_urls,
             unsupported_vendor: String::new(),
+            matched_preset_id: String::new(),
+        }
+    }
+
+    fn from_custom(
+        preset: &presets::Preset,
+        scheme: String,
+        port: u16,
+        insecure_tls: bool,
+        warnings: Vec<String>,
+        extracted_urls: Vec<String>,
+    ) -> Self {
+        Self {
+            scheme,
+            port,
+            insecure_tls,
+            protocol: PROTO_CUSTOM.to_string(),
+            http_method: if preset.http_method.is_empty() {
+                "post".to_string()
+            } else {
+                preset.http_method.clone()
+            },
+            account_prefix: preset.account_prefix.clone(),
+            warnings,
+            extracted_urls,
+            matched_preset_id: preset.id.clone(),
+            ..Default::default()
         }
     }
 }
@@ -710,6 +768,7 @@ fn probe_host(
     hint_port: Option<u16>,
     hint_srun: bool,
     hint_ruijie: bool,
+    hint_redirect_url: Option<&str>,
     existing_port: u16,
     allow_loopback: bool,
     agent: &ureq::Agent,
@@ -794,20 +853,33 @@ fn probe_host(
             return Some(HostHit {
                 scheme: "http".into(),
                 port: hint_port.unwrap_or(80),
-                insecure_tls: false,
-                protocol: String::new(),
-                http_method: String::new(),
-                account_prefix: String::new(),
                 js_version,
-                ac_id: String::new(),
-                srun_ver: String::new(),
-                ruijie_password_encrypt: None,
-                client_ip: String::new(),
-                config: None,
-                warnings: Vec::new(),
                 extracted_urls,
                 unsupported_vendor: v.to_string(),
+                ..Default::default()
             });
+        }
+        if let Some(preset) = match_custom_preset_by_html(&root_html, hint_redirect_url) {
+            let sc = hint_scheme
+                .map(str::to_string)
+                .filter(|s| !s.is_empty())
+                .or_else(|| (!preset.portal_scheme.is_empty()).then(|| preset.portal_scheme.clone()))
+                .unwrap_or_else(|| "http".to_string());
+            let port = hint_port
+                .or_else(|| (preset.portal_port > 0).then_some(preset.portal_port))
+                .unwrap_or(if sc == "https" { 443 } else { 80 });
+            let mut warnings = Vec::new();
+            if root_insecure {
+                warnings.push("门户 HTTPS 使用自签名证书，已自动标记跳过证书校验（insecure_tls）".to_string());
+            }
+            return Some(HostHit::from_custom(
+                &preset,
+                sc,
+                port,
+                root_insecure || preset.insecure_tls,
+                warnings,
+                extracted_urls,
+            ));
         }
         if is_ruijie_marker("", &root_html) {
             if let Some(probe) =
@@ -1007,7 +1079,7 @@ fn probe_host(
             config: Some(info),
             warnings,
             extracted_urls,
-            unsupported_vendor: String::new(),
+            ..Default::default()
         });
     }
 
@@ -1016,38 +1088,23 @@ fn probe_host(
         return Some(HostHit {
             scheme: "http".into(),
             port: hint_port.or(a41_port).unwrap_or(801),
-            insecure_tls: false,
             protocol: PROTO_EPORTAL_LEGACY.into(),
             http_method: "get".into(),
             account_prefix: "auto".into(),
             js_version,
-            ac_id: String::new(),
-            srun_ver: String::new(),
-            ruijie_password_encrypt: None,
-            client_ip: String::new(),
-            config: None,
-            warnings: Vec::new(),
             extracted_urls,
-            unsupported_vendor: String::new(),
+            ..Default::default()
         });
     }
     if hint_acsetting {
         return Some(HostHit {
             scheme: "http".into(),
             port: hint_port.or(a41_port).unwrap_or(801),
-            insecure_tls: false,
             protocol: PROTO_ACSETTING.into(),
             http_method: "post".into(),
-            account_prefix: String::new(),
             js_version,
-            ac_id: String::new(),
-            srun_ver: String::new(),
-            ruijie_password_encrypt: None,
-            client_ip: String::new(),
-            config: None,
-            warnings: Vec::new(),
             extracted_urls,
-            unsupported_vendor: String::new(),
+            ..Default::default()
         });
     }
     let chk_port = hint_port.unwrap_or(80);
@@ -1055,19 +1112,11 @@ fn probe_host(
         return Some(HostHit {
             scheme: "http".into(),
             port: chk_port,
-            insecure_tls: false,
             protocol: PROTO_DRCOM.into(),
             http_method: if hint_post { "post" } else { "get" }.into(),
-            account_prefix: String::new(),
             js_version,
-            ac_id: String::new(),
-            srun_ver: String::new(),
-            ruijie_password_encrypt: None,
-            client_ip: String::new(),
-            config: None,
-            warnings: Vec::new(),
             extracted_urls,
-            unsupported_vendor: String::new(),
+            ..Default::default()
         });
     }
     let chk_url = format!("http://{host}:{chk_port}/drcom/chkstatus?callback=dr1002");
@@ -1077,19 +1126,12 @@ fn probe_host(
                 return Some(HostHit {
                     scheme: "http".into(),
                     port: chk_port,
-                    insecure_tls: false,
                     protocol: PROTO_DRCOM.into(),
                     http_method: "get".into(),
-                    account_prefix: String::new(),
                     js_version,
-                    ac_id: String::new(),
-                    srun_ver: String::new(),
-                    ruijie_password_encrypt: None,
-                    client_ip: String::new(),
-                    config: None,
                     warnings: vec!["通过 /drcom/chkstatus 识别为经典 Dr.COM，若登录失败可切换 GET/POST 或 ACSetting".into()],
                     extracted_urls,
-                    unsupported_vendor: String::new(),
+                    ..Default::default()
                 });
             }
         }
@@ -1119,6 +1161,128 @@ fn probe_host(
         return Some(HostHit::from_ruijie(probe, warnings, extracted_urls));
     }
 
+    // 5. Check community external presets that declare custom `detect` fingerprints.
+    if let Some(hit) = probe_custom_presets(
+        host,
+        hint_scheme,
+        hint_port,
+        hint_redirect_url,
+        agent,
+        agent_insecure,
+        extracted_urls,
+    ) {
+        return Some(hit);
+    }
+
+    None
+}
+
+fn match_custom_preset_by_html(html: &str, redirect_url: Option<&str>) -> Option<presets::Preset> {
+    let custom_list = presets::custom_detect_presets();
+    if custom_list.is_empty() {
+        return None;
+    }
+    let html_low = html.to_lowercase();
+    let redir_low = redirect_url.unwrap_or("").to_lowercase();
+    for p in custom_list {
+        let Some(det) = p.custom_rule.as_ref().and_then(|r| r.detect.as_ref()) else {
+            continue;
+        };
+        let redir_hit = !redir_low.is_empty()
+            && det
+                .redirect_contains
+                .iter()
+                .any(|pat| !pat.trim().is_empty() && redir_low.contains(&pat.trim().to_lowercase()));
+        let body_hit = !html_low.is_empty()
+            && det
+                .body_contains
+                .iter()
+                .any(|pat| !pat.trim().is_empty() && html_low.contains(&pat.trim().to_lowercase()));
+        if redir_hit || body_hit {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn probe_custom_presets(
+    host: &str,
+    hint_scheme: Option<&str>,
+    hint_port: Option<u16>,
+    hint_redirect_url: Option<&str>,
+    agent: &ureq::Agent,
+    agent_insecure: &ureq::Agent,
+    extracted_urls: Vec<String>,
+) -> Option<HostHit> {
+    let custom_list = presets::custom_detect_presets();
+    if custom_list.is_empty() {
+        return None;
+    }
+    if let Some(redir) = hint_redirect_url {
+        if let Some(p) = match_custom_preset_by_html("", Some(redir)) {
+            let sc = hint_scheme
+                .map(str::to_string)
+                .filter(|s| !s.is_empty())
+                .or_else(|| (!p.portal_scheme.is_empty()).then(|| p.portal_scheme.clone()))
+                .unwrap_or_else(|| "http".to_string());
+            let port = hint_port
+                .or_else(|| (p.portal_port > 0).then_some(p.portal_port))
+                .unwrap_or(if sc == "https" { 443 } else { 80 });
+            return Some(HostHit::from_custom(
+                &p,
+                sc,
+                port,
+                p.insecure_tls,
+                Vec::new(),
+                extracted_urls,
+            ));
+        }
+    }
+    for p in custom_list {
+        let Some(det) = p.custom_rule.as_ref().and_then(|r| r.detect.as_ref()) else {
+            continue;
+        };
+        if det.paths.is_empty() || det.body_contains.is_empty() {
+            continue;
+        }
+        let sc = hint_scheme
+            .map(str::to_string)
+            .filter(|s| !s.is_empty())
+            .or_else(|| (!p.portal_scheme.is_empty()).then(|| p.portal_scheme.clone()))
+            .unwrap_or_else(|| "http".to_string());
+        let port = hint_port
+            .or_else(|| (p.portal_port > 0).then_some(p.portal_port))
+            .unwrap_or(if sc == "https" { 443 } else { 80 });
+        let auth = if (sc == "http" && port == 80) || (sc == "https" && port == 443) {
+            fmt_url_host(host)
+        } else {
+            format!("{}:{port}", fmt_url_host(host))
+        };
+        for path in &det.paths {
+            let url = format!("{sc}://{auth}{}", path.trim());
+            if let Some((body, insecure)) = try_get_text(agent, agent_insecure, &url) {
+                let low = body.to_lowercase();
+                if det
+                    .body_contains
+                    .iter()
+                    .any(|pat| !pat.trim().is_empty() && low.contains(&pat.trim().to_lowercase()))
+                {
+                    let mut warnings = Vec::new();
+                    if insecure {
+                        warnings.push("门户 HTTPS 使用自签名证书，已自动标记跳过证书校验（insecure_tls）".to_string());
+                    }
+                    return Some(HostHit::from_custom(
+                        &p,
+                        sc,
+                        port,
+                        insecure || p.insecure_tls,
+                        warnings,
+                        extracted_urls,
+                    ));
+                }
+            }
+        }
+    }
     None
 }
 

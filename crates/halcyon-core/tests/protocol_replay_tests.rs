@@ -814,6 +814,7 @@ const CONFIG_KEYS: &[&str] = &[
     "probe_urls",
     "hard_fail_patterns",
     "self_service_url",
+    "custom_rule",
 ];
 
 fn build_config(port: u16, layers: &[&Map<String, Value>]) -> Result<Config, String> {
@@ -1278,12 +1279,17 @@ fn privacy_violations(text: &str) -> Vec<String> {
         let is_ruijie_rsa_hex = p.len() >= 32
             && p.len().is_multiple_of(4)
             && p.bytes().all(|b| b.is_ascii_hexdigit());
+        let is_template_placeholder = matches!(
+            p,
+            "{{password}}" | "{{password_b64}}" | "{{password_md5}}" | "{{password_sha1}}"
+        );
         if !(p.is_empty()
             || p.starts_with("demo-pass-")
             || p == "***"
             || p == "123"
             || is_srun_md5
-            || is_ruijie_rsa_hex)
+            || is_ruijie_rsa_hex
+            || is_template_placeholder)
         {
             v.push(format!("password-like value `{p}` (only `demo-pass-*` allowed)"));
         }

@@ -449,19 +449,32 @@
         <section id="set-network" hidden>
           <div class="sec-head first">
             <span class="sec-label">高校预设与自动探测</span>
-            <span class="sec-meta mono" id="presetCountMeta">34 条预设</span>
+            <span class="sec-meta mono" id="presetCountMeta">38 条预设</span>
           </div>
           <div class="list">
             <div class="row pref stack-sm">
               <div class="who">
                 <div class="name">高校预设</div>
-                <div class="sub" id="presetCurSub">覆盖 33 所 Dr.COM / 华为高校</div>
+                <div class="sub" id="presetCurSub">覆盖 Dr.COM / 华为 / 深澜 / 锐捷及外部自定义预设</div>
               </div>
               <div class="preset-box">
                 <input type="search" id="presetSearch" class="inp" placeholder="搜索学校名称、协议或 ID…" autocomplete="off" spellcheck="false">
               </div>
             </div>
             <div class="preset-results" id="presetResults" hidden></div>
+
+            <div class="row pref stack-sm">
+              <div class="who">
+                <div class="name">外部预设与社区适配</div>
+                <div class="sub" id="presetExtSub">支持从 presets/ 热加载、JSON 校验导入与纯净导出分享</div>
+              </div>
+              <div class="inline-grp">
+                <button type="button" class="text" id="presetReloadBtn">重新扫描</button>
+                <button type="button" class="btn ghost sm" id="presetExportBtn">导出当前</button>
+                <button type="button" class="btn ghost sm" id="presetImportToggleBtn">导入管理</button>
+              </div>
+            </div>
+            <div class="inline-panel" id="presetManageBox" hidden></div>
 
             <div class="row pref stack-sm">
               <div class="who">
@@ -528,6 +541,7 @@
                 <option value="drcom">drcom（经典 /drcom/login）</option>
                 <option value="srun">srun（深澜 Srun3K / Srun4K）</option>
                 <option value="ruijie">ruijie（锐捷 ePortal）</option>
+                <option value="custom">custom（外部自定义规则）</option>
               </select>
             </div>
             <div class="row pref">

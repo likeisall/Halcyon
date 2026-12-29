@@ -214,6 +214,8 @@
     carrierOptions: [['校园网', ''], ['中国联通', '@unicom'], ['中国移动', '@cmcc'], ['中国电信', '@telecom']],
     presets: [],
     presetsLoaded: false,
+    presetsMeta: null,
+    presetPanelMode: null,
     autostart: false,
     service: { supported: false, installed: false, running: false, state_text: '未安装' },
     selfService: null,
@@ -543,6 +545,19 @@
       try {
         state.lowBalanceAlert = JSON.parse(e.data);
         renderLowBalanceUi();
+      } catch (_) {}
+    });
+    es.addEventListener('presets', (e) => {
+      if (IS_PANEL) return;
+      try {
+        const d = JSON.parse(e.data);
+        if (Array.isArray(d.presets)) {
+          state.presets = d.presets;
+          state.presetsLoaded = true;
+        }
+        if (d.meta) state.presetsMeta = d.meta;
+        updatePresetMetaUi();
+        if (state.presetPanelMode === 'manage') renderPresetManageBox();
       } catch (_) {}
     });
     es.addEventListener('log', (e) => {
@@ -1532,7 +1547,7 @@
     if (c.preset_id) {
       $('presetCurSub').textContent = `当前预设：${c.preset_id}（可随时搜索切换）`;
     } else {
-      $('presetCurSub').textContent = '覆盖 35+ 所 Dr.COM / 华为 / 深澜高校与通用模板';
+      $('presetCurSub').textContent = '覆盖 Dr.COM / 华为 / 深澜 / 锐捷及外部自定义预设';
     }
     setCfgDirty(false);
     renderProfilesSection();
@@ -1671,6 +1686,7 @@
                   <option value="drcom" ${ov.protocol === 'drcom' ? 'selected' : ''}>drcom</option>
                   <option value="srun" ${ov.protocol === 'srun' ? 'selected' : ''}>srun</option>
                   <option value="ruijie" ${ov.protocol === 'ruijie' ? 'selected' : ''}>ruijie</option>
+                  <option value="custom" ${ov.protocol === 'custom' ? 'selected' : ''}>custom</option>
                 </select>
               </div>
             </div>
@@ -2363,36 +2379,266 @@
     }
   }
 
-  async function ensurePresetsLoaded() {
-    if (state.presetsLoaded) return;
+  function updatePresetMetaUi() {
+    const meta = state.presetsMeta;
+    const countEl = $('presetCountMeta');
+    const subEl = $('presetExtSub');
+    if (!countEl) return;
+    if (meta) {
+      if (meta.external_count > 0) {
+        countEl.textContent = `${meta.builtin_count} 内置 · ${meta.external_count} 外部`;
+      } else {
+        countEl.textContent = `${meta.total_count} 条预设`;
+      }
+      if (subEl) {
+        const warnPart = meta.warnings && meta.warnings.length ? ` · ${meta.warnings.length} 条加载警告` : '';
+        if (meta.external_count > 0) {
+          subEl.textContent = `已热加载 ${meta.external_count} 条外部预设（覆盖内置 ${meta.override_count} 条）${warnPart}`;
+        } else {
+          subEl.textContent = `支持从 presets/ 热加载、JSON 校验导入与纯净导出分享${warnPart}`;
+        }
+      }
+    } else if (state.presets.length) {
+      countEl.textContent = `${state.presets.length} 条预设`;
+    }
+  }
+
+  async function ensurePresetsLoaded(force = false) {
+    if (state.presetsLoaded && !force) return;
     try {
-      state.presets = await api('/api/presets');
+      const [list, meta] = await Promise.all([
+        api('/api/presets'),
+        api('/api/presets/meta').catch(() => null),
+      ]);
+      state.presets = list;
+      if (meta) state.presetsMeta = meta;
       state.presetsLoaded = true;
-      $('presetCountMeta').textContent = `${state.presets.length} 条预设`;
+      updatePresetMetaUi();
     } catch (_) {}
+  }
+
+  function renderPresetManageBox() {
+    const box = $('presetManageBox');
+    if (!box) return;
+    box.hidden = false;
+    state.presetPanelMode = 'manage';
+    const extList = state.presets.filter((p) => p.origin === 'external' || p.origin === 'override');
+    const warnings = state.presetsMeta?.warnings || [];
+    const extRows = extList.length
+      ? `<div class="preset-ext-list">${extList.map((p) => {
+          const title = p.campus ? `${p.name}（${p.campus}）` : p.name;
+          const badge = p.origin === 'override' ? '<span class="tag warn">覆盖内置</span>' : '<span class="tag ok">外部</span>';
+          const src = p.source_file ? ` · ${esc(p.source_file)}` : '';
+          return `<div class="preset-ext-item">
+            <div>
+              <strong>${esc(title)}</strong> <span class="mono">${esc(p.id)}</span>
+              <div class="ps mono">${esc(p.protocol)}${src}</div>
+            </div>
+            <div class="inline-grp">
+              ${badge}
+              <button type="button" class="text danger" data-rm-preset="${esc(p.id)}">移除</button>
+            </div>
+          </div>`;
+        }).join('')}</div>`
+      : '<div class="preset-msg">当前尚未导入外部预设（可将 .json 放入数据目录 presets/ 或在上方导入）。</div>';
+    const warnHtml = warnings.length
+      ? `<ul>${warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul>`
+      : '';
+    box.innerHTML = `<div class="ip-head">
+        <span class="ip-title">导入外部预设 JSON（支持单条、数组或 custom 规则）</span>
+        <div class="inline-grp">
+          <input type="file" id="presetFileInp" accept=".json,application/json" hidden>
+          <button type="button" class="btn ghost xs" id="presetPickFileBtn">选择文件…</button>
+          <button type="button" class="btn ghost xs" id="presetValidateBtn">仅校验</button>
+          <button type="button" class="btn primary xs" id="presetDoImportBtn">校验并导入</button>
+          <button type="button" class="text" id="presetCloseBoxBtn">收起</button>
+        </div>
+      </div>
+      <textarea id="presetImportJson" class="preset-json-area" spellcheck="false" placeholder='粘贴预设 JSON，例如：{"id":"my-school","name":"示例大学","protocol":"srun","portal_scheme":"http","portal_port":80,"ac_id":"1"}'></textarea>
+      <div class="preset-msg" id="presetImportStatus"></div>
+      ${warnHtml}
+      ${extRows}`;
+
+    let pickedName = null;
+    $('presetCloseBoxBtn')?.addEventListener('click', () => {
+      box.hidden = true;
+      state.presetPanelMode = null;
+    });
+    $('presetPickFileBtn')?.addEventListener('click', () => $('presetFileInp')?.click());
+    $('presetFileInp')?.addEventListener('change', async (ev) => {
+      const f = ev.target.files?.[0];
+      if (!f) return;
+      pickedName = f.name;
+      try {
+        $('presetImportJson').value = await f.text();
+        $('presetImportStatus').className = 'preset-msg';
+        $('presetImportStatus').textContent = `已载入文件 ${f.name}，可点击「仅校验」或「校验并导入」`;
+      } catch (e) {
+        $('presetImportStatus').className = 'preset-msg err';
+        $('presetImportStatus').textContent = `读取文件失败：${e.message}`;
+      }
+    });
+    $('presetValidateBtn')?.addEventListener('click', async () => {
+      const txt = $('presetImportJson').value.trim();
+      const st = $('presetImportStatus');
+      if (!txt) { st.className = 'preset-msg err'; st.textContent = '请先粘贴或选择预设 JSON'; return; }
+      try {
+        const res = await api('/api/presets/validate', { method: 'POST', body: { json: txt } });
+        const warns = res.warnings && res.warnings.length ? `（提示：${res.warnings.join('；')}）` : '';
+        st.className = 'preset-msg ok';
+        st.textContent = `校验通过：共 ${res.presets.length} 条有效预设${warns}`;
+      } catch (e) {
+        st.className = 'preset-msg err';
+        st.textContent = `校验失败：${e.message}`;
+      }
+    });
+    $('presetDoImportBtn')?.addEventListener('click', async () => {
+      const txt = $('presetImportJson').value.trim();
+      const st = $('presetImportStatus');
+      if (!txt) { st.className = 'preset-msg err'; st.textContent = '请先粘贴或选择预设 JSON'; return; }
+      try {
+        const res = await api('/api/presets/import', {
+          method: 'POST',
+          body: { json: txt, filename: pickedName },
+        });
+        if (Array.isArray(res.presets)) {
+          state.presets = res.presets;
+          state.presetsLoaded = true;
+        }
+        if (res.meta) state.presetsMeta = res.meta;
+        updatePresetMetaUi();
+        renderPresetManageBox();
+        toast(`已导入 ${res.imported_ids.length} 条外部预设（${res.saved_file}）`, 2800);
+      } catch (e) {
+        st.className = 'preset-msg err';
+        st.textContent = `导入失败：${e.message}`;
+      }
+    });
+    box.querySelectorAll('[data-rm-preset]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const id = btn.dataset.rmPreset;
+        try {
+          const res = await api('/api/presets/remove', { method: 'POST', body: { id } });
+          if (Array.isArray(res.presets)) {
+            state.presets = res.presets;
+            state.presetsLoaded = true;
+          }
+          if (res.meta) state.presetsMeta = res.meta;
+          updatePresetMetaUi();
+          renderPresetManageBox();
+          toast(`已移除外部预设：${id}`);
+        } catch (e) { toast(e.message); }
+      });
+    });
+  }
+
+  async function renderPresetExportBox() {
+    const box = $('presetManageBox');
+    if (!box) return;
+    box.hidden = false;
+    state.presetPanelMode = 'export';
+    const c = state.config || {};
+    box.innerHTML = `<div class="ip-head">
+        <span class="ip-title">导出当前配置为纯净预设 JSON（不含账号、密码与本机 IP/MAC）</span>
+        <button type="button" class="text" id="presetCloseExpBtn">收起</button>
+      </div>
+      <div class="ed-grid" style="margin-top:8px">
+        <div class="ed-field">
+          <label>预设 ID（英文/数字/-）</label>
+          <input type="text" id="expPresetId" class="inp full mono" value="${esc(c.preset_id || 'my-campus')}">
+        </div>
+        <div class="ed-field">
+          <label>学校名称</label>
+          <input type="text" id="expPresetName" class="inp full" placeholder="例如 示例大学">
+        </div>
+      </div>
+      <div class="inline-grp" style="margin-top:8px;justify-content:space-between;width:100%">
+        <label style="font-size:0.84rem;color:var(--muted);display:inline-flex;align-items:center;gap:6px">
+          <input type="checkbox" id="expIncludeHost"> 包含门户地址（对外提交 PR 请按需隐去敏感 IP）
+        </label>
+        <div class="inline-grp">
+          <button type="button" class="btn ghost xs" id="expGenBtn">刷新预览</button>
+          <button type="button" class="btn ghost xs" id="expCopyBtn">复制</button>
+          <button type="button" class="btn primary xs" id="expDownloadBtn">下载 .json</button>
+        </div>
+      </div>
+      <textarea id="expPresetOut" class="preset-json-area" readonly spellcheck="false"></textarea>
+      <div class="preset-msg" id="expPresetStatus"></div>`;
+
+    const refresh = async () => {
+      const st = $('expPresetStatus');
+      try {
+        const res = await api('/api/presets/export', {
+          method: 'POST',
+          body: {
+            id: $('expPresetId').value.trim(),
+            name: $('expPresetName').value.trim(),
+            include_host: $('expIncludeHost').checked,
+          },
+        });
+        $('expPresetOut').value = res.json || JSON.stringify(res.preset, null, 2);
+        st.className = 'preset-msg ok';
+        st.textContent = `已生成校验通过的纯净预设（协议=${res.preset.protocol}）`;
+      } catch (e) {
+        st.className = 'preset-msg err';
+        st.textContent = `生成失败：${e.message}`;
+      }
+    };
+    $('presetCloseExpBtn')?.addEventListener('click', () => {
+      box.hidden = true;
+      state.presetPanelMode = null;
+    });
+    $('expGenBtn')?.addEventListener('click', refresh);
+    $('expIncludeHost')?.addEventListener('change', refresh);
+    $('expCopyBtn')?.addEventListener('click', async () => {
+      const txt = $('expPresetOut').value;
+      if (!txt) return;
+      try {
+        await navigator.clipboard.writeText(txt);
+        toast('已复制预设 JSON');
+      } catch (_) { toast('复制失败，请手动全选复制'); }
+    });
+    $('expDownloadBtn')?.addEventListener('click', () => {
+      const txt = $('expPresetOut').value;
+      if (!txt) return;
+      const fname = `${($('expPresetId').value.trim() || 'campus-preset').replace(/[^a-zA-Z0-9_-]/g, '-')}.json`;
+      const blob = new Blob([`${txt}\n`], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fname;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    });
+    await refresh();
   }
 
   function renderPresetResults(query) {
     const box = $('presetResults');
     const q = (query || '').trim().toLowerCase();
     const matches = q
-      ? state.presets.filter((p) => `${p.id} ${p.name} ${p.campus || ''} ${p.protocol} ${p.portal_host}`.toLowerCase().includes(q))
+      ? state.presets.filter((p) => `${p.id} ${p.name} ${p.campus || ''} ${p.protocol} ${p.portal_host} ${p.origin || ''}`.toLowerCase().includes(q))
       : state.presets.slice(0, 12);
     if (!matches.length) {
       box.hidden = false;
-      box.innerHTML = '<div class="sw-empty">未找到匹配高校，可选择「通用 Dr.COM」或使用自动探测</div>';
+      box.innerHTML = '<div class="sw-empty">未找到匹配高校，可选择通用预设、导入外部预设或使用自动探测</div>';
       return;
     }
     box.hidden = false;
     box.innerHTML = matches.map((p) => {
       const title = p.campus ? `${p.name}（${p.campus}）` : p.name;
       const host = p.portal_host ? `${p.portal_scheme}://${p.portal_host}:${p.portal_port}` : `端口 ${p.portal_port} · 待填写/探测`;
+      const originTag = p.origin === 'override'
+        ? '<span class="tag warn">覆盖</span>'
+        : p.origin === 'external'
+          ? '<span class="tag ok">外部</span>'
+          : '';
       return `<button type="button" class="preset-item" data-pid="${esc(p.id)}">
         <div>
           <div class="pn">${esc(title)}</div>
           <div class="ps mono">${esc(p.protocol)} · ${esc(host)}</div>
         </div>
-        <span class="tag">${esc(p.vendor || 'Dr.COM')}</span>
+        <div class="inline-grp">${originTag}<span class="tag">${esc(p.vendor || 'Dr.COM')}</span></div>
       </button>`;
     }).join('');
     box.querySelectorAll('.preset-item').forEach((b) => {
@@ -2889,6 +3135,42 @@
       if (!e.target.closest('#presetSearch') && !e.target.closest('#presetResults')) {
         $('presetResults').hidden = true;
       }
+    });
+
+    $('presetReloadBtn')?.addEventListener('click', async () => {
+      const btn = $('presetReloadBtn');
+      btn.disabled = true;
+      try {
+        const res = await api('/api/presets/reload', { method: 'POST', body: {} });
+        if (Array.isArray(res.presets)) {
+          state.presets = res.presets;
+          state.presetsLoaded = true;
+        }
+        if (res.meta) state.presetsMeta = res.meta;
+        updatePresetMetaUi();
+        if (state.presetPanelMode === 'manage') renderPresetManageBox();
+        toast(`已重新扫描：共 ${res.meta?.total_count ?? state.presets.length} 条预设（外部 ${res.meta?.external_count ?? 0} 条）`);
+      } catch (e) { toast(e.message); }
+      finally { btn.disabled = false; }
+    });
+    $('presetImportToggleBtn')?.addEventListener('click', async () => {
+      const box = $('presetManageBox');
+      if (!box.hidden && state.presetPanelMode === 'manage') {
+        box.hidden = true;
+        state.presetPanelMode = null;
+        return;
+      }
+      await ensurePresetsLoaded(true);
+      renderPresetManageBox();
+    });
+    $('presetExportBtn')?.addEventListener('click', async () => {
+      const box = $('presetManageBox');
+      if (!box.hidden && state.presetPanelMode === 'export') {
+        box.hidden = true;
+        state.presetPanelMode = null;
+        return;
+      }
+      await renderPresetExportBox();
     });
 
     $('discRunBtn').addEventListener('click', async () => {
@@ -3423,7 +3705,12 @@
         renderLowBalanceUi();
       } else {
         $('wModeBadge').hidden = state.mode !== 'service';
-        if (b.presets_count) $('presetCountMeta').textContent = `${b.presets_count} 条预设`;
+        if (b.presets_meta) {
+          state.presetsMeta = b.presets_meta;
+          updatePresetMetaUi();
+        } else if (b.presets_count) {
+          $('presetCountMeta').textContent = `${b.presets_count} 条预设`;
+        }
         renderStatusTab();
         renderSwitchLists();
         renderSelfService();

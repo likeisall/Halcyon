@@ -831,6 +831,7 @@ impl RequestHandler for ApiHandler {
                     "accounts_warning": accounts_warning,
                     "carrier_options": default_carrier_options(&eff.carriers),
                     "presets_count": presets::all().len(),
+                    "presets_meta": presets::load_report(),
                     "autostart": autostart,
                     "service": service,
                     "self_service": self_service,
@@ -1059,7 +1060,146 @@ impl RequestHandler for ApiHandler {
 
             ("GET", "/api/presets") => {
                 let q = req.query.get("q").map(String::as_str).unwrap_or("");
-                HttpResponse::ok_json(&presets::search(q))
+                let origin_filter = req.query.get("origin").map(String::as_str).unwrap_or("");
+                let mut list = presets::search(q);
+                if origin_filter.eq_ignore_ascii_case("external") {
+                    list.retain(|p| p.is_external());
+                } else if origin_filter.eq_ignore_ascii_case("builtin") {
+                    list.retain(|p| !p.is_external());
+                }
+                HttpResponse::ok_json(&list)
+            }
+
+            ("GET", "/api/presets/meta") => {
+                HttpResponse::ok_json(&presets::load_report())
+            }
+
+            ("POST", "/api/presets/reload") => {
+                let dir = s.data_dir.join("presets");
+                let report = presets::configure_external_dir(&dir);
+                let all = presets::all();
+                s.log.info(format!(
+                    "已重新扫描外部预设：共 {} 条（内置 {}，外部 {}，覆盖 {}）",
+                    report.total_count, report.builtin_count, report.external_count, report.override_count
+                ));
+                for w in &report.warnings {
+                    s.log.warn(format!("外部预设警告：{w}"));
+                }
+                s.bus.publish_json("presets", &json!({ "presets": &all, "meta": &report }));
+                HttpResponse::ok_json(&json!({
+                    "ok": true,
+                    "meta": report,
+                    "presets": all,
+                }))
+            }
+
+            ("POST", "/api/presets/validate") => {
+                #[derive(Deserialize, Default)]
+                struct Body {
+                    #[serde(default)]
+                    json: String,
+                }
+                let b: Body = match req.body_json() {
+                    Ok(v) => v,
+                    Err(e) => return HttpResponse::err_json(400, &format!("请求 JSON 无效: {e}")),
+                };
+                match presets::validate_presets_json(&b.json) {
+                    Ok(res) => HttpResponse::ok_json(&res),
+                    Err(e) => HttpResponse::err_json(400, &e),
+                }
+            }
+
+            ("POST", "/api/presets/import") => {
+                #[derive(Deserialize, Default)]
+                struct Body {
+                    #[serde(default)]
+                    json: String,
+                    #[serde(default)]
+                    filename: Option<String>,
+                }
+                let b: Body = match req.body_json() {
+                    Ok(v) => v,
+                    Err(e) => return HttpResponse::err_json(400, &format!("请求 JSON 无效: {e}")),
+                };
+                let dir = s.data_dir.join("presets");
+                match presets::import_presets_json(&dir, &b.json, b.filename.as_deref()) {
+                    Ok(mut res) => {
+                        res.report = presets::configure_external_dir(&dir);
+                        let all = presets::all();
+                        s.log.info(format!(
+                            "已导入外部预设 {} 条（{} -> {}）",
+                            res.imported_ids.len(),
+                            res.imported_ids.join(", "),
+                            res.saved_file
+                        ));
+                        s.bus.publish_json("presets", &json!({ "presets": &all, "meta": &res.report }));
+                        HttpResponse::ok_json(&json!({
+                            "ok": true,
+                            "imported_ids": res.imported_ids,
+                            "overridden_builtin_ids": res.overridden_builtin_ids,
+                            "saved_file": res.saved_file,
+                            "meta": res.report,
+                            "presets": all,
+                        }))
+                    }
+                    Err(e) => HttpResponse::err_json(400, &e),
+                }
+            }
+
+            ("POST", "/api/presets/remove") => {
+                #[derive(Deserialize, Default)]
+                struct Body {
+                    #[serde(default)]
+                    id: String,
+                }
+                let b: Body = match req.body_json() {
+                    Ok(v) => v,
+                    Err(e) => return HttpResponse::err_json(400, &format!("请求 JSON 无效: {e}")),
+                };
+                let dir = s.data_dir.join("presets");
+                match presets::remove_external_preset(&dir, &b.id) {
+                    Ok((true, _)) => {
+                        let report = presets::configure_external_dir(&dir);
+                        let all = presets::all();
+                        s.log.info(format!("已移除外部预设：{}", b.id.trim()));
+                        s.bus.publish_json("presets", &json!({ "presets": &all, "meta": &report }));
+                        HttpResponse::ok_json(&json!({
+                            "ok": true,
+                            "id": b.id.trim(),
+                            "meta": report,
+                            "presets": all,
+                        }))
+                    }
+                    Ok((false, _)) => HttpResponse::err_json(404, "未找到对应的外部预设"),
+                    Err(e) => HttpResponse::err_json(400, &e),
+                }
+            }
+
+            ("POST", "/api/presets/export") => {
+                #[derive(Deserialize, Default)]
+                struct Body {
+                    #[serde(default)]
+                    id: String,
+                    #[serde(default)]
+                    name: String,
+                    #[serde(default)]
+                    campus: String,
+                    #[serde(default)]
+                    include_host: bool,
+                }
+                let b: Body = req.body_json().unwrap_or_default();
+                let cfg = s.engine.config();
+                match presets::export_config_as_preset(&cfg, &b.id, &b.name, &b.campus, b.include_host) {
+                    Ok(preset) => {
+                        let pretty = serde_json::to_string_pretty(&preset).unwrap_or_default();
+                        HttpResponse::ok_json(&json!({
+                            "ok": true,
+                            "preset": preset,
+                            "json": pretty,
+                        }))
+                    }
+                    Err(e) => HttpResponse::err_json(400, &e),
+                }
             }
 
             ("POST", "/api/discover") => {
@@ -1801,6 +1941,17 @@ pub fn run_daemon(opts: DaemonOptions) -> i32 {
     ));
     if let Some(e) = cfg_err {
         log.warn(format!("加载 config.json 异常（已使用默认值）：{e}"));
+    }
+
+    let preset_report = presets::configure_external_dir(&opts.data_dir.join("presets"));
+    if preset_report.external_count > 0 {
+        log.info(format!(
+            "已加载外部预设 {} 条（覆盖内置 {} 条，总计 {} 条）",
+            preset_report.external_count, preset_report.override_count, preset_report.total_count
+        ));
+    }
+    for w in &preset_report.warnings {
+        log.warn(format!("外部预设警告：{w}"));
     }
 
     let store = make_account_store(&opts.data_dir, opts.is_service);
@@ -2626,5 +2777,85 @@ mod tests {
         assert_eq!(resolve_data_dir_from_exe_dir(&app_dir), app_dir);
 
         let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn presets_api_validate_import_reload_export_and_remove() {
+        let cfg = Config {
+            protocol: "srun".into(),
+            portal_scheme: "http".into(),
+            portal_host: "198.51.100.55".into(),
+            portal_port: 80,
+            ac_id: "3".into(),
+            ..Default::default()
+        };
+        let (dir, handler) = make_test_handler("user", cfg);
+
+        // 1. Reject invalid preset JSON
+        let bad = handler.handle(&make_req(
+            "POST",
+            "/api/presets/validate",
+            json!({ "json": "{\"id\":\"bad!id\",\"name\":\"X\",\"protocol\":\"unknown\"}" }),
+        ));
+        assert_eq!(bad.status, 400);
+
+        // 2. Validate & import a custom external preset
+        let preset_json = r#"{
+            "id": "api-test-campus",
+            "name": "接口测试大学",
+            "protocol": "custom",
+            "portal_scheme": "http",
+            "portal_port": 80,
+            "custom_rule": {
+                "version": 1,
+                "login": {
+                    "method": "post",
+                    "path": "/auth",
+                    "params": { "u": "{{account}}", "p": "{{password}}" },
+                    "success_contains": ["OK"]
+                }
+            }
+        }"#;
+        let vresp = handler.handle(&make_req(
+            "POST",
+            "/api/presets/validate",
+            json!({ "json": preset_json }),
+        ));
+        assert_eq!(vresp.status, 200);
+
+        let iresp = handler.handle(&make_req(
+            "POST",
+            "/api/presets/import",
+            json!({ "json": preset_json, "filename": "api-test-campus.json" }),
+        ));
+        assert_eq!(iresp.status, 200);
+        let ibody: Value = serde_json::from_slice(&iresp.body).unwrap();
+        assert_eq!(ibody["ok"], Value::Bool(true));
+        assert_eq!(ibody["saved_file"], "api-test-campus.json");
+        assert_eq!(ibody["meta"]["external_count"], 1);
+
+        // 3. Export current config as clean preset (host hidden by default)
+        let eresp = handler.handle(&make_req(
+            "POST",
+            "/api/presets/export",
+            json!({ "id": "my-export", "name": "导出测试校", "include_host": false }),
+        ));
+        assert_eq!(eresp.status, 200);
+        let ebody: Value = serde_json::from_slice(&eresp.body).unwrap();
+        assert_eq!(ebody["preset"]["id"], "my-export");
+        assert_eq!(ebody["preset"]["ac_id"], "3");
+        assert_eq!(ebody["preset"]["portal_host"], "");
+
+        // 4. Remove external preset and verify reload cleans up
+        let rresp = handler.handle(&make_req(
+            "POST",
+            "/api/presets/remove",
+            json!({ "id": "api-test-campus" }),
+        ));
+        assert_eq!(rresp.status, 200);
+        let rbody: Value = serde_json::from_slice(&rresp.body).unwrap();
+        assert_eq!(rbody["meta"]["external_count"], 0);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
