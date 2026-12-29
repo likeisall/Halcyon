@@ -306,7 +306,7 @@
     <main class="view" id="tab-selfservice" role="tabpanel" hidden>
       <div class="page-col">
         <div class="sec-head first">
-          <span class="sec-label">余额、套餐流量与在线设备（按需查询，后台不轮询）</span>
+          <span class="sec-label">余额、套餐流量、在线与历史登录设备（按需查询，后台不轮询）</span>
           <button type="button" class="btn ghost sm" id="ssRefreshBtn" hidden>刷新余额与设备</button>
         </div>
         <div class="list" id="ssCard">
@@ -355,6 +355,18 @@
             <span class="sec-meta mono" id="ssDevicesSub"></span>
           </div>
           <div class="list" id="ssDevicesList"></div>
+        </div>
+
+        <div id="ssHistorySection" hidden>
+          <div class="sec-head">
+            <span class="sec-label">登录过的设备 · <span class="mono" id="ssHistoryCount">0</span></span>
+            <div class="mini-seg" id="ssHistorySeg" role="tablist" aria-label="历史设备视图">
+              <button type="button" role="tab" aria-selected="true" class="on" data-ss-hist="devices">按设备</button>
+              <button type="button" role="tab" aria-selected="false" data-ss-hist="records">登录明细</button>
+            </div>
+          </div>
+          <div class="list" id="ssHistoryList"></div>
+          <p class="foot-note" id="ssHistoryFoot"></p>
         </div>
       </div>
     </main>

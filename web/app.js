@@ -218,6 +218,7 @@
     service: { supported: false, installed: false, running: false, state_text: '未安装' },
     selfService: null,
     ssLoading: false,
+    ssHistoryMode: 'devices',
     legacyDirs: [],
     traffic: null,
     logs: [],
@@ -981,6 +982,7 @@
     const capBox = $('ssCaptchaBox');
     const infoWrap = $('ssInfoWrap');
     const devSec = $('ssDevicesSection');
+    const histSec = $('ssHistorySection');
 
     if (isSilentNow()) {
       $('ssRefreshBtn').hidden = true;
@@ -991,6 +993,7 @@
       capBox.hidden = true;
       infoWrap.hidden = true;
       if (devSec) devSec.hidden = true;
+      if (histSec) histSec.hidden = true;
       return;
     }
 
@@ -1002,6 +1005,7 @@
       capBox.hidden = true;
       infoWrap.hidden = true;
       if (devSec) devSec.hidden = true;
+      if (histSec) histSec.hidden = true;
       return;
     }
 
@@ -1009,11 +1013,12 @@
     if (!ss) {
       emptyRow.hidden = false;
       $('ssEmptyTitle').textContent = state.ssLoading ? '正在查询账户信息…' : '按需查询账户信息';
-      $('ssEmptySub').textContent = state.ssLoading ? '正在向校园网自助服务拉取余额、套餐与在线设备' : '点击右上角「刷新余额与设备」，后台不做静默轮询';
+      $('ssEmptySub').textContent = state.ssLoading ? '正在向校园网自助服务拉取余额、套餐与登录设备' : '点击右上角「刷新余额与设备」，后台不做静默轮询';
       $('ssGoSettingsBtn').hidden = true;
       capBox.hidden = true;
       infoWrap.hidden = true;
       if (devSec) devSec.hidden = true;
+      if (histSec) histSec.hidden = true;
       return;
     }
 
@@ -1022,6 +1027,7 @@
       capBox.hidden = false;
       infoWrap.hidden = true;
       if (devSec) devSec.hidden = true;
+      if (histSec) histSec.hidden = true;
       const img = $('ssCaptchaImg');
       const fb = $('ssCaptchaFallback');
       if (ss.captcha_data_url) {
@@ -1047,6 +1053,7 @@
       capBox.hidden = true;
       infoWrap.hidden = true;
       if (devSec) devSec.hidden = true;
+      if (histSec) histSec.hidden = true;
       return;
     }
 
@@ -1054,6 +1061,7 @@
     capBox.hidden = true;
     infoWrap.hidden = false;
     if (devSec) devSec.hidden = false;
+    if (histSec) histSec.hidden = false;
     const info = ss.info;
     $('ssBalanceVal').textContent = `¥${Number(info.left_money || 0).toFixed(2)}`;
     const pkgParts = [info.package_name, info.status_text, info.stop_reason].filter(Boolean);
@@ -1068,6 +1076,11 @@
       $('ssFlowSub').textContent = info.left_flow_kb > 0 && info.use_flow_kb > 0 ? `已用 ${fmtFlowKb(info.use_flow_kb)}` : '';
     }
 
+    const localIps = new Set(
+      [state.status?.ip, state.session?.ipv4, ...(state.network?.ipv4s || [])]
+        .map((x) => String(x || '').trim())
+        .filter(Boolean)
+    );
     const devs = info.online_devices || [];
     $('ssDevicesCount').textContent = info.max_devices > 0 ? `${devs.length} / ${info.max_devices}` : String(devs.length);
     $('ssDevicesSub').textContent = info.fetched_at_unix ? `更新于 ${fmtTime(info.fetched_at_unix)}` : '';
@@ -1077,10 +1090,14 @@
     } else {
       dl.innerHTML = devs.map((d) => {
         const title = d.host_name || d.terminal_type || d.ip || '未知设备';
+        const isSelf = d.ip && localIps.has(d.ip);
         const sub = [d.ip, d.mac, d.login_time].filter(Boolean).join(' · ');
         return `<div class="row">
           <div class="who">
-            <div class="name">${esc(title)}</div>
+            <div class="name-row">
+              <div class="name">${esc(title)}</div>
+              ${isSelf ? '<span class="tag xs">本机</span>' : ''}
+            </div>
             <div class="sub mono">${esc(sub)}</div>
           </div>
           <button type="button" class="btn ghost sm" data-kick="${esc(d.session_id)}">下线</button>
@@ -1101,6 +1118,109 @@
         finally { btn.disabled = false; }
       });
     });
+
+    renderSelfServiceHistory(info, localIps);
+  }
+
+  function fmtDurShort(sec) {
+    const s = Math.max(0, Math.round(Number(sec) || 0));
+    if (s <= 0) return '';
+    if (s < 60) return `${s}s`;
+    const m = Math.floor(s / 60);
+    if (m < 60) return `${m}m`;
+    const h = Math.floor(m / 60);
+    const remM = m % 60;
+    return remM ? `${h}h ${remM}m` : `${h}h`;
+  }
+
+  function renderSelfServiceHistory(info, localIps) {
+    const histList = $('ssHistoryList');
+    const histCount = $('ssHistoryCount');
+    const histFoot = $('ssHistoryFoot');
+    const seg = $('ssHistorySeg');
+    if (!histList || !histCount) return;
+
+    const mode = state.ssHistoryMode === 'records' ? 'records' : 'devices';
+    if (seg) {
+      seg.querySelectorAll('[data-ss-hist]').forEach((b) => {
+        const on = b.dataset.ssHist === mode;
+        b.classList.toggle('on', on);
+        b.setAttribute('aria-selected', String(on));
+      });
+    }
+
+    const hDevs = info.history_devices || [];
+    const hRecs = info.login_history || [];
+    const src = info.history_source || '';
+
+    if (mode === 'devices') {
+      histCount.textContent = `${hDevs.length} 台`;
+      if (!hDevs.length) {
+        histList.innerHTML = `<div class="row"><div class="who"><div class="name muted-name">暂无历史登录设备记录</div></div></div>`;
+      } else {
+        histList.innerHTML = hDevs.map((d) => {
+          const title = d.host_name || d.terminal_type || d.last_ip || d.mac || '未知设备';
+          const isSelf = (d.last_ip && localIps.has(d.last_ip))
+            || (Array.isArray(d.ips) && d.ips.some((ip) => localIps.has(ip)));
+          const ipLabel = d.last_ip
+            ? (d.ips && d.ips.length > 1 ? `${d.last_ip} 等 ${d.ips.length} 个 IP` : d.last_ip)
+            : '';
+          const sub = [d.mac, ipLabel, d.last_seen ? `最近 ${d.last_seen}` : ''].filter(Boolean).join(' · ');
+          const right = src === 'online_only' ? '仅在线' : `登录 ${d.login_count || 1} 次`;
+          return `<div class="row">
+            <div class="who">
+              <div class="name-row">
+                <div class="name">${esc(title)}</div>
+                ${d.online_now ? '<span class="tag xs ok">在线</span>' : ''}
+                ${isSelf ? '<span class="tag xs">本机</span>' : ''}
+              </div>
+              <div class="sub mono">${esc(sub || '无详细信息')}</div>
+            </div>
+            <span class="val mono">${esc(right)}</span>
+          </div>`;
+        }).join('');
+      }
+    } else {
+      histCount.textContent = `${hRecs.length} 条`;
+      if (!hRecs.length) {
+        histList.innerHTML = `<div class="row"><div class="who"><div class="name muted-name">${
+          src === 'online_only' ? '当前高校自助服务未返回历史登录明细' : '暂无近期登录明细记录'
+        }</div></div></div>`;
+      } else {
+        histList.innerHTML = hRecs.map((r) => {
+          const title = r.host_name || r.terminal_type || r.ip || r.mac || '未知设备';
+          const isSelf = r.ip && localIps.has(r.ip);
+          const timeRange = r.login_time
+            ? (r.logout_time ? `${r.login_time} → ${r.logout_time}` : `${r.login_time} 起`)
+            : '';
+          const sub = [r.ip, r.mac, timeRange].filter(Boolean).join(' · ');
+          const metrics = [
+            fmtDurShort(r.duration_seconds),
+            r.flow_kb > 0 ? fmtFlowKb(r.flow_kb) : '',
+          ].filter(Boolean).join(' · ');
+          return `<div class="row">
+            <div class="who">
+              <div class="name-row">
+                <div class="name">${esc(title)}</div>
+                ${isSelf ? '<span class="tag xs">本机</span>' : ''}
+              </div>
+              <div class="sub mono">${esc(sub)}</div>
+            </div>
+            ${metrics ? `<span class="val mono">${esc(metrics)}</span>` : ''}
+          </div>`;
+        }).join('');
+      }
+    }
+
+    if (histFoot) {
+      if (src === 'dashboard') {
+        histFoot.textContent = '数据来自自助服务「近期登录记录」，按 MAC 自动合并去重（同一设备多次登录合并显示）。';
+      } else if (src === 'bill') {
+        histFoot.textContent = '数据来自自助服务近 30 天「上网详单」（最多拉取最近 50 条），按 MAC 自动合并去重。';
+      } else {
+        histFoot.textContent = '当前高校自助服务未开放历史登录接口，以下仅包含当前在线设备。';
+      }
+    }
   }
 
   async function refreshSelfService(captcha) {
@@ -2688,6 +2808,12 @@
     $('sLowBalanceBtn')?.addEventListener('click', () => switchTab('selfservice'));
 
     $('ssRefreshBtn').addEventListener('click', () => refreshSelfService());
+    $('ssHistorySeg')?.querySelectorAll('[data-ss-hist]').forEach((b) => {
+      b.addEventListener('click', () => {
+        state.ssHistoryMode = b.dataset.ssHist === 'records' ? 'records' : 'devices';
+        renderSelfService();
+      });
+    });
     $('ssGoSettingsBtn').addEventListener('click', () => {
       switchTab('settings', 'network');
       setTimeout(() => $('cfgSelfUrl').focus(), 100);

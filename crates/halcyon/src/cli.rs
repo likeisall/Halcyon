@@ -775,11 +775,16 @@ fn cmd_selfservice(data_dir: &Path, target: Option<&str>, flags: &Flags) -> i32 
         })
         .unwrap_or(&list[0]);
     let ss = SelfServiceClient::new(&cfg.self_service_url);
-    let res = if flags.refresh_captcha {
+    let mut res = if flags.refresh_captcha {
         ss.refresh_captcha(acc.bare_id())
     } else {
         ss.fetch_account_info(acc.bare_id(), &acc.password, flags.captcha.as_deref())
     };
+    if res.ok {
+        if let Some(ref mut info) = res.info {
+            ss.populate_history(info);
+        }
+    }
     let v = serde_json::to_value(&res).unwrap_or(Value::Null);
     print_selfservice(&v, flags.json);
     if res.ok { 0 } else { 1 }
@@ -796,7 +801,33 @@ fn print_selfservice(v: &Value, as_json: bool) {
             let pkg = info.get("package_name").and_then(|x| x.as_str()).unwrap_or("-");
             let st = info.get("status_text").and_then(|x| x.as_str()).unwrap_or("-");
             let devs = info.get("online_devices").and_then(|x| x.as_array()).map(|a| a.len()).unwrap_or(0);
-            println!("余额：¥{bal:.2}  套餐：{pkg}  状态：{st}  在线设备：{devs}");
+            let hist_devs = info
+                .get("history_devices")
+                .and_then(|x| x.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            println!("余额：¥{bal:.2}  套餐：{pkg}  状态：{st}  在线设备：{devs}  登录过的设备：{hist_devs}");
+            if let Some(arr) = info.get("history_devices").and_then(|x| x.as_array()) {
+                for d in arr.iter().take(12) {
+                    let name = d
+                        .get("host_name")
+                        .and_then(|x| x.as_str())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| d.get("terminal_type").and_then(|x| x.as_str()).filter(|s| !s.is_empty()))
+                        .or_else(|| d.get("last_ip").and_then(|x| x.as_str()).filter(|s| !s.is_empty()))
+                        .unwrap_or("未知设备");
+                    let mac = d.get("mac").and_then(|x| x.as_str()).unwrap_or("");
+                    let ip = d.get("last_ip").and_then(|x| x.as_str()).unwrap_or("");
+                    let last = d.get("last_seen").and_then(|x| x.as_str()).unwrap_or("");
+                    let cnt = d.get("login_count").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let online_tag = if d.get("online_now").and_then(|x| x.as_bool()) == Some(true) {
+                        "[在线] "
+                    } else {
+                        ""
+                    };
+                    println!("  - {online_tag}{name}  MAC:{mac}  IP:{ip}  最近:{last}  ({cnt}次)");
+                }
+            }
         }
     } else if v.get("needs_captcha").and_then(|x| x.as_bool()) == Some(true) {
         println!("需要输入验证码（请在桌面界面完成，或传入 --captcha <CODE>）。");

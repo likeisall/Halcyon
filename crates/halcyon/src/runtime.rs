@@ -1184,9 +1184,10 @@ impl RequestHandler for ApiHandler {
                         "info": null,
                     })),
                 };
-                let res = s.self_service.fetch_account_info(&uid, &pwd, b.captcha.as_deref());
+                let mut res = s.self_service.fetch_account_info(&uid, &pwd, b.captcha.as_deref());
                 if res.ok {
-                    if let Some(ref info) = res.info {
+                    if let Some(ref mut info) = res.info {
+                        s.self_service.populate_history(info);
                         let label = if !acct_label.trim().is_empty() {
                             acct_label.as_str()
                         } else if !uid.trim().is_empty() {
@@ -1203,6 +1204,46 @@ impl RequestHandler for ApiHandler {
                 }
                 s.bus.publish_json("selfservice", &res);
                 HttpResponse::ok_json(&res)
+            }
+
+            ("POST", "/api/selfservice/history") => {
+                if let Some(resp) = silent_guard(s) {
+                    return resp;
+                }
+                #[derive(Deserialize, Default)]
+                struct Body {
+                    #[serde(default)]
+                    expected_uid: Option<String>,
+                }
+                let b: Body = req.body_json().unwrap_or_default();
+                let eff = s.engine.effective_config();
+                s.self_service.update_base_url(&eff.self_service_url);
+                let hist = s.self_service.fetch_login_history(b.expected_uid.as_deref());
+                let mut cached_guard = s.last_self_service.lock().unwrap();
+                let devices = if let Some(ref mut cached) = *cached_guard {
+                    if let Some(ref mut info) = cached.info {
+                        if hist.ok {
+                            info.login_history = hist.records.clone();
+                            info.history_source = hist.source.clone();
+                            info.history_devices = halcyon_core::selfservice::aggregate_history_devices(
+                                &info.online_devices,
+                                &info.login_history,
+                            );
+                        }
+                        info.history_devices.clone()
+                    } else {
+                        halcyon_core::selfservice::aggregate_history_devices(&[], &hist.records)
+                    }
+                } else {
+                    halcyon_core::selfservice::aggregate_history_devices(&[], &hist.records)
+                };
+                HttpResponse::ok_json(&json!({
+                    "ok": hist.ok,
+                    "source": hist.source,
+                    "records": hist.records,
+                    "devices": devices,
+                    "error_message": hist.error_message,
+                }))
             }
 
             ("POST", "/api/selfservice/captcha") => {
@@ -2444,6 +2485,9 @@ mod tests {
             left_flow_kb: 0,
             use_flow_kb: 0,
             online_devices: Vec::new(),
+            login_history: Vec::new(),
+            history_devices: Vec::new(),
+            history_source: String::new(),
             fetched_at_unix: now_unix_secs(),
         };
         h_user.state.engine.evaluate_self_service_balance("主账号", &info);

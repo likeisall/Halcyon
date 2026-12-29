@@ -316,6 +316,8 @@ input, select { user-select: text; }
 .side-settings-card:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
 .who { flex: 1; min-width: 0; }
+.name-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.name-row .name { min-width: 0; }
 .name {
   font-size: 1rem;
   font-weight: 450;

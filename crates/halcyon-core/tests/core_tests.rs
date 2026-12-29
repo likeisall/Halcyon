@@ -38,7 +38,8 @@ use halcyon_core::schedule::{
     POLICY_DEVICE_KICK_OLDEST, POLICY_DEVICE_NOTIFY, POLICY_DEVICE_SWITCH_ACCOUNT,
 };
 use halcyon_core::selfservice::{
-    is_captcha_visible, resolve_url, SelfServiceAccountInfo, SelfServiceClient,
+    aggregate_history_devices, is_captcha_visible, parse_login_history_payload, resolve_url,
+    SelfServiceAccountInfo, SelfServiceClient, SelfServiceDevice, SelfServiceLoginRecord,
 };
 use halcyon_core::traffic::{is_virtual_adapter, CounterReader, CounterSample, TrafficMonitor};
 use halcyon_core::update::{
@@ -2325,6 +2326,9 @@ fn low_balance_evaluation_and_post_login_background_check_with_cooldown() {
         left_flow_kb: 0,
         use_flow_kb: 0,
         online_devices: vec![],
+        login_history: vec![],
+        history_devices: vec![],
+        history_source: String::new(),
         fetched_at_unix: 1_750_000_100,
     };
     eng.evaluate_self_service_balance("主号", &low_info);
@@ -3029,5 +3033,90 @@ fn update_check_and_verified_download_end_to_end() {
 
     let _ = fs::remove_dir_all(dir);
     let _ = fs::remove_dir_all(dir_bad);
+}
+
+#[test]
+fn selfservice_login_history_parsing_fallback_and_device_aggregation() {
+    // 1. Positional 2D array from /dashboard/getLoginHistory (ms epoch, sec epoch, string date, #terminal)
+    let raw_2d = r##"[
+        [1798540000000, 1798543600000, "192.0.2.10", "00005e005301", 60, 12.5, 0, 0, "WorkLaptop", "#PC", "", 0],
+        ["2026-12-28 09:00:00", "2026-12-28 10:30:00", "192.0.2.11", "00:00:5e:00:53:01", 5400, 2048, 0, 0, "", "PC"],
+        [1798400000, 1798401800, "192.0.2.20", "00-00-5e-00-53-02", 1800, 512, 0, 0, "MyPhone", "#Mobile"],
+        ["2026-12-27 08:00:00", "", "192.0.2.10", "00-00-00-00-00-00", 0, 0, 0, 0, "", ""]
+    ]"##;
+    let parsed = parse_login_history_payload(raw_2d);
+    assert_eq!(parsed.len(), 4);
+    assert_eq!(parsed[0].ip, "192.0.2.10");
+    assert_eq!(parsed[0].mac, "00-00-5E-00-53-01");
+    assert_eq!(parsed[0].terminal_type, "PC");
+    assert_eq!(parsed[0].duration_seconds, 3600);
+    assert_eq!(parsed[0].flow_kb, 12_800);
+
+    // 2. Aggregation merges same MAC across IPs, links MAC-less record with unambiguous IP,
+    //    doesn't double-count an active online session with matching login_time, and sorts online first.
+    let online = vec![SelfServiceDevice {
+        session_id: "s-online-1".into(),
+        login_time: parsed[0].login_time.clone(),
+        ip: "192.0.2.10".into(),
+        mac: "00-00-5E-00-53-01".into(),
+        use_time_seconds: 120,
+        down_flow_kb: 100,
+        up_flow_kb: 20,
+        host_name: "WorkLaptop".into(),
+        terminal_type: "PC".into(),
+    }];
+    let agg = aggregate_history_devices(&online, &parsed);
+    assert_eq!(agg.len(), 2, "4 records + 1 online should collapse into 2 unique MAC devices");
+    assert_eq!(agg[0].mac, "00-00-5E-00-53-01");
+    assert!(agg[0].online_now);
+    assert_eq!(agg[0].login_count, 3, "active session matching history login_time must not double count");
+    assert_eq!(agg[0].last_ip, "192.0.2.10");
+    assert_eq!(agg[0].ips.len(), 2);
+    assert_eq!(agg[1].mac, "00-00-5E-00-53-02");
+    assert!(!agg[1].online_now);
+    assert_eq!(agg[1].login_count, 1);
+
+    // 3. End-to-end HTTP fallback: /dashboard/getLoginHistory -> 404 => falls back to /bill/getUserOnlineLog
+    let srv = MockHttp::start(|_method, path, _body| {
+        if path == "/login/" {
+            let b = r#"<form action="/login/verify" method="post"><input name="checkcode" value="cc1"><div id="randomDiv" class="hide"></div></form>"#;
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len())
+        } else if path.starts_with("/login/randomCode") {
+            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+        } else if path == "/login/verify" {
+            "HTTP/1.1 302 Found\r\nLocation: /dashboard\r\nSet-Cookie: JSESSIONID=hist-sess; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+        } else if path == "/dashboard" {
+            let b = r#"<script>(function(user){window.user=user||{};})({"userName":"20260001","leftMoney":12.0,"useFlag":1,"userGroup":{"ipMaxCount":2}});</script>"#;
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len())
+        } else if path == "/dashboard/getOnlineList" {
+            let b = r#"[{"sessionId":"s1","loginTime":"2026-12-29 10:00:00","ip":"192.0.2.10","mac":"00005e005301","terminalType":"PC"}]"#;
+            format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len())
+        } else if path == "/dashboard/getLoginHistory" {
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+        } else if path.starts_with("/bill/getUserOnlineLog") {
+            let b = r#"{"total":2,"rows":[{"loginTime":"2026-12-29 08:00:00","logoutTime":"2026-12-29 09:00:00","userIp":"192.0.2.33","userMac":"00005e005303","time":60,"internetDownFlow":10.5,"terminalType":"iPhone"}]}"#;
+            format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len())
+        } else {
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+        }
+    });
+
+    let client = SelfServiceClient::new(&format!("http://127.0.0.1:{}", srv.port));
+    let mut res = client.fetch_account_info("20260001", "demo-pass-1", None);
+    assert!(res.ok, "fetch error: {}", res.error_message);
+    let info = res.info.as_mut().unwrap();
+    client.populate_history(info);
+    assert_eq!(info.history_source, "bill");
+    assert_eq!(info.login_history.len(), 1);
+    assert_eq!(info.history_devices.len(), 2);
+    assert!(info.history_devices[0].online_now);
+    assert_eq!(info.history_devices[1].mac, "00-00-5E-00-53-03");
+    assert_eq!(info.history_devices[1].terminal_type, "iPhone");
+    assert_eq!(info.login_history[0].duration_seconds, 3600);
+
+    // Sanity check empty history keeps online devices in online_only mode
+    let only_online = aggregate_history_devices(&info.online_devices, &[] as &[SelfServiceLoginRecord]);
+    assert_eq!(only_online.len(), 1);
+    assert!(only_online[0].online_now);
 }
 

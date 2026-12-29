@@ -9,12 +9,13 @@ use url::Url;
 
 use crate::config::normalize_self_service_url;
 use crate::util::{
-    build_http_agent, build_query, decode_with_charset, extract_charset, format_mac_dash,
-    loose_bool, loose_f64, loose_i32, loose_i64, loose_string, now_unix_secs, random_u32,
-    read_limited_bytes,
+    build_http_agent, build_query, decode_with_charset, extract_charset, format_local_datetime,
+    format_mac_dash, local_date_time, loose_bool, loose_f64, loose_i32, loose_i64, loose_string,
+    now_unix_secs, random_u32, read_limited_bytes,
 };
 
 const MAX_BYTES: usize = 4 * 1024 * 1024;
+const MAX_HISTORY_RECORDS: usize = 100;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SelfServiceDevice {
@@ -27,6 +28,42 @@ pub struct SelfServiceDevice {
     pub up_flow_kb: i64,
     pub host_name: String,
     pub terminal_type: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SelfServiceLoginRecord {
+    pub login_time: String,
+    pub logout_time: String,
+    pub ip: String,
+    pub mac: String,
+    pub duration_seconds: i64,
+    pub flow_kb: i64,
+    pub host_name: String,
+    pub terminal_type: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SelfServiceHistoryDevice {
+    pub device_key: String,
+    pub mac: String,
+    pub last_ip: String,
+    pub ips: Vec<String>,
+    pub host_name: String,
+    pub terminal_type: String,
+    pub first_seen: String,
+    pub last_seen: String,
+    pub login_count: usize,
+    pub online_now: bool,
+    pub total_duration_seconds: i64,
+    pub total_flow_kb: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelfServiceHistoryResult {
+    pub ok: bool,
+    pub source: String,
+    pub records: Vec<SelfServiceLoginRecord>,
+    pub error_message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,6 +79,12 @@ pub struct SelfServiceAccountInfo {
     pub left_flow_kb: i64,
     pub use_flow_kb: i64,
     pub online_devices: Vec<SelfServiceDevice>,
+    #[serde(default)]
+    pub login_history: Vec<SelfServiceLoginRecord>,
+    #[serde(default)]
+    pub history_devices: Vec<SelfServiceHistoryDevice>,
+    #[serde(default)]
+    pub history_source: String,
     pub fetched_at_unix: i64,
 }
 
@@ -266,6 +309,118 @@ impl SelfServiceClient {
                 msg
             },
         }
+    }
+
+    /// Fetches recent login history records using the active authenticated self-service session.
+    /// Tries `/dashboard/getLoginHistory` first, then falls back to `/bill/getUserOnlineLog` (last 30 days).
+    pub fn fetch_login_history(&self, expected_uid: Option<&str>) -> SelfServiceHistoryResult {
+        let mut s = self.inner.lock().unwrap();
+        let base_url = s.base_url.clone();
+        if base_url.is_empty() {
+            return SelfServiceHistoryResult {
+                ok: false,
+                source: String::new(),
+                records: Vec::new(),
+                error_message: "尚未配置自助服务地址".to_string(),
+            };
+        }
+        let Some(ref logged) = s.logged_in_uid else {
+            return SelfServiceHistoryResult {
+                ok: false,
+                source: String::new(),
+                records: Vec::new(),
+                error_message: "自助服务尚未登录，请先刷新账户信息".to_string(),
+            };
+        };
+        if let Some(exp) = expected_uid.map(clean_uid).filter(|v| !v.is_empty()) {
+            if !logged.eq_ignore_ascii_case(&exp) {
+                return SelfServiceHistoryResult {
+                    ok: false,
+                    source: String::new(),
+                    records: Vec::new(),
+                    error_message: "自助服务会话已切换至其他账号，请先刷新后再试".to_string(),
+                };
+            }
+        }
+
+        // 1. Primary: /dashboard/getLoginHistory
+        let dash_url = format!("{base_url}/dashboard/getLoginHistory");
+        if let Ok((st, _, body)) = http_get(&s.agent, &dash_url) {
+            if is_redirect(st) || contains_login_verify_form(&body) {
+                s.logged_in_uid = None;
+                return SelfServiceHistoryResult {
+                    ok: false,
+                    source: String::new(),
+                    records: Vec::new(),
+                    error_message: "自助服务会话已过期，请先刷新账户信息".to_string(),
+                };
+            }
+            if st == 200 && !body.trim().is_empty() {
+                let parsed = parse_login_history_payload(&body);
+                if !parsed.is_empty() {
+                    return SelfServiceHistoryResult {
+                        ok: true,
+                        source: "dashboard".to_string(),
+                        records: parsed,
+                        error_message: String::new(),
+                    };
+                }
+            }
+        }
+
+        // 2. Fallback: /bill/getUserOnlineLog (last 30 days, first page up to 50 rows)
+        let now = now_unix_secs();
+        let (ey, em, ed, _, _, _, _) = local_date_time(now);
+        let (sy, sm, sd, _, _, _, _) = local_date_time(now.saturating_sub(30 * 86_400));
+        let start_date = format!("{sy:04}-{sm:02}-{sd:02}");
+        let end_date = format!("{ey:04}-{em:02}-{ed:02}");
+        let bill_url = format!(
+            "{base_url}/bill/getUserOnlineLog?pageSize=50&pageNumber=1&offset=0&limit=50&sortName=loginTime&sortOrder=desc&startTime={start_date}&endTime={end_date}"
+        );
+        if let Ok((st, _, body)) = http_get(&s.agent, &bill_url) {
+            if is_redirect(st) || contains_login_verify_form(&body) {
+                s.logged_in_uid = None;
+                return SelfServiceHistoryResult {
+                    ok: false,
+                    source: String::new(),
+                    records: Vec::new(),
+                    error_message: "自助服务会话已过期，请先刷新账户信息".to_string(),
+                };
+            }
+            if st == 200 && !body.trim().is_empty() {
+                let parsed = parse_login_history_payload(&body);
+                if !parsed.is_empty() {
+                    return SelfServiceHistoryResult {
+                        ok: true,
+                        source: "bill".to_string(),
+                        records: parsed,
+                        error_message: String::new(),
+                    };
+                }
+            }
+        }
+
+        SelfServiceHistoryResult {
+            ok: true,
+            source: "online_only".to_string(),
+            records: Vec::new(),
+            error_message: String::new(),
+        }
+    }
+
+    /// Populates `login_history`, `history_devices`, and `history_source` on an already-fetched
+    /// `SelfServiceAccountInfo`, never failing the overall fetch if history endpoints are absent.
+    pub fn populate_history(&self, info: &mut SelfServiceAccountInfo) {
+        let hist = self.fetch_login_history(Some(&info.user_name));
+        if hist.ok && !hist.records.is_empty() {
+            info.login_history = hist.records;
+            info.history_source = hist.source;
+        } else {
+            info.login_history.clear();
+            info.history_source = "online_only".to_string();
+        }
+        info.history_devices =
+            aggregate_history_devices(&info.online_devices, &info.login_history);
     }
 }
 
@@ -561,6 +716,9 @@ fn parse_dashboard_and_devices(
         left_flow_kb,
         use_flow_kb,
         online_devices: devices,
+        login_history: Vec::new(),
+        history_devices: Vec::new(),
+        history_source: String::new(),
         fetched_at_unix: now_unix_secs(),
     })
 }
@@ -915,4 +1073,480 @@ fn err_res(msg: &str) -> SelfServiceFetchResult {
         error_message: msg.to_string(),
         info: None,
     }
+}
+
+fn normalize_mac_optional(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "-" || trimmed.eq_ignore_ascii_case("null") {
+        return String::new();
+    }
+    let formatted = format_mac_dash(trimmed, true);
+    if formatted.is_empty() || formatted == "00-00-00-00-00-00" {
+        return String::new();
+    }
+    formatted
+}
+
+fn clean_terminal_type(raw: &str) -> String {
+    let s = raw.trim().trim_start_matches('#').trim();
+    if s.is_empty() || s == "-" || s.eq_ignore_ascii_case("null") {
+        String::new()
+    } else {
+        s.to_string()
+    }
+}
+
+fn clean_host_name(raw: &str) -> String {
+    let s = raw.trim();
+    if s.is_empty() || s == "-" || s.eq_ignore_ascii_case("null") {
+        String::new()
+    } else {
+        s.to_string()
+    }
+}
+
+fn value_as_string(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.trim().to_string(),
+        Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn value_as_i64(v: &Value) -> Option<i64> {
+    match v {
+        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f.round() as i64)),
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                t.parse::<i64>()
+                    .ok()
+                    .or_else(|| t.parse::<f64>().ok().map(|f| f.round() as i64))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn value_as_f64(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
+/// Normalizes a timestamp value (epoch ms, epoch secs, or formatted string) into `(display_str, Option<unix_secs>)`.
+fn normalize_history_time(v: &Value) -> (String, Option<i64>) {
+    match v {
+        Value::Number(_) => {
+            let Some(n) = value_as_i64(v) else {
+                return (String::new(), None);
+            };
+            epoch_to_display(n)
+        }
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() || t == "-" || t.eq_ignore_ascii_case("null") {
+                return (String::new(), None);
+            }
+            if t.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(n) = t.parse::<i64>() {
+                    return epoch_to_display(n);
+                }
+            }
+            // Normalize `/` to `-` and trim trailing `.0` fractional seconds if present.
+            let norm = t.replace('/', "-");
+            let norm = norm.split('.').next().unwrap_or(&norm).trim().to_string();
+            (norm, None)
+        }
+        _ => (String::new(), None),
+    }
+}
+
+fn epoch_to_display(n: i64) -> (String, Option<i64>) {
+    if n <= 0 {
+        return (String::new(), None);
+    }
+    // 13-digit milliseconds (e.g. >= 1_000_000_000_000) vs 10-digit seconds (>= 100_000_000).
+    let secs = if n >= 100_000_000_000 {
+        n / 1000
+    } else if n >= 100_000_000 {
+        n
+    } else {
+        return (String::new(), None);
+    };
+    (format_local_datetime(secs), Some(secs))
+}
+
+fn first_field<'a>(obj: &'a serde_json::Map<String, Value>, keys: &[&str]) -> Option<&'a Value> {
+    for k in keys {
+        if let Some(v) = obj.get(*k) {
+            if !v.is_null() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// Parses Dr.COM `/dashboard/getLoginHistory` or `/bill/getUserOnlineLog` JSON into normalized records.
+/// Supports positional 2D arrays, object arrays, and `{ rows / data / list: [...] }` envelopes.
+pub fn parse_login_history_payload(body: &str) -> Vec<SelfServiceLoginRecord> {
+    let Ok(root) = serde_json::from_str::<Value>(body.trim()) else {
+        return Vec::new();
+    };
+    let items: Option<&Vec<Value>> = match &root {
+        Value::Array(arr) => Some(arr),
+        Value::Object(map) => ["rows", "data", "list", "records"]
+            .iter()
+            .find_map(|k| map.get(*k).and_then(Value::as_array)),
+        _ => None,
+    };
+    let Some(items) = items else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len().min(MAX_HISTORY_RECORDS));
+    for item in items {
+        if out.len() >= MAX_HISTORY_RECORDS {
+            break;
+        }
+        let rec = match item {
+            Value::Array(cols) => parse_history_row_array(cols),
+            Value::Object(map) => parse_history_row_object(map),
+            _ => None,
+        };
+        if let Some(r) = rec {
+            out.push(r);
+        }
+    }
+    out.sort_by(|a, b| b.login_time.cmp(&a.login_time));
+    out
+}
+
+fn parse_history_row_array(cols: &[Value]) -> Option<SelfServiceLoginRecord> {
+    if cols.len() < 4 {
+        return None;
+    }
+    let (login_time, login_secs) = normalize_history_time(&cols[0]);
+    let (logout_time, logout_secs) = normalize_history_time(&cols[1]);
+    let ip = value_as_string(&cols[2]);
+    let mac = normalize_mac_optional(&value_as_string(&cols[3]));
+    if login_time.is_empty() && ip.is_empty() && mac.is_empty() {
+        return None;
+    }
+    let duration_seconds = match (login_secs, logout_secs) {
+        (Some(a), Some(b)) if b >= a => b - a,
+        _ => cols
+            .get(4)
+            .and_then(value_as_i64)
+            .filter(|&v| v > 0)
+            .unwrap_or(0),
+    };
+    let flow_kb = cols
+        .get(5)
+        .and_then(value_as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| {
+            // Dr.COM getLoginHistory flow is commonly in MB when fractional or small; store KB when large.
+            // Use raw KB if >= 1024 and integral, otherwise treat fractional MB as MB * 1024.
+            if v.fract() != 0.0 {
+                (v * 1024.0).round() as i64
+            } else {
+                v.round() as i64
+            }
+        })
+        .unwrap_or(0);
+    let host_name = cols
+        .get(8)
+        .map(|v| clean_host_name(&value_as_string(v)))
+        .unwrap_or_default();
+    let terminal_type = cols
+        .get(9)
+        .map(|v| clean_terminal_type(&value_as_string(v)))
+        .unwrap_or_default();
+
+    Some(SelfServiceLoginRecord {
+        login_time,
+        logout_time,
+        ip,
+        mac,
+        duration_seconds,
+        flow_kb,
+        host_name,
+        terminal_type,
+    })
+}
+
+fn parse_history_row_object(map: &serde_json::Map<String, Value>) -> Option<SelfServiceLoginRecord> {
+    let (login_time, login_secs) = first_field(map, &["loginTime", "login_time", "startTime"])
+        .map(normalize_history_time)
+        .unwrap_or_default();
+    let (logout_time, logout_secs) = first_field(map, &["logoutTime", "logout_time", "endTime"])
+        .map(normalize_history_time)
+        .unwrap_or_default();
+    let ip = first_field(map, &["ip", "userIp", "userIpv4", "loginIp", "ipv4"])
+        .map(value_as_string)
+        .unwrap_or_default();
+    let mac = first_field(
+        map,
+        &["mac", "userMac", "userMacAddress", "macAddress", "terminalMac"],
+    )
+    .map(|v| normalize_mac_optional(&value_as_string(v)))
+    .unwrap_or_default();
+    if login_time.is_empty() && ip.is_empty() && mac.is_empty() {
+        return None;
+    }
+    let duration_seconds = match (login_secs, logout_secs) {
+        (Some(a), Some(b)) if b >= a => b - a,
+        _ => first_field(map, &["useTime", "use_time", "duration"])
+            .and_then(value_as_i64)
+            .filter(|&v| v > 0)
+            .or_else(|| {
+                // `bill/getUserOnlineLog` often reports `time` in minutes.
+                first_field(map, &["time"])
+                    .and_then(value_as_i64)
+                    .filter(|&v| v > 0)
+                    .map(|m| m.saturating_mul(60))
+            })
+            .unwrap_or(0),
+    };
+    let flow_kb = {
+        let down = first_field(map, &["downFlow", "down_flow"])
+            .and_then(value_as_i64)
+            .unwrap_or(0)
+            .max(0);
+        let up = first_field(map, &["upFlow", "up_flow"])
+            .and_then(value_as_i64)
+            .unwrap_or(0)
+            .max(0);
+        if down + up > 0 {
+            down.saturating_add(up)
+        } else {
+            let inet_down = first_field(map, &["internetDownFlow"])
+                .and_then(value_as_f64)
+                .unwrap_or(0.0);
+            let inet_up = first_field(map, &["internetUpFlow"])
+                .and_then(value_as_f64)
+                .unwrap_or(0.0);
+            if inet_down + inet_up > 0.0 {
+                ((inet_down + inet_up) * 1024.0).round() as i64
+            } else {
+                first_field(map, &["useFlow", "flow"])
+                    .and_then(value_as_f64)
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .map(|v| {
+                        if v.fract() != 0.0 {
+                            (v * 1024.0).round() as i64
+                        } else {
+                            v.round() as i64
+                        }
+                    })
+                    .unwrap_or(0)
+            }
+        }
+    };
+    let host_name = first_field(map, &["hostName", "host_name", "terminalName"])
+        .map(|v| clean_host_name(&value_as_string(v)))
+        .unwrap_or_default();
+    let terminal_type = first_field(map, &["terminalType", "terminal_type", "osName"])
+        .map(|v| clean_terminal_type(&value_as_string(v)))
+        .unwrap_or_default();
+
+    Some(SelfServiceLoginRecord {
+        login_time,
+        logout_time,
+        ip,
+        mac,
+        duration_seconds,
+        flow_kb,
+        host_name,
+        terminal_type,
+    })
+}
+
+/// Deduplicates and aggregates all devices that have logged into the account from both
+/// current `online` sessions and historical `history` login records.
+/// Groups primarily by normalized MAC (falling back to IP when MAC is unavailable).
+pub fn aggregate_history_devices(
+    online: &[SelfServiceDevice],
+    history: &[SelfServiceLoginRecord],
+) -> Vec<SelfServiceHistoryDevice> {
+    use std::collections::HashMap;
+
+    // Build an unambiguous IP -> MAC hint table so MAC-less records can merge into known devices.
+    let mut ip_mac_candidates: HashMap<String, Vec<String>> = HashMap::new();
+    let mut register_ip_mac = |ip: &str, mac: &str| {
+        let ip_t = ip.trim();
+        let mac_n = normalize_mac_optional(mac);
+        if !ip_t.is_empty() && !mac_n.is_empty() {
+            let entry = ip_mac_candidates.entry(ip_t.to_string()).or_default();
+            if !entry.iter().any(|m| m == &mac_n) {
+                entry.push(mac_n);
+            }
+        }
+    };
+    for d in online {
+        register_ip_mac(&d.ip, &d.mac);
+    }
+    for r in history {
+        register_ip_mac(&r.ip, &r.mac);
+    }
+    let unique_mac_for_ip = |ip: &str| -> Option<String> {
+        ip_mac_candidates
+            .get(ip.trim())
+            .filter(|v| v.len() == 1)
+            .map(|v| v[0].clone())
+    };
+
+    struct Acc {
+        dev: SelfServiceHistoryDevice,
+        seen_login_times: Vec<String>,
+    }
+
+    let mut by_key: HashMap<String, Acc> = HashMap::new();
+
+    let mut ingest = |mac_raw: &str,
+                      ip_raw: &str,
+                      host_raw: &str,
+                      term_raw: &str,
+                      login_time: &str,
+                      dur: i64,
+                      flow: i64,
+                      is_online: bool| {
+        let ip = ip_raw.trim().to_string();
+        let mut mac = normalize_mac_optional(mac_raw);
+        if mac.is_empty() && !ip.is_empty() {
+            if let Some(m) = unique_mac_for_ip(&ip) {
+                mac = m;
+            }
+        }
+        let key = if !mac.is_empty() {
+            mac.clone()
+        } else if !ip.is_empty() {
+            format!("ip:{ip}")
+        } else {
+            return;
+        };
+
+        let host = clean_host_name(host_raw);
+        let term = clean_terminal_type(term_raw);
+        let lt = login_time.trim().to_string();
+
+        let acc = by_key.entry(key.clone()).or_insert_with(|| Acc {
+            dev: SelfServiceHistoryDevice {
+                device_key: key,
+                mac: mac.clone(),
+                last_ip: String::new(),
+                ips: Vec::new(),
+                host_name: String::new(),
+                terminal_type: String::new(),
+                first_seen: String::new(),
+                last_seen: String::new(),
+                login_count: 0,
+                online_now: false,
+                total_duration_seconds: 0,
+                total_flow_kb: 0,
+            },
+            seen_login_times: Vec::new(),
+        });
+
+        if is_online {
+            acc.dev.online_now = true;
+        }
+        if acc.dev.mac.is_empty() && !mac.is_empty() {
+            acc.dev.mac = mac;
+        }
+
+        // Avoid double-counting an active online session that already appears in history.
+        let already_counted = is_online && !lt.is_empty() && acc.seen_login_times.iter().any(|t| t == &lt);
+        if !already_counted {
+            acc.dev.login_count += 1;
+            if !lt.is_empty() {
+                acc.seen_login_times.push(lt.clone());
+            }
+            if dur > 0 {
+                acc.dev.total_duration_seconds = acc.dev.total_duration_seconds.saturating_add(dur);
+            }
+            if flow > 0 {
+                acc.dev.total_flow_kb = acc.dev.total_flow_kb.saturating_add(flow);
+            }
+        }
+
+        let is_newer_time = !lt.is_empty()
+            && (acc.dev.last_seen.is_empty() || lt.as_str() >= acc.dev.last_seen.as_str());
+        if !lt.is_empty() {
+            if acc.dev.first_seen.is_empty() || lt < acc.dev.first_seen {
+                acc.dev.first_seen = lt.clone();
+            }
+            if acc.dev.last_seen.is_empty() || lt > acc.dev.last_seen {
+                acc.dev.last_seen = lt;
+            }
+        }
+
+        if !ip.is_empty() {
+            if is_newer_time || acc.dev.last_ip.is_empty() {
+                acc.dev.last_ip = ip.clone();
+            }
+            if !acc.dev.ips.iter().any(|x| x == &ip) {
+                acc.dev.ips.push(ip);
+            }
+        }
+        if !host.is_empty() && (acc.dev.host_name.is_empty() || is_newer_time) {
+            acc.dev.host_name = host;
+        }
+        if !term.is_empty() && (acc.dev.terminal_type.is_empty() || is_newer_time) {
+            acc.dev.terminal_type = term;
+        }
+    };
+
+    // Ingest historical records first, then overlay current online sessions.
+    for r in history {
+        ingest(
+            &r.mac,
+            &r.ip,
+            &r.host_name,
+            &r.terminal_type,
+            &r.login_time,
+            r.duration_seconds,
+            r.flow_kb,
+            false,
+        );
+    }
+    for d in online {
+        let flow = d.down_flow_kb.max(0).saturating_add(d.up_flow_kb.max(0));
+        ingest(
+            &d.mac,
+            &d.ip,
+            &d.host_name,
+            &d.terminal_type,
+            &d.login_time,
+            d.use_time_seconds,
+            flow,
+            true,
+        );
+    }
+
+    let mut list: Vec<SelfServiceHistoryDevice> = by_key.into_values().map(|a| a.dev).collect();
+    // Move `last_ip` to the front of `ips` for consistent display.
+    for dev in &mut list {
+        if !dev.last_ip.is_empty() {
+            if let Some(pos) = dev.ips.iter().position(|x| x == &dev.last_ip) {
+                if pos > 0 {
+                    let ip = dev.ips.remove(pos);
+                    dev.ips.insert(0, ip);
+                }
+            }
+        }
+    }
+    list.sort_by(|a, b| {
+        b.online_now
+            .cmp(&a.online_now)
+            .then_with(|| b.last_seen.cmp(&a.last_seen))
+            .then_with(|| b.login_count.cmp(&a.login_count))
+            .then_with(|| a.device_key.cmp(&b.device_key))
+    });
+    list
 }
