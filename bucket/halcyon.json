@@ -6,7 +6,7 @@
     "architecture": {
         "64bit": {
             "url": "https://github.com/likeisall/Halcyon/releases/download/v3.1.0/Halcyon-3.1.0-win-x64-portable.zip",
-            "hash": "b019f430457c839ab855e16a2b97c4a9ea696c9f6fdee2438a5663aa5a8dbfd2"
+            "hash": "5525c0d3d18481aa85a2f321b42735ad0a47b34e63b3ba15d9c5cc4180b1e8eb"
         }
     },
     "bin": [
