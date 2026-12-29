@@ -132,50 +132,75 @@ scoop update halcyon
 
 ## 兼容高校
 
-内置 **38 条预设**（33 项高校预设 + 5 项通用模板），原生覆盖 `eportal`、`eportal_legacy`、`acsetting`、`drcom`、**深澜（Srun）**、**锐捷（Ruijie ePortal）** 及声明式 `custom` 规则。未在表中的高校可直接选用对应通用模板并点击 **开始探测**，或按 [社区适配指南](docs/ADAPTATION_GUIDE.md) 通过 `presets/` 外置预设 JSON 热加载与纯净导出分享，亦可导出脱敏诊断包前往 [提交高校适配请求](https://github.com/likeisall/Halcyon/issues/new?template=school_request.yml)。
+Halcyon 内置 **38 条预设**（33 项高校精准预设 + 5 项通用模板），原生覆盖国内最主流的三大校园网体系与自定义规则。未在精准预设表中的高校，通常只需在「设置 → 网络与门户」点击 **开始探测**（或选用对应通用模板）即可直接联网，也可按 [社区适配指南](docs/ADAPTATION_GUIDE.md) 通过 `presets/` 外置预设 JSON 热加载与纯净导出分享。
 
-<details>
-<summary><strong>展开查看全部 33 项内置高校预设明细</strong></summary>
+### 支持协议与通用模板
+
+| 认证体系 | 协议标识 | 内置通用模板 | 覆盖特征与说明 |
+| :--- | :--- | :--- | :--- |
+| **Dr.COM / 华为 ePortal** | `eportal` / `eportal_legacy` / `acsetting` / `drcom` | `generic-eportal` | 覆盖 `/eportal/portal/login`、`c=Portal`、`c=ACSetting`、`/drcom/login`，支持 `loadConfig` 自动识别账号前缀、HTTPS 自签名（`802`）与 `ipm` |
+| **深澜（Srun3K / Srun4K）** | `srun` | `generic-srun`<br>`generic-srun-https` | 原生 `srun_bx1`（`get_challenge` + HMAC-MD5 / XXTEA / SHA-1），自动识别门户地址与 `ac_id` |
+| **锐捷（Ruijie ePortal）** | `ruijie` | `generic-ruijie`<br>`generic-ruijie-https` | 原生 `/eportal/InterFace.do`，自动捕获重定向 `queryString` 并自动协商 RSA 加密 / 明文 |
+| **其他自研 / 小众 Web 门户** | `custom` | 外部 `presets/*.json` | 声明式规则描述（支持 `pre_login` CSRF 提取、Cookie 透传、表单/JSON 与密码变换），无需改代码 |
+
+### 适配高校名单
+
+#### 1. 已内置精准预设（33 项，开箱即选）
+
+<details open>
+<summary><strong>展开 / 收起 33 项内置高校预设明细</strong></summary>
 
 <br>
 
-| 高校 | 校区 / 范围 | 协议 | 备注 |
-| :--- | :--- | :--- | :--- |
-| 天津科技大学 | 通用 | `eportal` | 需自动探测或手填门户地址 |
-| 重庆交通大学 | — | `eportal` | 需自动探测或手填门户地址 |
-| 中国海洋大学 | — | `eportal` | 需自动探测或手填门户地址 |
-| 延安大学 | — | `eportal` | 需自动探测或手填门户地址 |
-| 北京工业大学 | 宿舍区 | `eportal` | 账号常带 `@campus` 后缀 |
-| 江西理工大学 | 南昌校区 | `eportal` | 需自动探测或手填门户地址 |
-| 赣州职业技术学院 | 教学楼 | `eportal` | — |
-| 南京理工大学紫金学院 | — | `eportal` | 需自动探测或手填门户地址 |
-| 北京信息科技大学 | — | `eportal` | 需自动探测或手填门户地址 |
-| 江西职业技术大学 | — | `eportal` | — |
-| 安徽理工大学 | 合肥校区 | `eportal` | — |
-| 安徽理工大学 | 淮南校区 | `drcom` | Wi-Fi 用 GET，有线可切 POST |
-| 南京邮电大学 | — | `eportal` | HTTPS:802 自签名，前缀 `,0,`，电信 `@njxy` |
-| 中南大学 | — | `eportal` | HTTPS:802 自签名 |
-| 东南大学 | SEU-WLAN | `eportal` | 一卡通号，前缀 `,0,`（SEU-ISP 多为 804 端口） |
-| 南京工业大学 | — | `eportal` | 前缀 `,0,` |
-| 广东财经大学 | 佛山校区 | `eportal` | 前缀 `,0,` |
-| 合肥师范学院 | — | `eportal` | 华为 ePortal，前缀 `,0,` |
-| 绍兴大学 | — | `eportal` | 前缀 `,0,`，未登录时探测自动捕获 AC IP |
-| 深圳大学 | 宿舍区 | `eportal` | 前缀 `,1,`（教学区深澜 Srun 暂未内置） |
-| 南通科技职业学院 | — | `eportal_legacy` | `c=Portal` + 前缀 `,0,` |
-| 中国矿业大学 | — | `eportal_legacy` | `c=Portal` |
-| 莆田学院 | — | `eportal_legacy` | 需自动探测或手填门户地址 |
-| 安徽大学 | — | `eportal_legacy` | `c=Portal` |
-| 广州理工学院 | — | `acsetting` | POST，未登录时探测自动捕获 AC/MAC |
-| 桂林旅游学院 | — | `acsetting` | POST，需自动探测或手填门户地址 |
-| 聊城大学 | — | `acsetting` | GET + 十六进制 `ipm`，电信 `@dx` / 联通 `@lt` |
-| 重庆师范大学 | — | `acsetting` | POST，前缀 `,0,` |
-| 长沙理工大学 | — | `acsetting` | POST，前缀 `,0,` |
-| 苏州大学 | — | `acsetting` | POST，需自动探测或手填门户地址 |
-| 长春理工大学 | — | `drcom` | POST，需自动探测或手填门户地址 |
-| 北京科技大学 | — | `drcom` | GET，需自动探测或手填门户地址 |
-| 九江科技职业大学 | — | `drcom` | GET，需自动探测或手填门户地址 |
+| 高校 | 校区 / 范围 | 预设 ID | 协议 | 备注 |
+| :--- | :--- | :--- | :--- | :--- |
+| 天津科技大学 | 通用 | `tust` | `eportal` | 需自动探测或手填门户地址 |
+| 重庆交通大学 | — | `cqjtu` | `eportal` | 需自动探测或手填门户地址 |
+| 中国海洋大学 | — | `ouc` | `eportal` | 需自动探测或手填门户地址 |
+| 延安大学 | — | `yau` | `eportal` | 需自动探测或手填门户地址 |
+| 北京工业大学 | 宿舍区 | `bjut-dorm` | `eportal` | 账号常带 `@campus` 后缀 |
+| 江西理工大学 | 南昌校区 | `jxust-nc` | `eportal` | 需自动探测或手填门户地址 |
+| 赣州职业技术学院 | 教学楼 | `gzzy` | `eportal` | — |
+| 南京理工大学紫金学院 | — | `njust-zj` | `eportal` | 需自动探测或手填门户地址 |
+| 北京信息科技大学 | — | `bistu` | `eportal` | 需自动探测或手填门户地址 |
+| 江西职业技术大学 | — | `jxzyjs` | `eportal` | — |
+| 安徽理工大学 | 合肥校区 | `aust-hf` | `eportal` | — |
+| 安徽理工大学 | 淮南校区 | `aust-hn` | `drcom` | Wi-Fi 用 GET，有线可切 POST |
+| 南京邮电大学 | — | `njupt` | `eportal` | HTTPS:802 自签名，前缀 `,0,`，电信 `@njxy` |
+| 中南大学 | — | `csu` | `eportal` | HTTPS:802 自签名 |
+| 东南大学 | SEU-WLAN | `seu-wlan` | `eportal` | 一卡通号，前缀 `,0,`（SEU-ISP 多为 804 端口） |
+| 南京工业大学 | — | `njtech` | `eportal` | 前缀 `,0,` |
+| 广东财经大学 | 佛山校区 | `gdufe-fs` | `eportal` | 前缀 `,0,` |
+| 合肥师范学院 | — | `hfnu` | `eportal` | 华为 ePortal，前缀 `,0,` |
+| 绍兴大学 | — | `usx` | `eportal` | 前缀 `,0,`，未登录时探测自动捕获 AC IP |
+| 深圳大学 | 宿舍区 | `szu-dorm` | `eportal` | 前缀 `,1,`（教学区深澜 Srun 可选 `generic-srun` 或自动探测） |
+| 南通科技职业学院 | — | `ntst` | `eportal_legacy` | `c=Portal` + 前缀 `,0,` |
+| 中国矿业大学 | — | `cumt` | `eportal_legacy` | `c=Portal` |
+| 莆田学院 | — | `ptu` | `eportal_legacy` | 需自动探测或手填门户地址 |
+| 安徽大学 | — | `ahu` | `eportal_legacy` | `c=Portal` |
+| 广州理工学院 | — | `gzist` | `acsetting` | POST，未登录时探测自动捕获 AC/MAC |
+| 桂林旅游学院 | — | `gltu` | `acsetting` | POST，需自动探测或手填门户地址 |
+| 聊城大学 | — | `lcu` | `acsetting` | GET + 十六进制 `ipm`，电信 `@dx` / 联通 `@lt` |
+| 重庆师范大学 | — | `cqnu` | `acsetting` | POST，前缀 `,0,` |
+| 长沙理工大学 | — | `csust` | `acsetting` | POST，前缀 `,0,` |
+| 苏州大学 | — | `suda` | `acsetting` | POST，需自动探测或手填门户地址 |
+| 长春理工大学 | — | `cust` | `drcom` | POST，需自动探测或手填门户地址 |
+| 北京科技大学 | — | `ustb` | `drcom` | GET，需自动探测或手填门户地址 |
+| 九江科技职业大学 | — | `jjkj` | `drcom` | GET，需自动探测或手填门户地址 |
 
 </details>
+
+#### 2. 通用协议自动探测适配的典型高校（欢迎共建精准预设）
+
+以下高校采用标准 **深澜 Srun（`srun_bx1`）** 或 **锐捷 ePortal（`InterFace.do`）** 体系，使用 **自动探测门户** 或对应通用模板即可接入（不同校区或系统升级可能存在参数差异，跑通后欢迎点击「外部预设 → 导出当前」提交 PR 补充至内置名单）：
+
+| 协议体系 | 推荐模板 | 典型高校示例 |
+| :--- | :--- | :--- |
+| **深澜 Srun**（`srun`） | `generic-srun` / `generic-srun-https` | 清华大学、北京航空航天大学、北京理工大学、西安电子科技大学、兰州大学、深圳大学（教学区）等采用 `/cgi-bin/get_challenge` + `srun_bx1` 的高校 |
+| **锐捷 ePortal**（`ruijie`） | `generic-ruijie` / `generic-ruijie-https` | 武汉大学、华中科技大学、厦门大学、华南理工大学、福州大学、电子科技大学等采用 `/eportal/InterFace.do?method=login` 的高校 |
+| **Dr.COM / 华为** | `generic-eportal` | 全国绝大多数采用新版/旧版 Dr.COM 或华为 ePortal 的高校 |
+
+> 你的学校不在列表中或探测未命中？可在「设置 → 迁移与诊断」一键导出脱敏诊断包，前往 [提交高校适配请求](https://github.com/likeisall/Halcyon/issues/new?template=school_request.yml)，或按 [社区适配指南](docs/ADAPTATION_GUIDE.md) 自行编写外部预设并提交 PR。
 
 ---
 
