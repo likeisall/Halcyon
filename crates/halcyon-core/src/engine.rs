@@ -417,10 +417,24 @@ impl LoginEngine {
         }
         self.log.info(format!("检测到网络事件（{tag}），立即触发检测..."));
         self.resolver.reset();
+        let base_cfg = self.config();
+        let snap = self.resolver.snapshot();
+        let decision = evaluate_profiles(&base_cfg, &snap);
         {
             let mut g = self.shared.lock().unwrap();
-            // Abort any in-flight login retry loop: it was started against the previous network.
-            g.cycle_cancel.store(true, Ordering::SeqCst);
+            // Cancel an in-flight login loop only when the network switched to silent or another
+            // profile, so jittery OS events do not abort an active manual account switch on the
+            // same campus network.
+            let should_cancel = match &decision {
+                ProfileDecision::Silent { .. } => true,
+                ProfileDecision::Active { profile_id, .. } => {
+                    g.last_profile_key.as_deref() != Some(profile_id.as_str())
+                }
+                ProfileDecision::Default { .. } => g.last_profile_key.is_some(),
+            };
+            if should_cancel {
+                g.cycle_cancel.store(true, Ordering::SeqCst);
+            }
             while g.bg_cmds.len() >= 4 {
                 g.bg_cmds.pop_front();
             }
@@ -745,137 +759,150 @@ impl LoginEngine {
             }
         }
 
-        let (base_cfg, cycle_gen) = {
-            let g = self.shared.lock().unwrap();
-            (g.cfg.clone(), g.cfg_gen)
-        };
-        let snap = self.resolver.snapshot();
-        let decision = evaluate_profiles(&base_cfg, &snap);
+        let cfg = 'eval: {
+            for attempt in 0..3 {
+                let (base_cfg, cycle_gen) = {
+                    let g = self.shared.lock().unwrap();
+                    (g.cfg.clone(), g.cfg_gen)
+                };
+                let snap = self.resolver.snapshot();
+                let decision = evaluate_profiles(&base_cfg, &snap);
 
-        let cfg = match decision {
-            ProfileDecision::Silent {
-                profile_id,
-                profile_name,
-                reason,
-            } => {
-                let changed = {
-                    let mut g = self.shared.lock().unwrap();
-                    if g.cfg_gen != cycle_gen {
-                        // Config was reloaded mid-cycle; the reload already re-evaluated and queued a re-check.
+                match decision {
+                    ProfileDecision::Silent {
+                        profile_id,
+                        profile_name,
+                        reason,
+                    } => {
+                        let changed = {
+                            let mut g = self.shared.lock().unwrap();
+                            if g.cfg_gen != cycle_gen {
+                                if attempt < 2 {
+                                    continue;
+                                }
+                                return;
+                            }
+                            let c = g.state != EngineState::Silent
+                                || g.active_profile_id != profile_id
+                                || g.active_profile_name != profile_name
+                                || !g.profile_silent
+                                || g.profile_reason != reason;
+                            g.active_profile_id = profile_id;
+                            g.active_profile_name = profile_name;
+                            g.profile_silent = true;
+                            g.profile_reason = reason.clone();
+                            g.preferred_account.clear();
+                            // Never keep the base portal / self-service address while silent.
+                            g.effective_cfg = silent_effective_cfg(&base_cfg);
+                            g.last_profile_key = None;
+                            g.manual_account_override = false;
+                            g.pending_preferred = false;
+                            g.state = EngineState::Silent;
+                            g.last_check_unix = Some(now_unix_secs());
+                            if c {
+                                g.current_name.clear();
+                                g.current_full.clear();
+                                g.current_ip.clear();
+                                g.last_attempts.clear();
+                                g.cooldown_until = None;
+                            }
+                            c
+                        };
+                        if force {
+                            self.log.warn(format!(
+                                "当前处于静默情境（{reason}），已跳过强制登录以避免向非校园网发送凭据。"
+                            ));
+                        } else if changed {
+                            self.log.info(format!("进入静默模式：{reason}"));
+                        }
+                        self.emit_status();
                         return;
                     }
-                    let c = g.state != EngineState::Silent
-                        || g.active_profile_id != profile_id
-                        || g.active_profile_name != profile_name
-                        || !g.profile_silent
-                        || g.profile_reason != reason;
-                    g.active_profile_id = profile_id;
-                    g.active_profile_name = profile_name;
-                    g.profile_silent = true;
-                    g.profile_reason = reason.clone();
-                    g.preferred_account.clear();
-                    // Never keep the base portal / self-service address while silent.
-                    g.effective_cfg = silent_effective_cfg(&base_cfg);
-                    g.last_profile_key = None;
-                    g.manual_account_override = false;
-                    g.pending_preferred = false;
-                    g.state = EngineState::Silent;
-                    g.last_check_unix = Some(now_unix_secs());
-                    if c {
-                        g.current_name.clear();
-                        g.current_full.clear();
-                        g.current_ip.clear();
-                        g.last_attempts.clear();
-                        g.cooldown_until = None;
+                    ProfileDecision::Active {
+                        profile_id,
+                        profile_name,
+                        effective_cfg,
+                        preferred_account,
+                    } => {
+                        let (profile_changed, carriers_changed) = {
+                            let mut g = self.shared.lock().unwrap();
+                            if g.cfg_gen != cycle_gen {
+                                if attempt < 2 {
+                                    continue;
+                                }
+                                return;
+                            }
+                            let new_key = Some(profile_id.clone());
+                            let p_changed = g.last_profile_key != new_key || g.profile_silent;
+                            let pref_changed = g.preferred_account != preferred_account;
+                            let c_changed = g.effective_cfg.carriers != effective_cfg.carriers;
+                            g.active_profile_id = profile_id;
+                            g.active_profile_name = profile_name.clone();
+                            g.profile_silent = false;
+                            g.profile_reason = format!("已匹配情境「{profile_name}」");
+                            g.preferred_account = preferred_account.clone();
+                            g.effective_cfg = effective_cfg.clone();
+                            g.last_profile_key = new_key;
+                            if p_changed || pref_changed {
+                                g.manual_account_override = false;
+                                g.pending_preferred = !preferred_account.is_empty();
+                            }
+                            if p_changed {
+                                g.cooldown_until = None;
+                            }
+                            g.last_check_unix = Some(now_unix_secs());
+                            self.sync_resolver_locked(&mut g, &effective_cfg);
+                            (p_changed, c_changed)
+                        };
+                        if carriers_changed {
+                            self.store.set_carriers(effective_cfg.carriers.clone());
+                        }
+                        if profile_changed {
+                            self.log.info(format!(
+                                "已匹配网络情境「{profile_name}」（门户={}）。",
+                                effective_cfg.portal_authority()
+                            ));
+                        }
+                        break 'eval effective_cfg;
                     }
-                    c
-                };
-                if force {
-                    self.log.warn(format!(
-                        "当前处于静默情境（{reason}），已跳过强制登录以避免向非校园网发送凭据。"
-                    ));
-                } else if changed {
-                    self.log.info(format!("进入静默模式：{reason}"));
+                    ProfileDecision::Default { effective_cfg } => {
+                        let (profile_changed, carriers_changed) = {
+                            let mut g = self.shared.lock().unwrap();
+                            if g.cfg_gen != cycle_gen {
+                                if attempt < 2 {
+                                    continue;
+                                }
+                                return;
+                            }
+                            let p_changed = g.last_profile_key.is_some() || g.profile_silent;
+                            let c_changed = g.effective_cfg.carriers != effective_cfg.carriers;
+                            g.active_profile_id.clear();
+                            g.active_profile_name.clear();
+                            g.profile_silent = false;
+                            g.profile_reason.clear();
+                            g.preferred_account.clear();
+                            g.effective_cfg = effective_cfg.clone();
+                            g.last_profile_key = None;
+                            if p_changed {
+                                g.manual_account_override = false;
+                                g.pending_preferred = false;
+                                g.cooldown_until = None;
+                            }
+                            g.last_check_unix = Some(now_unix_secs());
+                            self.sync_resolver_locked(&mut g, &effective_cfg);
+                            (p_changed, c_changed)
+                        };
+                        if carriers_changed {
+                            self.store.set_carriers(effective_cfg.carriers.clone());
+                        }
+                        if profile_changed {
+                            self.log.info("未命中自定义情境，已恢复使用默认配置。");
+                        }
+                        break 'eval effective_cfg;
+                    }
                 }
-                self.emit_status();
-                return;
             }
-            ProfileDecision::Active {
-                profile_id,
-                profile_name,
-                effective_cfg,
-                preferred_account,
-            } => {
-                let (profile_changed, carriers_changed) = {
-                    let mut g = self.shared.lock().unwrap();
-                    if g.cfg_gen != cycle_gen {
-                        return;
-                    }
-                    let new_key = Some(profile_id.clone());
-                    let p_changed = g.last_profile_key != new_key || g.profile_silent;
-                    let pref_changed = g.preferred_account != preferred_account;
-                    let c_changed = g.effective_cfg.carriers != effective_cfg.carriers;
-                    g.active_profile_id = profile_id;
-                    g.active_profile_name = profile_name.clone();
-                    g.profile_silent = false;
-                    g.profile_reason = format!("已匹配情境「{profile_name}」");
-                    g.preferred_account = preferred_account.clone();
-                    g.effective_cfg = effective_cfg.clone();
-                    g.last_profile_key = new_key;
-                    if p_changed || pref_changed {
-                        g.manual_account_override = false;
-                        g.pending_preferred = !preferred_account.is_empty();
-                    }
-                    if p_changed {
-                        g.cooldown_until = None;
-                    }
-                    g.last_check_unix = Some(now_unix_secs());
-                    self.sync_resolver_locked(&mut g, &effective_cfg);
-                    (p_changed, c_changed)
-                };
-                if carriers_changed {
-                    self.store.set_carriers(effective_cfg.carriers.clone());
-                }
-                if profile_changed {
-                    self.log.info(format!(
-                        "已匹配网络情境「{profile_name}」（门户={}）。",
-                        effective_cfg.portal_authority()
-                    ));
-                }
-                effective_cfg
-            }
-            ProfileDecision::Default { effective_cfg } => {
-                let (profile_changed, carriers_changed) = {
-                    let mut g = self.shared.lock().unwrap();
-                    if g.cfg_gen != cycle_gen {
-                        return;
-                    }
-                    let p_changed = g.last_profile_key.is_some() || g.profile_silent;
-                    let c_changed = g.effective_cfg.carriers != effective_cfg.carriers;
-                    g.active_profile_id.clear();
-                    g.active_profile_name.clear();
-                    g.profile_silent = false;
-                    g.profile_reason.clear();
-                    g.preferred_account.clear();
-                    g.effective_cfg = effective_cfg.clone();
-                    g.last_profile_key = None;
-                    if p_changed {
-                        g.manual_account_override = false;
-                        g.pending_preferred = false;
-                        g.cooldown_until = None;
-                    }
-                    g.last_check_unix = Some(now_unix_secs());
-                    self.sync_resolver_locked(&mut g, &effective_cfg);
-                    (p_changed, c_changed)
-                };
-                if carriers_changed {
-                    self.store.set_carriers(effective_cfg.carriers.clone());
-                }
-                if profile_changed {
-                    self.log.info("未命中自定义情境，已恢复使用默认配置。");
-                }
-                effective_cfg
-            }
+            return;
         };
         self.emit_status();
 
@@ -1044,22 +1071,56 @@ impl LoginEngine {
     }
 
     fn switch_account_with_token(&self, index: usize, expected_full: Option<&str>, tok: &AtomicBool) {
-        if self.silent_now().is_some() {
-            let msg = "当前网络已设为非校园网静默，未发送认证请求".to_string();
-            self.log.warn(format!("切换账号已拒绝：{msg}。"));
-            let need_reeval = {
-                let mut g = self.shared.lock().unwrap();
-                g.last_attempts = vec![AttemptRecord { name: String::new(), full: String::new(), reason: msg }];
-                g.last_check_unix = Some(now_unix_secs());
-                !g.profile_silent || g.state != EngineState::Silent
-            };
-            self.emit_status();
-            if need_reeval {
-                self.trigger_profile_reeval();
+        let base = self.config();
+        let snap = self.resolver.snapshot();
+        let cfg = match evaluate_profiles(&base, &snap) {
+            ProfileDecision::Silent { .. } => {
+                let msg = "当前网络已设为非校园网静默，未发送认证请求".to_string();
+                self.log.warn(format!("切换账号已拒绝：{msg}。"));
+                let need_reeval = {
+                    let mut g = self.shared.lock().unwrap();
+                    g.last_attempts = vec![AttemptRecord { name: String::new(), full: String::new(), reason: msg }];
+                    g.last_check_unix = Some(now_unix_secs());
+                    !g.profile_silent || g.state != EngineState::Silent
+                };
+                self.emit_status();
+                if need_reeval {
+                    self.trigger_profile_reeval();
+                }
+                return;
             }
-            return;
-        }
-        let cfg = self.effective_config();
+            ProfileDecision::Active {
+                profile_id,
+                profile_name,
+                effective_cfg,
+                preferred_account,
+            } => {
+                let mut g = self.shared.lock().unwrap();
+                g.active_profile_id = profile_id.clone();
+                g.active_profile_name = profile_name.clone();
+                g.profile_silent = false;
+                g.profile_reason = format!("已匹配情境「{profile_name}」");
+                g.preferred_account = preferred_account;
+                g.effective_cfg = effective_cfg.clone();
+                g.last_profile_key = Some(profile_id);
+                self.sync_resolver_locked(&mut g, &effective_cfg);
+                effective_cfg
+            }
+            ProfileDecision::Default { effective_cfg } => {
+                let mut g = self.shared.lock().unwrap();
+                if g.profile_silent || g.last_profile_key.is_some() {
+                    g.active_profile_id.clear();
+                    g.active_profile_name.clear();
+                    g.profile_silent = false;
+                    g.profile_reason.clear();
+                    g.preferred_account.clear();
+                    g.last_profile_key = None;
+                }
+                g.effective_cfg = effective_cfg.clone();
+                self.sync_resolver_locked(&mut g, &effective_cfg);
+                effective_cfg
+            }
+        };
         if cfg.portal_host.is_empty() {
             self.set_not_on_campus(true);
             return;

@@ -235,7 +235,8 @@ pub fn build_bundle(
     }
     if !status.active_profile_name.is_empty() {
         status.active_profile_name = "***".to_string();
-    }    status.profile_reason = redact(&status.profile_reason);
+    }
+    status.profile_reason = redact(&status.profile_reason);
     for att in &mut status.last_attempts {
         att.name = redact(&att.name);
         att.full = "***".to_string();
