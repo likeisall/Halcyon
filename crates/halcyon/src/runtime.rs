@@ -655,7 +655,7 @@ impl AppState {
         let _ = thread::Builder::new()
             .name("chkstatus-sync".into())
             .spawn(move || {
-                let cfg = me.engine.config();
+                let cfg = me.engine.effective_config();
                 if !cfg.portal_host.is_empty() && me.engine.status().state == "online" {
                     let adapter = create_adapter(
                         &cfg,
@@ -682,12 +682,15 @@ impl AppState {
         if let Some(e) = err {
             self.log.warn(format!("重载配置异常：{e}"));
         }
-        self.store.set_carriers(cfg.carriers.clone());
         self.notifier.set_enabled(cfg.notify_enabled);
-        self.self_service.update_base_url(&cfg.self_service_url);
         self.ui_mgr.set_theme(&cfg.ui_theme);
         self.engine.reload(cfg.clone());
+        let eff = self.engine.effective_config();
+        self.self_service.update_base_url(&eff.self_service_url);
         self.engine.refresh_accounts();
+        if !cfg.profiles.is_empty() || cfg.profiles_only_matched {
+            self.engine.trigger_profile_reeval();
+        }
         self.bus.publish_json("config", &cfg);
         let (views, warn) = self.store.load_views();
         self.bus.publish_json(
@@ -695,7 +698,7 @@ impl AppState {
             &json!({
                 "accounts": views,
                 "warning": warn,
-                "carrier_options": default_carrier_options(&cfg.carriers),
+                "carrier_options": default_carrier_options(&eff.carriers),
             }),
         );
     }
@@ -730,6 +733,8 @@ impl RequestHandler for ApiHandler {
                     s.trigger_chkstatus_sync(false);
                 }
                 let cfg = s.engine.config();
+                let eff = s.engine.effective_config();
+                let network = s.engine.network_snapshot();
                 let (accounts, accounts_warning) = s.store.load_views();
                 let session = s.last_session.lock().unwrap().clone();
                 let self_service = s.last_self_service.lock().unwrap().clone();
@@ -748,9 +753,10 @@ impl RequestHandler for ApiHandler {
                     "status": status,
                     "session": session,
                     "config": cfg,
+                    "network": network,
                     "accounts": accounts,
                     "accounts_warning": accounts_warning,
-                    "carrier_options": default_carrier_options(&cfg.carriers),
+                    "carrier_options": default_carrier_options(&eff.carriers),
                     "presets_count": presets::all().len(),
                     "autostart": autostart,
                     "service": service,
@@ -760,6 +766,8 @@ impl RequestHandler for ApiHandler {
                     "last_update": last_update,
                 }))
             }
+
+            ("GET", "/api/network") => HttpResponse::ok_json(&s.engine.network_snapshot()),
 
             ("GET", "/api/status") => {
                 let st = s.engine.status();
@@ -870,7 +878,9 @@ impl RequestHandler for ApiHandler {
                 };
                 let _cfg_guard = s.cfg_lock.lock().unwrap();
                 let mut cfg = s.engine.config();
-                let old_carriers = cfg.carriers.clone();
+                let old_eff_carriers = s.engine.effective_config().carriers;
+                let old_profiles = cfg.profiles.clone();
+                let old_only_matched = cfg.profiles_only_matched;
                 if raw_val.get("reset_defaults").and_then(|v| v.as_bool()) == Some(true) {
                     cfg = Config::default();
                 }
@@ -889,15 +899,20 @@ impl RequestHandler for ApiHandler {
                 if let Err(e) = cfg.save(&s.cfg_path) {
                     return HttpResponse::err_json(500, &format!("保存配置失败: {e}"));
                 }
+                let profiles_changed =
+                    old_profiles != cfg.profiles || old_only_matched != cfg.profiles_only_matched;
                 s.notifier.set_enabled(cfg.notify_enabled);
-                s.self_service.update_base_url(&cfg.self_service_url);
                 s.ui_mgr.set_theme(&cfg.ui_theme);
-                s.store.set_carriers(cfg.carriers.clone());
                 s.engine.reload(cfg.clone());
+                let eff = s.engine.effective_config();
+                s.self_service.update_base_url(&eff.self_service_url);
+                if profiles_changed {
+                    s.engine.trigger_profile_reeval();
+                }
                 s.bus.publish_json("config", &cfg);
                 let (accounts, warning) = s.store.load_views();
-                let carrier_options = default_carrier_options(&cfg.carriers);
-                if old_carriers != cfg.carriers {
+                let carrier_options = default_carrier_options(&eff.carriers);
+                if old_eff_carriers != eff.carriers {
                     s.bus.publish_json(
                         "accounts",
                         &json!({
@@ -953,9 +968,9 @@ impl RequestHandler for ApiHandler {
                     if let Err(e) = next.save(&s.cfg_path) {
                         s.log.warn(format!("应用探测结果保存失败：{e}"));
                     } else {
-                        s.self_service.update_base_url(&next.self_service_url);
-                        s.store.set_carriers(next.carriers.clone());
                         s.engine.reload(next.clone());
+                        let eff = s.engine.effective_config();
+                        s.self_service.update_base_url(&eff.self_service_url);
                         s.bus.publish_json("config", &next);
                     }
                 }
@@ -1006,10 +1021,11 @@ impl RequestHandler for ApiHandler {
             }
 
             ("GET", "/api/selfservice") => {
-                let cfg = s.engine.config();
+                let eff = s.engine.effective_config();
+                s.self_service.update_base_url(&eff.self_service_url);
                 let cached = s.last_self_service.lock().unwrap().clone();
                 HttpResponse::ok_json(&json!({
-                    "configured": !cfg.self_service_url.trim().is_empty(),
+                    "configured": !eff.self_service_url.trim().is_empty(),
                     "result": cached,
                 }))
             }
@@ -1024,6 +1040,8 @@ impl RequestHandler for ApiHandler {
                     captcha: Option<String>,
                 }
                 let b: Body = req.body_json().unwrap_or_default();
+                let eff = s.engine.effective_config();
+                s.self_service.update_base_url(&eff.self_service_url);
                 let (uid, pwd) = match pick_selfservice_account(s, b.account_index, b.uid.as_deref()) {
                     Ok(v) => v,
                     Err(e) => return HttpResponse::ok_json(&json!({
@@ -1049,6 +1067,8 @@ impl RequestHandler for ApiHandler {
                     uid: Option<String>,
                 }
                 let b: Body = req.body_json().unwrap_or_default();
+                let eff = s.engine.effective_config();
+                s.self_service.update_base_url(&eff.self_service_url);
                 let (uid, _) = match pick_selfservice_account(s, b.account_index, b.uid.as_deref()) {
                     Ok(v) => v,
                     Err(e) => return HttpResponse::ok_json(&json!({
@@ -1074,6 +1094,8 @@ impl RequestHandler for ApiHandler {
                     Ok(v) => v,
                     Err(e) => return HttpResponse::err_json(400, &e),
                 };
+                let eff = s.engine.effective_config();
+                s.self_service.update_base_url(&eff.self_service_url);
                 let res = s.self_service.kick_device(&b.session_id, b.expected_uid.as_deref());
                 HttpResponse::ok_json(&res)
             }
@@ -1477,21 +1499,30 @@ pub fn run_daemon(opts: DaemonOptions) -> i32 {
         .name("status-bridge".into())
         .spawn(move || {
             let mut prev_state = String::new();
+            let mut prev_profile = String::new();
             for st in sub_rx {
+                let eff = st_bridge.engine.effective_config();
+                st_bridge.self_service.update_base_url(&eff.self_service_url);
                 st_bridge.bus.publish_json("status", &st);
                 #[cfg(windows)]
                 if let Some(ref tx) = *st_bridge.tray_tx.lock().unwrap() {
                     let _ = tx.try_send(TrayUpdate::Status(Box::new(st.clone())));
                 }
+                let profile_changed = prev_profile != st.active_profile_id;
                 if st.state == "online" {
-                    if prev_state != "online" || st.account_full.is_empty() || st.ip.is_empty() {
-                        st_bridge.trigger_chkstatus_sync(false);
+                    if prev_state != "online"
+                        || profile_changed
+                        || st.account_full.is_empty()
+                        || st.ip.is_empty()
+                    {
+                        st_bridge.trigger_chkstatus_sync(profile_changed);
                     }
                 } else if prev_state == "online" {
                     *st_bridge.last_session.lock().unwrap() = None;
                     st_bridge.bus.publish("session", "null".to_string());
                 }
                 prev_state = st.state;
+                prev_profile = st.active_profile_id;
             }
         });
 
@@ -1631,6 +1662,10 @@ fn run_service_tray_frontend(opts: DaemonOptions, initial_info: IpcInfo) -> i32 
             last_attempts: Vec::new(),
             accounts: 0,
             paused: false,
+            active_profile_id: String::new(),
+            active_profile_name: String::new(),
+            profile_silent: false,
+            profile_reason: String::new(),
         });
 
     let (tx, rx) = std::sync::mpsc::sync_channel::<TrayUpdate>(32);

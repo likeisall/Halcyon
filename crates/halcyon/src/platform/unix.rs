@@ -1,8 +1,11 @@
+use std::collections::HashSet;
 use std::fs;
+use std::net::Ipv4Addr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
+use halcyon_core::netaddr::NetInfoProvider;
 use halcyon_core::traffic::{is_virtual_adapter, CounterReader, CounterSample};
 
 pub fn chmod_600(path: &Path) {
@@ -57,4 +60,81 @@ impl CounterReader for LinuxCounterReader {
         }
         best
     }
+}
+
+pub struct UnixNetInfo;
+
+impl NetInfoProvider for UnixNetInfo {
+    fn default_gateways(&self) -> Vec<String> {
+        let Ok(txt) = fs::read_to_string("/proc/net/route") else {
+            return Vec::new();
+        };
+        parse_proc_net_route_gateways(&txt)
+    }
+
+    fn dns_suffixes(&self) -> Vec<String> {
+        let Ok(txt) = fs::read_to_string("/etc/resolv.conf") else {
+            return Vec::new();
+        };
+        parse_resolv_conf_suffixes(&txt)
+    }
+}
+
+fn parse_proc_net_route_gateways(content: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for line in content.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        let iface = cols[0];
+        if iface == "lo" || is_virtual_adapter(iface, "") {
+            continue;
+        }
+        if cols[1] != "00000000" {
+            continue;
+        }
+        let Ok(flags) = u32::from_str_radix(cols[3], 16) else {
+            continue;
+        };
+        // RTF_UP (0x1) | RTF_GATEWAY (0x2)
+        if (flags & 0x3) != 0x3 {
+            continue;
+        }
+        let Ok(raw_gw) = u32::from_str_radix(cols[2], 16) else {
+            continue;
+        };
+        if raw_gw == 0 {
+            continue;
+        }
+        let b = raw_gw.to_ne_bytes();
+        let ip = Ipv4Addr::new(b[0], b[1], b[2], b[3]).to_string();
+        if seen.insert(ip.clone()) {
+            out.push(ip);
+        }
+    }
+    out
+}
+
+fn parse_resolv_conf_suffixes(content: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for line in content.lines() {
+        let clean = line.split('#').next().unwrap_or("").trim();
+        let mut parts = clean.split_whitespace();
+        let Some(key) = parts.next() else {
+            continue;
+        };
+        if key != "search" && key != "domain" {
+            continue;
+        }
+        for tok in parts {
+            let t = tok.trim().trim_matches('.');
+            if t.contains('.') && seen.insert(t.to_ascii_lowercase()) {
+                out.push(t.to_string());
+            }
+        }
+    }
+    out
 }

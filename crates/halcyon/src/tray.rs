@@ -222,10 +222,23 @@ fn make_icon(state: &str, light_taskbar: bool) -> Option<Icon> {
 }
 
 fn format_status_label(st: &EngineStatus) -> String {
-    if st.cooldown_sec > 0 {
-        format!("状态：{}（{}s）", st.state_text, st.cooldown_sec)
-    } else {
+    let prof = st.active_profile_name.trim();
+    if st.state == "silent" {
+        return if prof.is_empty() {
+            format!("状态：{}", st.state_text)
+        } else {
+            format!("状态：静默（{prof}）")
+        };
+    }
+    let base = if prof.is_empty() {
         format!("状态：{}", st.state_text)
+    } else {
+        format!("状态：{} · {prof}", st.state_text)
+    };
+    if st.cooldown_sec > 0 {
+        format!("{base}（{}s）", st.cooldown_sec)
+    } else {
+        base
     }
 }
 
@@ -244,24 +257,37 @@ fn truncate_utf16(s: &str, max_units: usize) -> String {
 }
 
 fn format_tooltip(st: &EngineStatus) -> String {
+    let prof = st.active_profile_name.trim();
+    let prof_suffix = if prof.is_empty() {
+        String::new()
+    } else {
+        format!(" · {prof}")
+    };
     let raw = match st.state.as_str() {
         "online" => {
             if st.ip.is_empty() {
-                format!("Halcyon · 在线（{}）", st.account_text)
+                format!("Halcyon · 在线（{}）{prof_suffix}", st.account_text)
             } else {
-                format!("Halcyon · 在线（{}）{}", st.account_text, st.ip)
+                format!("Halcyon · 在线（{}）{}{prof_suffix}", st.account_text, st.ip)
             }
         }
-        "reconnecting" => format!("Halcyon · 正在重连（{}）", st.account_text),
+        "reconnecting" => format!("Halcyon · 正在重连（{}）{prof_suffix}", st.account_text),
         "paused" => "Halcyon · 已手动下线".to_string(),
+        "silent" => {
+            if prof.is_empty() {
+                "Halcyon · 静默（非校园网）".to_string()
+            } else {
+                format!("Halcyon · 静默（{prof}）")
+            }
+        }
         "failed" => {
             if st.cooldown_sec > 0 {
-                format!("Halcyon · 登录失败（{} 秒后重试）", st.cooldown_sec)
+                format!("Halcyon · 登录失败（{} 秒后重试）{prof_suffix}", st.cooldown_sec)
             } else {
-                "Halcyon · 登录失败".to_string()
+                format!("Halcyon · 登录失败{prof_suffix}")
             }
         }
-        "nocampus" => "Halcyon · 不在校园网".to_string(),
+        "nocampus" => format!("Halcyon · 不在校园网{prof_suffix}"),
         _ => "Halcyon · 启动中…".to_string(),
     };
     // Windows NOTIFYICONDATAW::szTip holds at most 127 UTF-16 code units (plus NUL).
@@ -272,4 +298,64 @@ fn cursor_pos() -> (i32, i32) {
     let mut pt = POINT { x: 0, y: 0 };
     unsafe { GetCursorPos(&mut pt) };
     (pt.x, pt.y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_status(state: &str, state_text: &str) -> EngineStatus {
+        EngineStatus {
+            state: state.into(),
+            state_text: state_text.into(),
+            account: String::new(),
+            account_full: String::new(),
+            account_text: "主账号".into(),
+            ip: "10.0.1.2".into(),
+            portal: "10.0.0.1:801".into(),
+            protocol: "eportal".into(),
+            interval: 60,
+            cooldown_sec: 0,
+            last_check_unix: None,
+            last_attempts: Vec::new(),
+            accounts: 1,
+            paused: false,
+            active_profile_id: String::new(),
+            active_profile_name: String::new(),
+            profile_silent: state == "silent",
+            profile_reason: String::new(),
+        }
+    }
+
+    #[test]
+    fn tray_icon_silent_uses_idle_icon() {
+        assert_eq!(
+            icons::tray_ico_for("silent", false),
+            icons::tray_ico_for("nocampus", false)
+        );
+        assert_eq!(
+            icons::tray_ico_for("silent", true),
+            icons::tray_ico_for("paused", true)
+        );
+    }
+
+    #[test]
+    fn tray_label_and_tooltip_handle_silent_and_profile_name() {
+        let mut st = sample_status("silent", "静默（非校园网）");
+        assert_eq!(format_status_label(&st), "状态：静默（非校园网）");
+        assert_eq!(format_tooltip(&st), "Halcyon · 静默（非校园网）");
+
+        st.active_profile_name = "家里 Wi-Fi".into();
+        assert_eq!(format_status_label(&st), "状态：静默（家里 Wi-Fi）");
+        assert_eq!(format_tooltip(&st), "Halcyon · 静默（家里 Wi-Fi）");
+
+        let mut on = sample_status("online", "在线");
+        on.active_profile_name = "宿舍区".into();
+        assert_eq!(format_status_label(&on), "状态：在线 · 宿舍区");
+        assert_eq!(format_tooltip(&on), "Halcyon · 在线（主账号）10.0.1.2 · 宿舍区");
+
+        on.active_profile_name = "很长的情境名称".repeat(30);
+        let tip = format_tooltip(&on);
+        assert!(tip.encode_utf16().count() <= 127);
+    }
 }

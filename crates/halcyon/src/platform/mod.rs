@@ -136,7 +136,7 @@ pub fn net_info_provider() -> Arc<dyn NetInfoProvider> {
     }
     #[cfg(not(windows))]
     {
-        Arc::new(halcyon_core::netaddr::DefaultNetInfo)
+        Arc::new(unix::UnixNetInfo)
     }
 }
 

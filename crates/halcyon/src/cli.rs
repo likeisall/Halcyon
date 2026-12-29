@@ -13,9 +13,10 @@ use halcyon_core::ipc::IpcClient;
 use halcyon_core::ipc::IpcInfo;
 use halcyon_core::logging::Logger;
 use halcyon_core::migrate;
-use halcyon_core::netaddr::NetAddrResolver;
+use halcyon_core::netaddr::{NetAddrResolver, NetworkSnapshot};
 use halcyon_core::portal::discovery::{self, DiscoveryOptions};
 use halcyon_core::presets;
+use halcyon_core::profiles::{suggest_subnet_cidr, NetworkProfile, PortalOverrides, ProfileMatch};
 use halcyon_core::selfservice::SelfServiceClient;
 use halcyon_core::update;
 use halcyon_core::util::{format_local_datetime, now_unix_secs};
@@ -211,6 +212,7 @@ pub fn run() -> i32 {
         Some("selfservice") => cmd_selfservice(&data_dir, pos.get(1).map(String::as_str), &flags),
         Some("kick") => cmd_kick(&data_dir, pos.get(1).map(String::as_str), &flags),
         Some("presets") => cmd_presets(pos.get(1..).unwrap_or(&[]), &flags),
+        Some("profiles") => cmd_profiles(&data_dir, pos.get(1..).unwrap_or(&[]), &flags),
         Some("accounts") => cmd_accounts(&data_dir, pos.get(1..).unwrap_or(&[]), &flags),
         Some("migrate") => cmd_migrate(&data_dir, pos.get(1).map(String::as_str), &flags),
         Some("service") => cmd_service(&data_dir, &exe_path, pos.get(1).map(String::as_str), &flags),
@@ -301,6 +303,19 @@ fn cmd_status(data_dir: &Path, flags: &Flags) -> i32 {
                 print_json(&out);
             } else if let Some(ref s) = st {
                 println!("状态：{}（模式={}）", s.state_text, mode);
+                if !s.active_profile_name.is_empty() || s.profile_silent {
+                    let pname = if !s.active_profile_name.is_empty() {
+                        s.active_profile_name.as_str()
+                    } else {
+                        "仅匹配模式"
+                    };
+                    let tag = if s.profile_silent { "静默" } else { "生效" };
+                    if !s.profile_reason.is_empty() {
+                        println!("情境：{pname}（{tag}，{}）", s.profile_reason);
+                    } else {
+                        println!("情境：{pname}（{tag}）");
+                    }
+                }
                 println!("账号：{}", s.account_text);
                 if !s.ip.is_empty() {
                     println!("IP：{}", s.ip);
@@ -778,6 +793,386 @@ fn cmd_presets(rest: &[String], flags: &Flags) -> i32 {
     0
 }
 
+fn collect_network_snapshot(data_dir: &Path) -> NetworkSnapshot {
+    if let Some(client) = IpcClient::from_dir(data_dir) {
+        if let Ok(v) = client.get_json("/api/network") {
+            if let Ok(snap) = serde_json::from_value::<NetworkSnapshot>(v) {
+                return snap;
+            }
+        }
+    }
+    platform::net_info_provider().snapshot()
+}
+
+fn suggested_subnets_for(snap: &NetworkSnapshot) -> Vec<String> {
+    let mut out = Vec::new();
+    for ip in &snap.ipv4s {
+        if let Some(cidr) = suggest_subnet_cidr(ip) {
+            if !out.contains(&cidr) {
+                out.push(cidr);
+            }
+        }
+    }
+    out
+}
+
+fn load_config_for_profiles(data_dir: &Path) -> Result<(Config, Option<IpcClient>), String> {
+    if let Some(client) = IpcClient::from_dir(data_dir) {
+        let v = client.get_json("/api/config")?;
+        let cfg: Config = serde_json::from_value(v).map_err(|e| format!("解析守护配置失败：{e}"))?;
+        return Ok((cfg, Some(client)));
+    }
+    let cfg_path = data_dir.join("config.json");
+    let (cfg, _) = Config::load_read_only(&cfg_path);
+    Ok((cfg, None))
+}
+
+fn save_profiles_config(
+    data_dir: &Path,
+    client: Option<&IpcClient>,
+    mut cfg: Config,
+    patch: Value,
+) -> Result<Config, String> {
+    if let Some(c) = client {
+        let v = c.post_json("/api/config", &patch)?;
+        if let Some(cfg_v) = v.get("config") {
+            if let Ok(updated) = serde_json::from_value::<Config>(cfg_v.clone()) {
+                return Ok(updated);
+            }
+        }
+        cfg.normalize();
+        return Ok(cfg);
+    }
+    let cfg_path = data_dir.join("config.json");
+    cfg.save(&cfg_path)?;
+    Ok(cfg)
+}
+
+fn format_profile_matcher_summary(m: &ProfileMatch) -> String {
+    let mut parts = Vec::new();
+    if !m.ssids.is_empty() {
+        parts.push(format!("SSID={}", m.ssids.join(",")));
+    }
+    if !m.gateways.is_empty() {
+        parts.push(format!("网关={}", m.gateways.join(",")));
+    }
+    if !m.subnets.is_empty() {
+        parts.push(format!("网段={}", m.subnets.join(",")));
+    }
+    if !m.adapters.is_empty() {
+        parts.push(format!("网卡={}", m.adapters.join(",")));
+    }
+    if parts.is_empty() {
+        "(无匹配条件)".to_string()
+    } else {
+        parts.join(" | ")
+    }
+}
+
+fn cmd_profiles(data_dir: &Path, rest: &[String], flags: &Flags) -> i32 {
+    let sub = rest
+        .first()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "list".into());
+
+    match sub.as_str() {
+        "list" | "ls" => {
+            let (cfg, _) = match load_config_for_profiles(data_dir) {
+                Ok(v) => v,
+                Err(e) => {
+                    print_err(flags.json, &e);
+                    return 1;
+                }
+            };
+            if flags.json {
+                print_json(&json!({
+                    "profiles_only_matched": cfg.profiles_only_matched,
+                    "profiles": cfg.profiles,
+                }));
+                return 0;
+            }
+            println!(
+                "匹配模式：{}",
+                if cfg.profiles_only_matched {
+                    "仅匹配已配置情境（matched-only）"
+                } else {
+                    "所有网络默认启用（all）"
+                }
+            );
+            if cfg.profiles.is_empty() {
+                println!("暂无已配置的网络情境。");
+                return 0;
+            }
+            for (i, p) in cfg.profiles.iter().enumerate() {
+                let kind = if p.silent { "静默" } else { "校园网" };
+                let state_tag = if p.enabled { "启用" } else { "停用" };
+                let matcher = format_profile_matcher_summary(&p.matcher);
+                let mut extras = Vec::new();
+                if !p.silent {
+                    if let Some(ref host) = p.overrides.portal_host {
+                        extras.push(format!("门户={host}"));
+                    } else if let Some(ref pid) = p.overrides.preset_id {
+                        extras.push(format!("预设={pid}"));
+                    }
+                    if !p.preferred_account.is_empty() {
+                        extras.push(format!("首选账号={}", p.preferred_account));
+                    }
+                }
+                let extra_str = if extras.is_empty() {
+                    String::new()
+                } else {
+                    format!("  [{}]", extras.join("，"))
+                };
+                println!(
+                    "  [{}] {} ({}) [{}/{}]  {}{}",
+                    i + 1,
+                    p.name,
+                    p.id,
+                    kind,
+                    state_tag,
+                    matcher,
+                    extra_str
+                );
+            }
+            0
+        }
+        "snapshot" | "snap" => {
+            let snap = collect_network_snapshot(data_dir);
+            let suggested_subnets = suggested_subnets_for(&snap);
+            if flags.json {
+                print_json(&json!({
+                    "ssids": snap.ssids,
+                    "gateways": snap.gateways,
+                    "ipv4s": snap.ipv4s,
+                    "adapters": snap.adapters,
+                    "dns_suffixes": snap.dns_suffixes,
+                    "suggested_subnets": suggested_subnets,
+                }));
+                return 0;
+            }
+            let fmt_list = |xs: &[String]| -> String {
+                if xs.is_empty() {
+                    "(无)".to_string()
+                } else {
+                    xs.join(", ")
+                }
+            };
+            println!("Wi-Fi SSID：{}", fmt_list(&snap.ssids));
+            println!("默认网关：{}", fmt_list(&snap.gateways));
+            println!("本机 IPv4：{}", fmt_list(&snap.ipv4s));
+            println!("物理网卡：{}", fmt_list(&snap.adapters));
+            println!("建议 /24 网段：{}", fmt_list(&suggested_subnets));
+            if !snap.dns_suffixes.is_empty() {
+                println!("DNS 后缀：{}", fmt_list(&snap.dns_suffixes));
+            }
+            0
+        }
+        "ignore-current" => {
+            let custom_name = rest
+                .get(1..)
+                .map(|s| s.join(" "))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let snap = collect_network_snapshot(data_dir);
+            let mut matcher = ProfileMatch::default();
+            let default_label = if let Some(ssid) = snap.ssids.first() {
+                matcher.ssids.push(ssid.clone());
+                ssid.clone()
+            } else if let Some(gw) = snap.gateways.first() {
+                matcher.gateways.push(gw.clone());
+                format!("网络 {gw}")
+            } else if let Some(cidr) = snap.ipv4s.iter().find_map(|ip| suggest_subnet_cidr(ip)) {
+                matcher.subnets.push(cidr.clone());
+                format!("网段 {cidr}")
+            } else if let Some(ad) = snap.adapters.first() {
+                matcher.adapters.push(ad.clone());
+                ad.clone()
+            } else {
+                print_err(
+                    flags.json,
+                    "暂未检测到当前网络的 SSID、网关、网段或物理网卡，无法自动生成静默规则",
+                );
+                return 3;
+            };
+            matcher.normalize();
+
+            let (mut cfg, client) = match load_config_for_profiles(data_dir) {
+                Ok(v) => v,
+                Err(e) => {
+                    print_err(flags.json, &e);
+                    return 1;
+                }
+            };
+            let label = custom_name.clone().unwrap_or(default_label);
+            let mut reused = false;
+            if let Some(existing) = cfg
+                .profiles
+                .iter_mut()
+                .find(|p| p.silent && p.matcher == matcher)
+            {
+                existing.enabled = true;
+                if let Some(ref cn) = custom_name {
+                    existing.name = cn.clone();
+                }
+                reused = true;
+            } else {
+                let item = NetworkProfile {
+                    id: String::new(),
+                    name: label.clone(),
+                    enabled: true,
+                    silent: true,
+                    matcher: matcher.clone(),
+                    preferred_account: String::new(),
+                    overrides: PortalOverrides::default(),
+                };
+                cfg.profiles.insert(0, item);
+            }
+            cfg.normalize();
+            let patch = json!({ "profiles": cfg.profiles });
+            let updated = match save_profiles_config(data_dir, client.as_ref(), cfg, patch) {
+                Ok(c) => c,
+                Err(e) => {
+                    print_err(flags.json, &e);
+                    return 1;
+                }
+            };
+            let saved_profile = updated
+                .profiles
+                .iter()
+                .find(|p| p.silent && p.matcher == matcher)
+                .cloned();
+            if flags.json {
+                print_json(&json!({
+                    "ok": true,
+                    "reused": reused,
+                    "profile": saved_profile,
+                    "profiles_count": updated.profiles.len(),
+                }));
+            } else if reused {
+                let shown = saved_profile
+                    .as_ref()
+                    .map(|p| p.name.as_str())
+                    .unwrap_or(&label);
+                println!(
+                    "已重新启用静默情境「{shown}」（{}）。",
+                    format_profile_matcher_summary(&matcher)
+                );
+            } else {
+                let id_str = saved_profile
+                    .as_ref()
+                    .map(|p| p.id.as_str())
+                    .unwrap_or("");
+                println!(
+                    "已添加静默情境「{label}」（id={id_str}，{}）。",
+                    format_profile_matcher_summary(&matcher)
+                );
+            }
+            0
+        }
+        "remove" | "rm" | "delete" => {
+            let target = rest
+                .get(1..)
+                .map(|s| s.join(" "))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let Some(target) = target else {
+                print_err(flags.json, "用法：halcyon profiles remove <id|名称>");
+                return 2;
+            };
+            let (mut cfg, client) = match load_config_for_profiles(data_dir) {
+                Ok(v) => v,
+                Err(e) => {
+                    print_err(flags.json, &e);
+                    return 1;
+                }
+            };
+            let idx = cfg
+                .profiles
+                .iter()
+                .position(|p| p.id.eq_ignore_ascii_case(&target))
+                .or_else(|| {
+                    cfg.profiles
+                        .iter()
+                        .position(|p| p.name.eq_ignore_ascii_case(&target))
+                });
+            let Some(rm_idx) = idx else {
+                print_err(flags.json, &format!("未找到匹配的网络情境：{target}"));
+                return 1;
+            };
+            let removed = cfg.profiles.remove(rm_idx);
+            let patch = json!({ "profiles": cfg.profiles });
+            let updated = match save_profiles_config(data_dir, client.as_ref(), cfg, patch) {
+                Ok(c) => c,
+                Err(e) => {
+                    print_err(flags.json, &e);
+                    return 1;
+                }
+            };
+            if flags.json {
+                print_json(&json!({
+                    "ok": true,
+                    "removed": removed,
+                    "profiles_count": updated.profiles.len(),
+                }));
+            } else {
+                println!(
+                    "已删除网络情境「{}」（id={}），剩余 {} 条。",
+                    removed.name,
+                    removed.id,
+                    updated.profiles.len()
+                );
+            }
+            0
+        }
+        "mode" => {
+            let Some(val) = rest.get(1).map(|s| s.trim().to_ascii_lowercase()) else {
+                print_err(flags.json, "用法：halcyon profiles mode <all|matched-only>");
+                return 2;
+            };
+            let only_matched = match val.as_str() {
+                "all" => false,
+                "matched-only" => true,
+                _ => {
+                    print_err(flags.json, "无效模式：仅支持 all 或 matched-only");
+                    return 2;
+                }
+            };
+            let (mut cfg, client) = match load_config_for_profiles(data_dir) {
+                Ok(v) => v,
+                Err(e) => {
+                    print_err(flags.json, &e);
+                    return 1;
+                }
+            };
+            cfg.profiles_only_matched = only_matched;
+            let patch = json!({ "profiles_only_matched": only_matched });
+            if let Err(e) = save_profiles_config(data_dir, client.as_ref(), cfg, patch) {
+                print_err(flags.json, &e);
+                return 1;
+            }
+            if flags.json {
+                print_json(&json!({
+                    "ok": true,
+                    "mode": if only_matched { "matched-only" } else { "all" },
+                    "profiles_only_matched": only_matched,
+                }));
+            } else if only_matched {
+                println!("已切换为仅匹配模式（matched-only）：未命中情境的网络将自动静默。");
+            } else {
+                println!("已切换为默认模式（all）：未命中静默规则的网络将使用默认配置。");
+            }
+            0
+        }
+        _ => {
+            print_err(
+                flags.json,
+                "用法：halcyon profiles [list|snapshot|ignore-current [名称]|remove <id|名称>|mode <all|matched-only>]",
+            );
+            2
+        }
+    }
+}
+
 fn cmd_accounts(data_dir: &Path, rest: &[String], flags: &Flags) -> i32 {
     let sub = rest.first().map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "list".into());
     if let Some(client) = IpcClient::from_dir(data_dir) {
@@ -1235,6 +1630,8 @@ fn print_help() {
   selfservice [序号|学号] [--captcha] 查询余额、套餐与在线设备
   kick <session_id> [--uid U]         强制下线指定在线设备
   presets [关键词]                    查看/搜索内置 33+ 所高校预设
+  profiles [list|snapshot|ignore-current|remove|mode]
+                                      管理多网络情境与自动静默规则
   accounts [list|add|remove|move]     管理账号列表（永不回显密码）
   migrate <旧版目录>                  从 WinUI 3 / Go v1 目录安全导入（先备份）
   service <status|install|uninstall>  管理 Windows 系统服务（登录前联网）
