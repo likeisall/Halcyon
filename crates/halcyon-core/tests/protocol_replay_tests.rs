@@ -348,7 +348,7 @@ fn render_response(resp: &Response, port: u16) -> Vec<u8> {
     let body: Vec<u8> = match (&resp.body_base64, &resp.body_text) {
         (Some(b), _) => base64::engine::general_purpose::STANDARD
             .decode(b.trim())
-            .unwrap_or_default(),
+            .expect("invalid body_base64 in replay fixture"),
         (None, Some(t)) => tpl(t, port).into_bytes(),
         (None, None) => Vec::new(),
     };
@@ -738,12 +738,16 @@ fn match_value(path: &str, exp: &Value, act: &Value, diffs: &mut Vec<String>) {
                         }
                     }
                     "#" => {
-                        let n = match av {
-                            Value::Array(a) => Some(a.len()),
-                            Value::String(s) => Some(s.chars().count()),
+                        let actual_len = match av {
+                            Value::Array(a) => Some(a.len() as u64),
+                            Value::String(s) => Some(s.chars().count() as u64),
                             _ => None,
                         };
-                        if n.map(|n| n as u64) != ev.as_u64() {
+                        let ok = match (actual_len, ev.as_u64()) {
+                            (Some(a), Some(e)) => a == e,
+                            _ => false,
+                        };
+                        if !ok {
                             diffs.push(format!("{child}: expected length {}, got {}", short(ev), short(av)));
                         }
                     }
