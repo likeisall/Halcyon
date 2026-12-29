@@ -239,7 +239,8 @@ input, select { user-select: text; }
 .dot.sm { width: 7px; height: 7px; }
 .dot.lg { width: 9px; height: 9px; }
 .dot[data-state="online"] { background: var(--green); }
-.dot[data-state="silent"] { background: var(--idle); }
+.dot[data-state="silent"],
+.dot[data-state="quiet"] { background: var(--idle); }
 .dot[data-state="reconnecting"] {
   background: transparent;
   box-shadow: inset 0 0 0 2px var(--amber);
@@ -280,7 +281,11 @@ input, select { user-select: text; }
 .list > .captcha-box::before,
 #ssInfoWrap > .row + .row::before,
 #profList > .row::before,
-#profList > .inline-ed + .row::before {
+#profList > .inline-ed + .row::before,
+#quietList > .row::before,
+#quietList > .inline-ed + .row::before,
+.list > .hook-locked-banner::before,
+.list > .hook-locked-banner + .row::before {
   content: "";
   position: absolute;
   top: 0;
@@ -449,6 +454,7 @@ button.text.danger { color: var(--red); }
 }
 .inp:hover { border-color: var(--faint); }
 .inp:focus { border-color: var(--accent); outline: none; box-shadow: 0 0 0 2px var(--accent-soft); }
+.inp:disabled { opacity: .55; cursor: not-allowed; }
 .inp.sm { height: 28px; min-width: 128px; font-size: 0.88rem; }
 .inp.xs { height: 28px; min-width: 72px; width: 84px; font-size: 0.88rem; padding: 0 8px; }
 .inp.prefix-inp { height: 28px; min-width: 108px; width: 118px; font-size: 0.88rem; padding: 0 8px; }
@@ -589,6 +595,7 @@ select.inp {
   color: var(--fg-2);
   line-height: 1.45;
 }
+.panel-note.warn { background: var(--amber-soft); color: var(--amber); box-shadow: none; }
 .panel-foot {
   display: flex;
   align-items: center;
@@ -957,6 +964,20 @@ select.inp {
   line-height: 1.45;
 }
 .banner.warn { background: var(--amber-soft); color: var(--amber); }
+.banner-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.banner-act {
+  color: inherit !important;
+  font-weight: 500;
+  padding: 3px 8px;
+}
+.banner-act:hover:not(:disabled) {
+  background: rgba(127, 127, 140, .14) !important;
+}
 
 .empty-state { padding: 38px 18px; text-align: center; color: var(--muted); font-size: 0.9rem; }
 .empty-state b { display: block; color: var(--fg); font-size: 1rem; font-weight: 500; margin-bottom: 5px; }
@@ -1162,13 +1183,73 @@ select.inp {
   margin-top: 9px;
 }
 
+/* Campus Schedule & Safeguards (P1.3) */
+.policy-card { margin-top: 10px; }
+.policy-sel { width: 256px; max-width: 100%; flex: none; }
+.qw-row.disabled .who { opacity: .58; }
+.qw-empty-row { flex-wrap: wrap; row-gap: 8px; min-height: 46px; }
+.qw-tpl-bar {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.day-chips {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: center;
+}
+.day-chip {
+  min-width: 32px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 7px;
+  background: var(--pill);
+  color: var(--fg-2);
+  font-size: 0.86rem;
+  font-weight: 500;
+  transition: background .13s var(--ease), color .13s var(--ease), transform .1s var(--ease);
+}
+.day-chip:hover { background: var(--pill-hover); color: var(--fg); }
+.day-chip:active { transform: scale(.95); }
+.day-chip.on {
+  background: var(--accent);
+  color: var(--accent-fg);
+}
+.hook-locked-banner {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 18px;
+  background: var(--amber-soft);
+  color: var(--amber);
+  font-size: 0.86rem;
+  line-height: 1.45;
+}
+.hook-out-pre {
+  margin-top: 7px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--inp-bg);
+  border: 1px solid var(--line-2);
+  font: 400 0.82rem/1.5 var(--code);
+  color: var(--fg-2);
+  max-height: 150px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 @media (max-width: 740px) {
   .profile-status-row { flex-wrap: wrap; row-gap: 7px; }
   .profile-status-row .who { flex: 1 1 160px; }
   .profile-acts { width: 100%; justify-content: flex-end; }
-  .prof-row { flex-wrap: wrap; row-gap: 6px; }
-  .prof-row .who { flex: 1 1 200px; }
-  .prof-row .row-acts { margin-left: auto; }
+  .prof-row, .qw-row { flex-wrap: wrap; row-gap: 6px; }
+  .prof-row .who, .qw-row .who { flex: 1 1 200px; }
+  .prof-row .row-acts, .qw-row .row-acts { margin-left: auto; }
+  .policy-sel { width: 100%; }
 }
 
 @media (max-width: 620px) {

@@ -9,6 +9,10 @@ use url::Url;
 
 use crate::presets::Preset;
 use crate::profiles::{normalize_profiles, NetworkProfile};
+use crate::schedule::{
+    normalize_quiet_windows, QuietWindow, POLICY_DEVICE_KICK_OLDEST, POLICY_DEVICE_NOTIFY,
+    POLICY_DEVICE_SWITCH_ACCOUNT,
+};
 use crate::util::atomic_write;
 
 pub const PROTO_EPORTAL: &str = "eportal";
@@ -65,6 +69,30 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "is_false")]
     pub profiles_only_matched: bool,
 
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub quiet_hours_enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quiet_windows: Vec<QuietWindow>,
+    #[serde(default = "default_quiet_reconnect_delay_sec")]
+    pub quiet_reconnect_delay_sec: i32,
+
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub low_balance_enabled: bool,
+    #[serde(default = "default_low_balance_threshold")]
+    pub low_balance_threshold: f64,
+    #[serde(default = "default_low_balance_cooldown_hours")]
+    pub low_balance_cooldown_hours: i32,
+
+    #[serde(default = "default_device_limit_policy")]
+    pub device_limit_policy: String,
+
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hook_on_login: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hook_on_offline: String,
+    #[serde(default = "default_hook_timeout_sec")]
+    pub hook_timeout_sec: i32,
+
     #[serde(skip_serializing_if = "String::is_empty")]
     pub ui_theme: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -115,6 +143,16 @@ impl Default for Config {
             self_service_url: String::new(),
             profiles: Vec::new(),
             profiles_only_matched: false,
+            quiet_hours_enabled: false,
+            quiet_windows: Vec::new(),
+            quiet_reconnect_delay_sec: default_quiet_reconnect_delay_sec(),
+            low_balance_enabled: false,
+            low_balance_threshold: default_low_balance_threshold(),
+            low_balance_cooldown_hours: default_low_balance_cooldown_hours(),
+            device_limit_policy: default_device_limit_policy(),
+            hook_on_login: String::new(),
+            hook_on_offline: String::new(),
+            hook_timeout_sec: default_hook_timeout_sec(),
             ui_theme: "light".to_string(),
             ui_accent: "mono".to_string(),
             ui_font_scale: 100,
@@ -197,6 +235,16 @@ pub struct ConfigPatch {
     pub self_service_url: Option<String>,
     pub profiles: Option<Vec<NetworkProfile>>,
     pub profiles_only_matched: Option<bool>,
+    pub quiet_hours_enabled: Option<bool>,
+    pub quiet_windows: Option<Vec<QuietWindow>>,
+    pub quiet_reconnect_delay_sec: Option<i32>,
+    pub low_balance_enabled: Option<bool>,
+    pub low_balance_threshold: Option<f64>,
+    pub low_balance_cooldown_hours: Option<i32>,
+    pub device_limit_policy: Option<String>,
+    pub hook_on_login: Option<String>,
+    pub hook_on_offline: Option<String>,
+    pub hook_timeout_sec: Option<i32>,
     pub ui_theme: Option<String>,
     pub ui_accent: Option<String>,
     pub ui_font_scale: Option<u16>,
@@ -242,6 +290,16 @@ impl ConfigPatch {
         set_if!(self_service_url);
         set_if!(profiles);
         set_if!(profiles_only_matched);
+        set_if!(quiet_hours_enabled);
+        set_if!(quiet_windows);
+        set_if!(quiet_reconnect_delay_sec);
+        set_if!(low_balance_enabled);
+        set_if!(low_balance_threshold);
+        set_if!(low_balance_cooldown_hours);
+        set_if!(device_limit_policy);
+        set_if!(hook_on_login);
+        set_if!(hook_on_offline);
+        set_if!(hook_timeout_sec);
         set_if!(ui_theme);
         set_if!(ui_accent);
         set_if!(ui_font_scale);
@@ -362,6 +420,26 @@ impl Config {
         self.wlan_ac_name = self.wlan_ac_name.trim().to_string();
         self.self_service_url = normalize_self_service_url(&self.self_service_url);
         normalize_profiles(&mut self.profiles);
+        normalize_quiet_windows(&mut self.quiet_windows);
+        self.quiet_reconnect_delay_sec = self.quiet_reconnect_delay_sec.clamp(0, 300);
+        if !self.low_balance_threshold.is_finite() {
+            self.low_balance_threshold = default_low_balance_threshold();
+        } else {
+            self.low_balance_threshold = self.low_balance_threshold.clamp(0.0, 10_000.0);
+        }
+        self.low_balance_cooldown_hours = self.low_balance_cooldown_hours.clamp(1, 720);
+        self.device_limit_policy = normalize_choice(
+            &self.device_limit_policy,
+            &[
+                POLICY_DEVICE_NOTIFY,
+                POLICY_DEVICE_KICK_OLDEST,
+                POLICY_DEVICE_SWITCH_ACCOUNT,
+            ],
+            POLICY_DEVICE_NOTIFY,
+        );
+        self.hook_on_login = self.hook_on_login.trim().to_string();
+        self.hook_on_offline = self.hook_on_offline.trim().to_string();
+        self.hook_timeout_sec = self.hook_timeout_sec.clamp(1, 120);
         self.ui_theme = normalize_choice(&self.ui_theme, &["light", "dark", "system"], "light");
         self.ui_accent = normalize_choice(
             &self.ui_accent,
@@ -582,6 +660,26 @@ pub fn normalize_self_service_url(raw: &str) -> String {
 
 fn default_ui_font_scale() -> u16 {
     100
+}
+
+fn default_quiet_reconnect_delay_sec() -> i32 {
+    5
+}
+
+fn default_low_balance_threshold() -> f64 {
+    10.0
+}
+
+fn default_low_balance_cooldown_hours() -> i32 {
+    24
+}
+
+fn default_device_limit_policy() -> String {
+    POLICY_DEVICE_NOTIFY.to_string()
+}
+
+fn default_hook_timeout_sec() -> i32 {
+    15
 }
 
 fn normalize_choice(val: &str, allowed: &[&str], fallback: &str) -> String {

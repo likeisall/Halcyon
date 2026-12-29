@@ -8,6 +8,7 @@ use halcyon_core::accounts::AccountInput;
 use halcyon_core::config::Config;
 use halcyon_core::diag;
 use halcyon_core::engine::{EngineStatus, LoginEngine, NoopNotifier};
+use halcyon_core::hooks::{run_hook_sync, HookContext, HookEvent};
 use halcyon_core::ipc::IpcClient;
 #[cfg(windows)]
 use halcyon_core::ipc::IpcInfo;
@@ -17,9 +18,13 @@ use halcyon_core::netaddr::{NetAddrResolver, NetworkSnapshot};
 use halcyon_core::portal::discovery::{self, DiscoveryOptions};
 use halcyon_core::presets;
 use halcyon_core::profiles::{suggest_subnet_cidr, NetworkProfile, PortalOverrides, ProfileMatch};
+use halcyon_core::schedule::{
+    parse_hhmm, QuietWindow, POLICY_DEVICE_KICK_OLDEST, POLICY_DEVICE_NOTIFY,
+    POLICY_DEVICE_SWITCH_ACCOUNT,
+};
 use halcyon_core::selfservice::SelfServiceClient;
 use halcyon_core::update;
-use halcyon_core::util::{format_local_datetime, now_unix_secs};
+use halcyon_core::util::{format_local_datetime, format_local_hm, now_unix_secs};
 use halcyon_core::VERSION;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -50,6 +55,13 @@ struct Flags {
     theme: Option<String>,
     pipe: Option<String>,
     nonce: Option<String>,
+    start: Option<String>,
+    end: Option<String>,
+    days: Option<String>,
+    name: Option<String>,
+    threshold: Option<f64>,
+    cooldown: Option<i32>,
+    path: Option<String>,
 }
 
 fn parse_args(raw: &[String]) -> Result<(Vec<String>, Flags), String> {
@@ -83,6 +95,33 @@ fn parse_args(raw: &[String]) -> Result<(Vec<String>, Flags), String> {
             "--theme" => f.theme = Some(next(&mut i, a)?),
             "--pipe" => f.pipe = Some(next(&mut i, a)?),
             "--nonce" => f.nonce = Some(next(&mut i, a)?),
+            "--start" => f.start = Some(next(&mut i, a)?),
+            "--end" => f.end = Some(next(&mut i, a)?),
+            "--days" => f.days = Some(next(&mut i, a)?),
+            "--name" => f.name = Some(next(&mut i, a)?),
+            "--path" => f.path = Some(next(&mut i, a)?),
+            "--threshold" => {
+                let v = next(&mut i, a)?;
+                let parsed = v
+                    .trim()
+                    .parse::<f64>()
+                    .map_err(|_| "--threshold 必须为有效数字（单位：元）".to_string())?;
+                if !parsed.is_finite() || parsed < 0.0 {
+                    return Err("--threshold 必须为非负数字".to_string());
+                }
+                f.threshold = Some(parsed);
+            }
+            "--cooldown" => {
+                let v = next(&mut i, a)?;
+                let parsed = v
+                    .trim()
+                    .parse::<i32>()
+                    .map_err(|_| "--cooldown 必须为整数（单位：小时）".to_string())?;
+                if parsed < 1 {
+                    return Err("--cooldown 必须为大于 0 的整数（小时）".to_string());
+                }
+                f.cooldown = Some(parsed);
+            }
             "--anchor" => {
                 let v = next(&mut i, a)?;
                 let (xs, ys) = v
@@ -213,6 +252,7 @@ pub fn run() -> i32 {
         Some("kick") => cmd_kick(&data_dir, pos.get(1).map(String::as_str), &flags),
         Some("presets") => cmd_presets(pos.get(1..).unwrap_or(&[]), &flags),
         Some("profiles") => cmd_profiles(&data_dir, pos.get(1..).unwrap_or(&[]), &flags),
+        Some("schedule") => cmd_schedule(&data_dir, pos.get(1..).unwrap_or(&[]), &flags),
         Some("accounts") => cmd_accounts(&data_dir, pos.get(1..).unwrap_or(&[]), &flags),
         Some("migrate") => cmd_migrate(&data_dir, pos.get(1).map(String::as_str), &flags),
         Some("service") => cmd_service(&data_dir, &exe_path, pos.get(1).map(String::as_str), &flags),
@@ -316,6 +356,22 @@ fn cmd_status(data_dir: &Path, flags: &Flags) -> i32 {
                         println!("情境：{pname}（{tag}）");
                     }
                 }
+                if s.quiet_active || s.state == "quiet" {
+                    if let Some(ts) = s.quiet_resume_unix {
+                        let hm = format_local_hm(ts);
+                        if !s.quiet_reason.is_empty() && !s.quiet_reason.contains(&hm) {
+                            println!("免打扰：{}（预计 {} 复网重连）", s.quiet_reason, hm);
+                        } else if !s.quiet_reason.is_empty() {
+                            println!("免打扰：{}", s.quiet_reason);
+                        } else {
+                            println!("免打扰：生效中（预计 {} 复网重连）", hm);
+                        }
+                    } else if !s.quiet_reason.is_empty() {
+                        println!("免打扰：{}", s.quiet_reason);
+                    } else {
+                        println!("免打扰：生效中（定时断网）");
+                    }
+                }
                 println!("账号：{}", s.account_text);
                 if !s.ip.is_empty() {
                     println!("IP：{}", s.ip);
@@ -380,6 +436,9 @@ fn build_oneshot_engine(data_dir: &Path, is_service: bool) -> (Config, Arc<Login
         log,
         Arc::new(NoopNotifier),
     ));
+    let self_service = Arc::new(SelfServiceClient::new(&cfg.self_service_url));
+    eng.set_self_service(self_service);
+    eng.set_hooks_allowed(!is_service);
     (cfg, eng)
 }
 
@@ -1181,6 +1240,560 @@ fn cmd_profiles(data_dir: &Path, rest: &[String], flags: &Flags) -> i32 {
     }
 }
 
+fn parse_schedule_days(raw: &str) -> Result<Vec<u8>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut days = Vec::new();
+    for part in trimmed.split([',', '，', ' ']) {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let d = p
+            .parse::<u8>()
+            .map_err(|_| format!("无效星期值：{p}（仅支持 1-7，如 1,2,3,4,5）"))?;
+        if !(1..=7).contains(&d) {
+            return Err(format!("无效星期值：{d}（仅支持 1=周一 .. 7=周日）"));
+        }
+        days.push(d);
+    }
+    days.sort_unstable();
+    days.dedup();
+    Ok(days)
+}
+
+fn format_days_zh(days: &[u8]) -> String {
+    if days.is_empty() || days.len() == 7 {
+        return "每天".to_string();
+    }
+    const NAMES: [&str; 7] = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+    days.iter()
+        .filter_map(|&d| NAMES.get((d.saturating_sub(1)) as usize).copied())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn device_policy_zh(policy: &str) -> &'static str {
+    match policy {
+        POLICY_DEVICE_KICK_OLDEST => "自动踢出最早在线设备并重连",
+        POLICY_DEVICE_SWITCH_ACCOUNT => "自动切换至下一个备用账号",
+        _ => "仅提醒，不自动踢设备",
+    }
+}
+
+fn extract_ipc_error_detail(err: &str) -> (Option<u16>, String) {
+    if let Some(rest) = err.strip_prefix("HTTP ") {
+        if let Some((code_str, body)) = rest.split_once(':') {
+            if let Ok(code) = code_str.trim().parse::<u16>() {
+                let body_trim = body.trim();
+                if let Ok(v) = serde_json::from_str::<Value>(body_trim) {
+                    if let Some(msg) = v.get("error").and_then(|x| x.as_str()) {
+                        return (Some(code), msg.to_string());
+                    }
+                }
+                return (Some(code), body_trim.to_string());
+            }
+        }
+    }
+    (None, err.to_string())
+}
+
+fn cmd_schedule(data_dir: &Path, rest: &[String], flags: &Flags) -> i32 {
+    let sub = rest
+        .first()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "status".into());
+
+    match sub.as_str() {
+        "status" | "show" | "list" => {
+            let (cfg, client) = match load_config_for_profiles(data_dir) {
+                Ok(v) => v,
+                Err(e) => {
+                    print_err(flags.json, &e);
+                    return 1;
+                }
+            };
+            let daemon_online = client.is_some();
+            let (hooks_allowed, low_balance_alert) = if let Some(ref c) = client {
+                if let Ok(boot) = c.get_json("/api/bootstrap") {
+                    let ha = boot
+                        .get("hooks_allowed")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(c.info().mode != "service");
+                    let lba = boot.get("low_balance_alert").cloned().unwrap_or(Value::Null);
+                    (Some(ha), lba)
+                } else {
+                    (Some(c.info().mode != "service"), Value::Null)
+                }
+            } else {
+                (None, Value::Null)
+            };
+
+            if flags.json {
+                print_json(&json!({
+                    "quiet_hours_enabled": cfg.quiet_hours_enabled,
+                    "quiet_windows": cfg.quiet_windows,
+                    "quiet_reconnect_delay_sec": cfg.quiet_reconnect_delay_sec,
+                    "low_balance_enabled": cfg.low_balance_enabled,
+                    "low_balance_threshold": cfg.low_balance_threshold,
+                    "low_balance_cooldown_hours": cfg.low_balance_cooldown_hours,
+                    "device_limit_policy": cfg.device_limit_policy,
+                    "hook_on_login": cfg.hook_on_login,
+                    "hook_on_offline": cfg.hook_on_offline,
+                    "hook_timeout_sec": cfg.hook_timeout_sec,
+                    "daemon_online": daemon_online,
+                    "hooks_allowed": hooks_allowed,
+                    "low_balance_alert": low_balance_alert,
+                }));
+                return 0;
+            }
+
+            println!(
+                "定时断网免打扰：{}（复网延迟 {} 秒）",
+                if cfg.quiet_hours_enabled { "已开启" } else { "未开启" },
+                cfg.quiet_reconnect_delay_sec
+            );
+            if cfg.quiet_windows.is_empty() {
+                println!("  暂无免打扰时段。");
+            } else {
+                for (i, w) in cfg.quiet_windows.iter().enumerate() {
+                    let title = if w.name.is_empty() { "未命名时段" } else { w.name.as_str() };
+                    let tag = if w.enabled { "启用" } else { "停用" };
+                    println!(
+                        "  [{}] {}  {}-{}  {}  [{}]",
+                        i + 1,
+                        title,
+                        w.start,
+                        w.end,
+                        format_days_zh(&w.days),
+                        tag
+                    );
+                }
+            }
+            println!(
+                "低余额预警：{}（阈值 {:.2} 元，冷却 {} 小时）",
+                if cfg.low_balance_enabled { "已开启" } else { "未开启" },
+                cfg.low_balance_threshold,
+                cfg.low_balance_cooldown_hours
+            );
+            if low_balance_alert.get("active").and_then(|v| v.as_bool()) == Some(true) {
+                let acct = low_balance_alert
+                    .get("account_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("-");
+                let bal = low_balance_alert
+                    .get("left_money")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                println!("  当前预警：账号『{acct}』余额 {bal:.2} 元");
+            }
+            println!(
+                "设备数超限策略：{}（{}）",
+                cfg.device_limit_policy,
+                device_policy_zh(&cfg.device_limit_policy)
+            );
+            let login_h = if cfg.hook_on_login.is_empty() { "(未设置)" } else { cfg.hook_on_login.as_str() };
+            let off_h = if cfg.hook_on_offline.is_empty() { "(未设置)" } else { cfg.hook_on_offline.as_str() };
+            let allow_note = match hooks_allowed {
+                Some(false) => "  [系统服务模式：已强制禁用]",
+                Some(true) => "  [当前允许执行]",
+                None => "",
+            };
+            println!(
+                "脚本 Hook：登录后={login_h}  断网后={off_h}  超时={} 秒{allow_note}",
+                cfg.hook_timeout_sec
+            );
+            0
+        }
+        "quiet" => {
+            let action = rest.get(1).map(|s| s.to_ascii_lowercase());
+            match action.as_deref() {
+                Some("on") | Some("off") => {
+                    let enabled = action.as_deref() == Some("on");
+                    let (mut cfg, client) = match load_config_for_profiles(data_dir) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            print_err(flags.json, &e);
+                            return 1;
+                        }
+                    };
+                    cfg.quiet_hours_enabled = enabled;
+                    let patch = json!({ "quiet_hours_enabled": enabled });
+                    let updated = match save_profiles_config(data_dir, client.as_ref(), cfg, patch) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            print_err(flags.json, &e);
+                            return 1;
+                        }
+                    };
+                    if flags.json {
+                        print_json(&json!({
+                            "ok": true,
+                            "quiet_hours_enabled": updated.quiet_hours_enabled,
+                        }));
+                    } else if updated.quiet_hours_enabled {
+                        println!("已开启校园网定时断网免打扰。");
+                    } else {
+                        println!("已关闭校园网定时断网免打扰。");
+                    }
+                    0
+                }
+                Some("add") => {
+                    let Some(start_raw) = flags.start.as_deref() else {
+                        print_err(
+                            flags.json,
+                            "用法：halcyon schedule quiet add --start HH:MM --end HH:MM [--days 1,2,3,4,5] [--name <名称>]",
+                        );
+                        return 2;
+                    };
+                    let Some(end_raw) = flags.end.as_deref() else {
+                        print_err(
+                            flags.json,
+                            "用法：halcyon schedule quiet add --start HH:MM --end HH:MM [--days 1,2,3,4,5] [--name <名称>]",
+                        );
+                        return 2;
+                    };
+                    let Some(start_m) = parse_hhmm(start_raw) else {
+                        print_err(flags.json, &format!("无效开始时间：{start_raw}（格式应为 HH:MM）"));
+                        return 2;
+                    };
+                    let Some(end_m) = parse_hhmm(end_raw) else {
+                        print_err(flags.json, &format!("无效结束时间：{end_raw}（格式应为 HH:MM）"));
+                        return 2;
+                    };
+                    if start_m == end_m {
+                        print_err(flags.json, "开始时间与结束时间不能相同");
+                        return 2;
+                    }
+                    let days = match flags.days.as_deref() {
+                        Some(d) => match parse_schedule_days(d) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                print_err(flags.json, &e);
+                                return 2;
+                            }
+                        },
+                        None => Vec::new(),
+                    };
+                    let (mut cfg, client) = match load_config_for_profiles(data_dir) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            print_err(flags.json, &e);
+                            return 1;
+                        }
+                    };
+                    if cfg.quiet_windows.len() >= 16 {
+                        print_err(flags.json, "免打扰时段最多支持 16 条，请先清理后再添加");
+                        return 1;
+                    }
+                    let win = QuietWindow {
+                        name: flags.name.clone().unwrap_or_default().trim().to_string(),
+                        enabled: true,
+                        start: format!("{:02}:{:02}", start_m / 60, start_m % 60),
+                        end: format!("{:02}:{:02}", end_m / 60, end_m % 60),
+                        days,
+                    };
+                    cfg.quiet_windows.push(win.clone());
+                    cfg.normalize();
+                    let patch = json!({ "quiet_windows": cfg.quiet_windows });
+                    let updated = match save_profiles_config(data_dir, client.as_ref(), cfg, patch) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            print_err(flags.json, &e);
+                            return 1;
+                        }
+                    };
+                    if flags.json {
+                        print_json(&json!({
+                            "ok": true,
+                            "window": win,
+                            "quiet_windows": updated.quiet_windows,
+                            "quiet_hours_enabled": updated.quiet_hours_enabled,
+                        }));
+                    } else {
+                        let title = if win.name.is_empty() { "未命名时段" } else { win.name.as_str() };
+                        println!(
+                            "已添加免打扰时段「{title}」（{}-{}，{}），当前共 {} 条。",
+                            win.start,
+                            win.end,
+                            format_days_zh(&win.days),
+                            updated.quiet_windows.len()
+                        );
+                        if !updated.quiet_hours_enabled {
+                            println!("提示：免打扰总开关当前未开启，可执行 halcyon schedule quiet on 启用。");
+                        }
+                    }
+                    0
+                }
+                Some("clear") => {
+                    let (mut cfg, client) = match load_config_for_profiles(data_dir) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            print_err(flags.json, &e);
+                            return 1;
+                        }
+                    };
+                    cfg.quiet_windows.clear();
+                    let patch = json!({ "quiet_windows": [] });
+                    if let Err(e) = save_profiles_config(data_dir, client.as_ref(), cfg, patch) {
+                        print_err(flags.json, &e);
+                        return 1;
+                    }
+                    if flags.json {
+                        print_json(&json!({ "ok": true, "quiet_windows": [] }));
+                    } else {
+                        println!("已清空全部免打扰时段。");
+                    }
+                    0
+                }
+                _ => {
+                    print_err(
+                        flags.json,
+                        "用法：halcyon schedule quiet <on|off|add --start HH:MM --end HH:MM [--days 1,2,3,4,5] [--name 名称]|clear>",
+                    );
+                    2
+                }
+            }
+        }
+        "policy" => {
+            let Some(val) = rest.get(1).map(|s| s.trim().to_ascii_lowercase()) else {
+                print_err(
+                    flags.json,
+                    "用法：halcyon schedule policy <notify|kick_oldest|switch_account>",
+                );
+                return 2;
+            };
+            let policy = match val.as_str() {
+                POLICY_DEVICE_NOTIFY => POLICY_DEVICE_NOTIFY,
+                POLICY_DEVICE_KICK_OLDEST => POLICY_DEVICE_KICK_OLDEST,
+                POLICY_DEVICE_SWITCH_ACCOUNT => POLICY_DEVICE_SWITCH_ACCOUNT,
+                _ => {
+                    print_err(
+                        flags.json,
+                        "无效策略：仅支持 notify、kick_oldest 或 switch_account",
+                    );
+                    return 2;
+                }
+            };
+            let (mut cfg, client) = match load_config_for_profiles(data_dir) {
+                Ok(v) => v,
+                Err(e) => {
+                    print_err(flags.json, &e);
+                    return 1;
+                }
+            };
+            cfg.device_limit_policy = policy.to_string();
+            let patch = json!({ "device_limit_policy": policy });
+            let updated = match save_profiles_config(data_dir, client.as_ref(), cfg, patch) {
+                Ok(c) => c,
+                Err(e) => {
+                    print_err(flags.json, &e);
+                    return 1;
+                }
+            };
+            if flags.json {
+                print_json(&json!({
+                    "ok": true,
+                    "device_limit_policy": updated.device_limit_policy,
+                }));
+            } else {
+                println!(
+                    "已设置设备数超限策略：{}（{}）。",
+                    device_policy_zh(&updated.device_limit_policy),
+                    updated.device_limit_policy
+                );
+            }
+            0
+        }
+        "balance" => {
+            let action = rest.get(1).map(|s| s.trim().to_ascii_lowercase());
+            let enabled = match action.as_deref() {
+                Some("on") => true,
+                Some("off") => false,
+                _ => {
+                    print_err(
+                        flags.json,
+                        "用法：halcyon schedule balance <on|off> [--threshold <元>] [--cooldown <小时>]",
+                    );
+                    return 2;
+                }
+            };
+            let (mut cfg, client) = match load_config_for_profiles(data_dir) {
+                Ok(v) => v,
+                Err(e) => {
+                    print_err(flags.json, &e);
+                    return 1;
+                }
+            };
+            cfg.low_balance_enabled = enabled;
+            let mut patch_map = serde_json::Map::new();
+            patch_map.insert("low_balance_enabled".into(), Value::Bool(enabled));
+            if let Some(th) = flags.threshold {
+                cfg.low_balance_threshold = th;
+                patch_map.insert("low_balance_threshold".into(), json!(th));
+            }
+            if let Some(cd) = flags.cooldown {
+                cfg.low_balance_cooldown_hours = cd;
+                patch_map.insert("low_balance_cooldown_hours".into(), json!(cd));
+            }
+            let updated = match save_profiles_config(
+                data_dir,
+                client.as_ref(),
+                cfg,
+                Value::Object(patch_map),
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    print_err(flags.json, &e);
+                    return 1;
+                }
+            };
+            if flags.json {
+                print_json(&json!({
+                    "ok": true,
+                    "low_balance_enabled": updated.low_balance_enabled,
+                    "low_balance_threshold": updated.low_balance_threshold,
+                    "low_balance_cooldown_hours": updated.low_balance_cooldown_hours,
+                }));
+            } else {
+                println!(
+                    "低余额预警已{}（阈值 {:.2} 元，冷却 {} 小时）。",
+                    if updated.low_balance_enabled { "开启" } else { "关闭" },
+                    updated.low_balance_threshold,
+                    updated.low_balance_cooldown_hours
+                );
+            }
+            0
+        }
+        "hook" => {
+            let action = rest.get(1).map(|s| s.to_ascii_lowercase());
+            if action.as_deref() != Some("test") {
+                print_err(
+                    flags.json,
+                    "用法：halcyon schedule hook test <login|offline> [--path <脚本路径>]",
+                );
+                return 2;
+            }
+            let ev_raw = rest.get(2).map(|s| s.trim().to_ascii_lowercase());
+            let (hook_event, ev_str) = match ev_raw.as_deref() {
+                Some("login") => (HookEvent::Login, "login"),
+                Some("offline") => (HookEvent::Offline, "offline"),
+                _ => {
+                    print_err(
+                        flags.json,
+                        "用法：halcyon schedule hook test <login|offline> [--path <脚本路径>]",
+                    );
+                    return 2;
+                }
+            };
+            if let Some(client) = IpcClient::from_dir(data_dir) {
+                let mut body = serde_json::Map::new();
+                body.insert("event".into(), Value::String(ev_str.to_string()));
+                if let Some(ref p) = flags.path {
+                    body.insert("path".into(), Value::String(p.clone()));
+                }
+                match client.post_json("/api/hooks/test", &Value::Object(body)) {
+                    Ok(v) => {
+                        if flags.json {
+                            print_json(&v);
+                        } else {
+                            let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                            let dur = v.get("duration_ms").and_then(|x| x.as_u64()).unwrap_or(0);
+                            let code = v.get("exit_code").and_then(|x| x.as_i64());
+                            let out = v.get("output").and_then(|x| x.as_str()).unwrap_or("");
+                            let err = v.get("error").and_then(|x| x.as_str()).unwrap_or("");
+                            if ok {
+                                println!("Hook 测试成功（事件={ev_str}，耗时={dur}ms）");
+                            } else {
+                                println!(
+                                    "Hook 测试失败（事件={ev_str}，退出码={:?}，耗时={dur}ms）：{err}",
+                                    code
+                                );
+                            }
+                            if !out.is_empty() {
+                                println!("输出：\n{out}");
+                            }
+                        }
+                        return if v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) { 0 } else { 1 };
+                    }
+                    Err(e) => {
+                        let (http_code, msg) = extract_ipc_error_detail(&e);
+                        if http_code == Some(403) {
+                            if flags.json {
+                                print_json(&json!({ "ok": false, "status": 403, "error": msg }));
+                            } else {
+                                eprintln!("错误（403）：{msg}");
+                            }
+                            return 4;
+                        }
+                        print_err(flags.json, &msg);
+                        return if http_code == Some(400) { 2 } else { 1 };
+                    }
+                }
+            }
+
+            let (cfg, _) = match load_config_for_profiles(data_dir) {
+                Ok(v) => v,
+                Err(e) => {
+                    print_err(flags.json, &e);
+                    return 1;
+                }
+            };
+            let script_path = flags
+                .path
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| match hook_event {
+                    HookEvent::Login => cfg.hook_on_login.trim().to_string(),
+                    HookEvent::Offline => cfg.hook_on_offline.trim().to_string(),
+                });
+            if script_path.is_empty() {
+                print_err(flags.json, "请先填写脚本路径");
+                return 2;
+            }
+            let ctx = HookContext {
+                event: hook_event,
+                state: "offline".to_string(),
+                account_name: String::new(),
+                ip: String::new(),
+                portal: cfg.portal_authority(),
+                profile_name: String::new(),
+                reason: "manual test".to_string(),
+                timestamp: format_local_datetime(now_unix_secs()),
+            };
+            let res = run_hook_sync(&script_path, &ctx, cfg.hook_timeout_sec);
+            if flags.json {
+                print_json(&res);
+            } else if res.ok {
+                println!("Hook 本地测试成功（事件={ev_str}，耗时={}ms）", res.duration_ms);
+                if !res.output.is_empty() {
+                    println!("输出：\n{}", res.output);
+                }
+            } else {
+                println!(
+                    "Hook 本地测试失败（事件={ev_str}，退出码={:?}，耗时={}ms）：{}",
+                    res.exit_code, res.duration_ms, res.error
+                );
+                if !res.output.is_empty() {
+                    println!("输出：\n{}", res.output);
+                }
+            }
+            if res.ok { 0 } else { 1 }
+        }
+        _ => {
+            print_err(
+                flags.json,
+                "用法：halcyon schedule [status|quiet <on|off|add|clear>|policy <notify|kick_oldest|switch_account>|balance <on|off>|hook test <login|offline>]",
+            );
+            2
+        }
+    }
+}
+
 fn cmd_accounts(data_dir: &Path, rest: &[String], flags: &Flags) -> i32 {
     let sub = rest.first().map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "list".into());
     if let Some(client) = IpcClient::from_dir(data_dir) {
@@ -1640,6 +2253,8 @@ fn print_help() {
   presets [关键词]                    查看/搜索内置 33+ 所高校预设
   profiles [list|snapshot|ignore-current|remove|mode]
                                       管理多网络情境与自动静默规则
+  schedule [status|quiet|policy|balance|hook]
+                                      管理免打扰时段、低余额预警、设备策略与脚本 Hook
   accounts [list|add|remove|move]     管理账号列表（永不回显密码）
   migrate <旧版目录>                  从 WinUI 3 / Go v1 目录安全导入（先备份）
   service <status|install|uninstall>  管理 Windows 系统服务（登录前联网）
@@ -1660,4 +2275,54 @@ fn print_help() {
 退出码：
   0 成功/在线  1 一般错误  2 参数错误  3 离线/未运行/未发现  4 已暂停/不支持厂商/权限不足"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_args_supports_schedule_flags() {
+        let raw: Vec<String> = [
+            "schedule",
+            "quiet",
+            "add",
+            "--start",
+            "23:30",
+            "--end",
+            "06:00",
+            "--days",
+            "1,2,3,4,5",
+            "--name",
+            "工作日断网",
+            "--json",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let (pos, flags) = parse_args(&raw).unwrap();
+        assert_eq!(pos, vec!["schedule", "quiet", "add"]);
+        assert_eq!(flags.start.as_deref(), Some("23:30"));
+        assert_eq!(flags.end.as_deref(), Some("06:00"));
+        assert_eq!(flags.days.as_deref(), Some("1,2,3,4,5"));
+        assert_eq!(flags.name.as_deref(), Some("工作日断网"));
+        assert!(flags.json);
+    }
+
+    #[test]
+    fn parse_schedule_days_validates_and_sorts() {
+        assert_eq!(parse_schedule_days("5,1,3,1").unwrap(), vec![1, 3, 5]);
+        assert!(parse_schedule_days("").unwrap().is_empty());
+        assert!(parse_schedule_days("0").is_err());
+        assert!(parse_schedule_days("8").is_err());
+        assert!(parse_schedule_days("abc").is_err());
+    }
+
+    #[test]
+    fn extract_ipc_error_detail_parses_403_json() {
+        let raw = r#"HTTP 403: {"error":"Windows 系统服务模式下已强制禁用本地脚本 Hook"}"#;
+        let (code, msg) = extract_ipc_error_detail(raw);
+        assert_eq!(code, Some(403));
+        assert!(msg.contains("系统服务模式"));
+    }
 }

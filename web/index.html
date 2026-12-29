@@ -185,6 +185,10 @@
     <!-- TAB 1: STATUS -->
     <main class="view" id="tab-status" role="tabpanel">
       <div class="page-col">
+        <div class="banner warn banner-row" id="sLowBalanceBanner" hidden>
+          <span id="sLowBalanceText"></span>
+          <button type="button" class="text banner-act" id="sLowBalanceBtn">查看自助服务 →</button>
+        </div>
         <div class="list">
           <div class="row hero-row">
             <span class="dot lg" id="sDot" data-state="starting" aria-hidden="true"></span>
@@ -332,6 +336,7 @@
                 <div class="sub" id="ssPkgSub">—</div>
               </div>
               <span class="tag danger" id="ssStopTag" hidden>已停机</span>
+              <span class="tag warn" id="ssLowBalanceTag" hidden>余额偏低</span>
               <span class="val mono strong" id="ssBalanceVal">—</span>
             </div>
             <div class="row" id="ssFlowRow" hidden>
@@ -550,6 +555,119 @@
                 <input type="number" id="cfgWait" class="inp num-inp mono" min="5" max="600" value="45" title="放行等待秒数"><span class="unit">s放行</span>
               </div>
             </div>
+          </div>
+
+          <div class="sec-head">
+            <span class="sec-label">校园作息与守护策略</span>
+            <button type="button" class="btn ghost sm" id="quietAddBtn">＋ 新增断网时段</button>
+          </div>
+          <div class="list" id="quietCard">
+            <div class="row pref">
+              <div class="who">
+                <div class="name">定时断网免打扰</div>
+                <div class="sub">寝室定时断网期间暂停探测与重试，复网后自动重连</div>
+              </div>
+              <div class="bool-seg" data-for="cfgQuietEnabled" role="radiogroup" aria-label="定时断网免打扰">
+                <input type="checkbox" id="cfgQuietEnabled" hidden>
+                <button type="button" role="radio" aria-checked="false" data-val="0">关闭</button>
+                <button type="button" role="radio" aria-checked="false" data-val="1">开启</button>
+              </div>
+            </div>
+            <div class="row pref">
+              <div class="who">
+                <div class="name">复网重连缓冲</div>
+                <div class="sub">断网时段结束后延迟重连，等待楼栋网络恢复（0–300 秒）</div>
+              </div>
+              <div class="inline-grp">
+                <input type="number" id="cfgQuietDelay" class="inp num-inp mono" min="0" max="300" value="5" title="复网重连缓冲秒数">
+                <span class="unit">秒</span>
+              </div>
+            </div>
+            <div id="quietList"></div>
+          </div>
+          <div class="fold" id="quietNewFold">
+            <div class="fold-inner">
+              <div class="list editor-card" id="quietNewCard"></div>
+            </div>
+          </div>
+
+          <div class="list policy-card" id="policyForm">
+            <div class="row pref">
+              <div class="who">
+                <div class="name">低余额提醒</div>
+                <div class="sub">登录成功后按需静默检查（遇验证码自动跳过），后台不轮询</div>
+              </div>
+              <div class="bool-seg" data-for="cfgLowBalanceEnabled" role="radiogroup" aria-label="低余额提醒">
+                <input type="checkbox" id="cfgLowBalanceEnabled" hidden>
+                <button type="button" role="radio" aria-checked="false" data-val="0">关闭</button>
+                <button type="button" role="radio" aria-checked="false" data-val="1">开启</button>
+              </div>
+            </div>
+            <div class="row pref stack-sm">
+              <div class="who">
+                <div class="name">余额阈值与检查间隔</div>
+                <div class="sub">低于阈值时在状态页与自助服务页提示</div>
+              </div>
+              <div class="inline-grp">
+                <span class="unit">低于 ¥</span>
+                <input type="number" id="cfgLowBalanceThreshold" class="inp num-inp mono" min="0" max="10000" step="0.5" value="10" title="低余额阈值（元）">
+                <span class="unit">元 · 间隔</span>
+                <input type="number" id="cfgLowBalanceCooldown" class="inp num-inp mono" min="1" max="720" step="1" value="24" title="静默检查冷却间隔（小时）">
+                <span class="unit">小时</span>
+              </div>
+            </div>
+
+            <div class="row pref stack-sm">
+              <div class="who">
+                <div class="name">在线设备满额策略</div>
+                <div class="sub">账号登录返回在线设备超限时的自动处理策略</div>
+              </div>
+              <select id="cfgDeviceLimitPolicy" class="inp policy-sel">
+                <option value="notify">仅提醒（默认）</option>
+                <option value="kick_oldest">自动下线最早旧设备并重登（需自助服务）</option>
+                <option value="switch_account">跳过当前账号，切换备用账号</option>
+              </select>
+            </div>
+
+            <div class="hook-locked-banner" id="hookLockedBanner" hidden>
+              <span class="tag warn">服务模式已禁用</span>
+              <span>Windows 系统服务模式下已强制禁用本地脚本 Hook，以防高权限提权风险</span>
+            </div>
+
+            <div class="row pref stack-sm">
+              <div class="who">
+                <div class="name">登录成功脚本 (on_login)</div>
+                <div class="sub">仅传递非敏感环境变量（HALCYON_EVENT / IP / PORTAL / PROFILE 等），永不传密码</div>
+              </div>
+              <div class="inline-grp">
+                <input type="text" id="cfgHookOnLogin" class="inp sm mono path-inp" placeholder="脚本或程序路径" autocomplete="off" spellcheck="false">
+                <button type="button" class="btn ghost sm" id="hookTestLoginBtn">测试</button>
+              </div>
+            </div>
+
+            <div class="row pref stack-sm">
+              <div class="who">
+                <div class="name">掉线/断网脚本 (on_offline)</div>
+                <div class="sub">网络掉线或认证失效时触发，留空则不执行</div>
+              </div>
+              <div class="inline-grp">
+                <input type="text" id="cfgHookOnOffline" class="inp sm mono path-inp" placeholder="脚本或程序路径" autocomplete="off" spellcheck="false">
+                <button type="button" class="btn ghost sm" id="hookTestOfflineBtn">测试</button>
+              </div>
+            </div>
+
+            <div class="row pref">
+              <div class="who">
+                <div class="name">脚本执行超时</div>
+                <div class="sub">超时后自动终止脚本进程（1–120 秒）</div>
+              </div>
+              <div class="inline-grp">
+                <input type="number" id="cfgHookTimeout" class="inp num-inp mono" min="1" max="120" value="15" title="Hook 执行超时（秒）">
+                <span class="unit">秒</span>
+              </div>
+            </div>
+
+            <div class="inline-panel" id="hookTestResult" hidden></div>
           </div>
 
           <details class="adv-fold" id="advFold">

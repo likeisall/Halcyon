@@ -30,6 +30,12 @@ pub struct RedactedConfig {
     pub has_self_service_url: bool,
     pub profiles_count: usize,
     pub profiles_only_matched: bool,
+    pub quiet_hours_enabled: bool,
+    pub quiet_windows_count: usize,
+    pub low_balance_enabled: bool,
+    pub device_limit_policy: String,
+    pub has_hook_on_login: bool,
+    pub has_hook_on_offline: bool,
     pub ui_theme: String,
 }
 
@@ -114,6 +120,18 @@ pub fn build_bundle(
     }
     if !cfg.wlan_ac_name.is_empty() {
         secrets.push(cfg.wlan_ac_name.clone());
+    }
+    if !cfg.hook_on_login.trim().is_empty() {
+        secrets.push(cfg.hook_on_login.trim().to_string());
+    }
+    if !cfg.hook_on_offline.trim().is_empty() {
+        secrets.push(cfg.hook_on_offline.trim().to_string());
+    }
+    for w in &cfg.quiet_windows {
+        let wn = w.name.trim();
+        if wn.chars().count() >= 2 {
+            secrets.push(wn.to_string());
+        }
     }
     push_url_and_host(&mut secrets, &cfg.self_service_url);
     for p in &cfg.profiles {
@@ -215,8 +233,15 @@ pub fn build_bundle(
         });
         re.replace_all(s, "${1}***").into_owned()
     };
+    let redact_hook_lines = |s: &str| -> String {
+        static HOOK_LOG_RE: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
+        let re = HOOK_LOG_RE.get_or_init(|| {
+            regex_lite::Regex::new(r"(触发事件脚本（event=(?:login|offline)）：).*").unwrap()
+        });
+        re.replace_all(s, "${1}***").into_owned()
+    };
     let redact = |s: &str| -> String {
-        let mut out = redact_query_params(&sanitize_secrets(s));
+        let mut out = redact_hook_lines(&redact_query_params(&sanitize_secrets(s)));
         for sec in &secrets {
             if !sec.is_empty() {
                 out = replace_ci(&out, sec.as_str(), "***");
@@ -237,6 +262,7 @@ pub fn build_bundle(
         status.active_profile_name = "***".to_string();
     }
     status.profile_reason = redact(&status.profile_reason);
+    status.quiet_reason = redact(&status.quiet_reason);
     for att in &mut status.last_attempts {
         att.name = redact(&att.name);
         att.full = "***".to_string();
@@ -321,6 +347,12 @@ pub fn build_bundle(
             has_self_service_url: !cfg.self_service_url.is_empty(),
             profiles_count: cfg.profiles.len(),
             profiles_only_matched: cfg.profiles_only_matched,
+            quiet_hours_enabled: cfg.quiet_hours_enabled,
+            quiet_windows_count: cfg.quiet_windows.len(),
+            low_balance_enabled: cfg.low_balance_enabled,
+            device_limit_policy: cfg.device_limit_policy.clone(),
+            has_hook_on_login: !cfg.hook_on_login.trim().is_empty(),
+            has_hook_on_offline: !cfg.hook_on_offline.trim().is_empty(),
             ui_theme: cfg.ui_theme.clone(),
         },
         accounts: acct_summary,

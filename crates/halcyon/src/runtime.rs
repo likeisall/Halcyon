@@ -11,6 +11,7 @@ use halcyon_core::diag;
 use halcyon_core::engine::{DiagResult, LoginEngine, Notifier};
 #[cfg(windows)]
 use halcyon_core::engine::EngineStatus;
+use halcyon_core::hooks::{run_hook_sync, HookContext, HookEvent};
 use halcyon_core::ipc::{
     EventBus, HttpRequest, HttpResponse, IpcClient, IpcInfo, IpcServer, RequestHandler,
 };
@@ -524,12 +525,20 @@ fn migrate_for_service(
             res.notes.push(format!("警告：旧 config.json 解析异常（{e}），已按默认值跳过"));
         } else {
             carriers = loaded.carriers.clone();
+            let stripped_hooks =
+                !loaded.hook_on_login.is_empty() || !loaded.hook_on_offline.is_empty();
+            loaded.hook_on_login.clear();
+            loaded.hook_on_offline.clear();
             if let Err(e) = loaded.save(&dst_cfg) {
                 res.error = format!("写入新 config.json 失败：{e}");
                 return res;
             }
             res.imported_config = true;
             res.notes.push("已成功导入并规范化 config.json。".to_string());
+            if stripped_hooks {
+                res.notes
+                    .push("已按系统服务安全策略清空旧配置中的本地脚本 Hook 路径。".to_string());
+            }
         }
     } else if dst_cfg.is_file() {
         let (loaded, _) = Config::load_read_only(&dst_cfg);
@@ -626,6 +635,7 @@ struct AppState {
     last_session_at: Mutex<Option<Instant>>,
     session_syncing: AtomicBool,
     last_self_service: Mutex<Option<SelfServiceFetchResult>>,
+    last_self_service_label: Mutex<Option<String>>,
     last_discovery: Mutex<Option<DiscoveryResult>>,
     last_diag: Mutex<Option<DiagResult>>,
     last_update: Mutex<Option<UpdateCheckResult>>,
@@ -772,6 +782,8 @@ impl RequestHandler for ApiHandler {
                     "autostart": autostart,
                     "service": service,
                     "self_service": self_service,
+                    "hooks_allowed": s.mode != "service",
+                    "low_balance_alert": s.engine.low_balance_alert(),
                     "legacy_dirs": legacy_dirs,
                     "logs": logs,
                     "last_update": last_update,
@@ -895,6 +907,10 @@ impl RequestHandler for ApiHandler {
                 let old_eff_carriers = s.engine.effective_config().carriers;
                 let old_profiles = cfg.profiles.clone();
                 let old_only_matched = cfg.profiles_only_matched;
+                let old_low_balance = (cfg.low_balance_enabled, cfg.low_balance_threshold);
+                let prev_hook_on_login = cfg.hook_on_login.clone();
+                let prev_hook_on_offline = cfg.hook_on_offline.clone();
+                let prev_hook_timeout_sec = cfg.hook_timeout_sec;
                 if raw_val.get("reset_defaults").and_then(|v| v.as_bool()) == Some(true) {
                     cfg = Config::default();
                 }
@@ -906,9 +922,21 @@ impl RequestHandler for ApiHandler {
                     }
                 } else {
                     match serde_json::from_value::<ConfigPatch>(raw_val) {
-                        Ok(patch) => patch.apply(&mut cfg),
+                        Ok(mut patch) => {
+                            if s.mode == "service" {
+                                patch.hook_on_login = None;
+                                patch.hook_on_offline = None;
+                                patch.hook_timeout_sec = None;
+                            }
+                            patch.apply(&mut cfg);
+                        }
                         Err(e) => return HttpResponse::err_json(400, &format!("配置字段无效: {e}")),
                     }
+                }
+                if s.mode == "service" {
+                    cfg.hook_on_login = prev_hook_on_login;
+                    cfg.hook_on_offline = prev_hook_on_offline;
+                    cfg.hook_timeout_sec = prev_hook_timeout_sec;
                 }
                 if let Err(e) = cfg.save(&s.cfg_path) {
                     return HttpResponse::err_json(500, &format!("保存配置失败: {e}"));
@@ -918,6 +946,39 @@ impl RequestHandler for ApiHandler {
                 s.notifier.set_enabled(cfg.notify_enabled);
                 s.ui_mgr.set_theme(&cfg.ui_theme);
                 s.engine.reload(cfg.clone());
+                if cfg.low_balance_enabled
+                    && s.engine.low_balance_alert().is_none()
+                    && (!old_low_balance.0 || cfg.low_balance_threshold > old_low_balance.1)
+                {
+                    let cached_ss = s.last_self_service.lock().unwrap().clone();
+                    let cached_label = s.last_self_service_label.lock().unwrap().clone();
+                    if let Some(ss) = cached_ss {
+                        if ss.ok {
+                            if let Some(ref info) = ss.info {
+                                let st = s.engine.status();
+                                let matches_active = st.account_full.is_empty()
+                                    || info
+                                        .user_name
+                                        .trim()
+                                        .eq_ignore_ascii_case(st.account_full.trim())
+                                    || {
+                                        let (accts, _) = s.store.load();
+                                        accts.iter().any(|a| {
+                                            a.matches_uid(&st.account_full)
+                                                && a.matches_uid(&info.user_name)
+                                        })
+                                    };
+                                if matches_active {
+                                    let label = cached_label
+                                        .as_deref()
+                                        .filter(|l| !l.trim().is_empty())
+                                        .unwrap_or(info.user_name.as_str());
+                                    s.engine.evaluate_self_service_balance(label, info);
+                                }
+                            }
+                        }
+                    }
+                }
                 let eff = s.engine.effective_config();
                 s.self_service.update_base_url(&eff.self_service_url);
                 if profiles_changed {
@@ -1062,7 +1123,7 @@ impl RequestHandler for ApiHandler {
                 let b: Body = req.body_json().unwrap_or_default();
                 let eff = s.engine.effective_config();
                 s.self_service.update_base_url(&eff.self_service_url);
-                let (uid, pwd) = match pick_selfservice_account(s, b.account_index, b.uid.as_deref()) {
+                let (uid, pwd, acct_label) = match pick_selfservice_account(s, b.account_index, b.uid.as_deref()) {
                     Ok(v) => v,
                     Err(e) => return HttpResponse::ok_json(&json!({
                         "ok": false,
@@ -1072,6 +1133,19 @@ impl RequestHandler for ApiHandler {
                     })),
                 };
                 let res = s.self_service.fetch_account_info(&uid, &pwd, b.captcha.as_deref());
+                if res.ok {
+                    if let Some(ref info) = res.info {
+                        let label = if !acct_label.trim().is_empty() {
+                            acct_label.as_str()
+                        } else if !uid.trim().is_empty() {
+                            uid.as_str()
+                        } else {
+                            info.user_name.as_str()
+                        };
+                        *s.last_self_service_label.lock().unwrap() = Some(label.to_string());
+                        s.engine.evaluate_self_service_balance(label, info);
+                    }
+                }
                 if res.ok || res.needs_captcha {
                     *s.last_self_service.lock().unwrap() = Some(res.clone());
                 }
@@ -1092,7 +1166,7 @@ impl RequestHandler for ApiHandler {
                 let b: Body = req.body_json().unwrap_or_default();
                 let eff = s.engine.effective_config();
                 s.self_service.update_base_url(&eff.self_service_url);
-                let (uid, _) = match pick_selfservice_account(s, b.account_index, b.uid.as_deref()) {
+                let (uid, _, _) = match pick_selfservice_account(s, b.account_index, b.uid.as_deref()) {
                     Ok(v) => v,
                     Err(e) => return HttpResponse::ok_json(&json!({
                         "ok": false,
@@ -1267,6 +1341,66 @@ impl RequestHandler for ApiHandler {
                 HttpResponse::ok_json(&res)
             }
 
+            ("POST", "/api/hooks/test") => {
+                if s.mode == "service" {
+                    return HttpResponse::err_json(
+                        403,
+                        "Windows 系统服务模式下已强制禁用本地脚本 Hook，以防高权限提权风险",
+                    );
+                }
+                #[derive(Deserialize, Default)]
+                struct Body {
+                    #[serde(default)]
+                    event: String,
+                    #[serde(default)]
+                    path: Option<String>,
+                    #[serde(default)]
+                    timeout_sec: Option<i32>,
+                }
+                let b: Body = match req.body_json() {
+                    Ok(v) => v,
+                    Err(e) => return HttpResponse::err_json(400, &e),
+                };
+                let hook_event = match b.event.trim().to_ascii_lowercase().as_str() {
+                    "login" => HookEvent::Login,
+                    "offline" => HookEvent::Offline,
+                    _ => {
+                        return HttpResponse::err_json(
+                            400,
+                            "无效的 Hook 事件类型（仅支持 login 或 offline）",
+                        );
+                    }
+                };
+                let cfg = s.engine.config();
+                let script_path = b
+                    .path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| match hook_event {
+                        HookEvent::Login => cfg.hook_on_login.trim().to_string(),
+                        HookEvent::Offline => cfg.hook_on_offline.trim().to_string(),
+                    });
+                if script_path.is_empty() {
+                    return HttpResponse::err_json(400, "请先填写脚本路径");
+                }
+                let timeout_sec = b.timeout_sec.unwrap_or(cfg.hook_timeout_sec);
+                let st = s.engine.status();
+                let ctx = HookContext {
+                    event: hook_event,
+                    state: st.state,
+                    account_name: st.account,
+                    ip: st.ip,
+                    portal: st.portal,
+                    profile_name: st.active_profile_name,
+                    reason: "manual test".to_string(),
+                    timestamp: format_local_datetime(now_unix_secs()),
+                };
+                let res = run_hook_sync(&script_path, &ctx, timeout_sec);
+                HttpResponse::ok_json(&res)
+            }
+
             ("POST", "/api/notify/test") => {
                 match s.notifier.send_test(
                     &s.bus,
@@ -1327,33 +1461,46 @@ impl RequestHandler for ApiHandler {
     }
 }
 
+fn account_label(a: &halcyon_core::accounts::Account) -> String {
+    let n = a.name.trim();
+    if !n.is_empty() {
+        n.to_string()
+    } else {
+        a.bare_id().to_string()
+    }
+}
+
 fn pick_selfservice_account(
     s: &AppState,
     index: Option<usize>,
     uid: Option<&str>,
-) -> Result<(String, String), String> {
+) -> Result<(String, String, String), String> {
     let (list, _) = s.store.load();
     if list.is_empty() {
         return Err("尚未添加账号".to_string());
     }
     if let Some(i) = index {
         if let Some(a) = list.get(i) {
-            return Ok((a.bare_id().to_string(), a.password.clone()));
+            return Ok((a.bare_id().to_string(), a.password.clone(), account_label(a)));
         }
         return Err("指定账号序号不存在".to_string());
     }
     if let Some(u) = uid.map(str::trim).filter(|v| !v.is_empty()) {
         if let Some(a) = list.iter().find(|a| a.matches_uid(u)) {
-            return Ok((a.bare_id().to_string(), a.password.clone()));
+            return Ok((a.bare_id().to_string(), a.password.clone(), account_label(a)));
         }
     }
     let st = s.engine.status();
     if !st.account_full.is_empty() {
         if let Some(a) = list.iter().find(|a| a.matches_uid(&st.account_full)) {
-            return Ok((a.bare_id().to_string(), a.password.clone()));
+            return Ok((a.bare_id().to_string(), a.password.clone(), account_label(a)));
         }
     }
-    Ok((list[0].bare_id().to_string(), list[0].password.clone()))
+    Ok((
+        list[0].bare_id().to_string(),
+        list[0].password.clone(),
+        account_label(&list[0]),
+    ))
 }
 
 pub fn run_daemon(opts: DaemonOptions) -> i32 {
@@ -1456,7 +1603,15 @@ pub fn run_daemon(opts: DaemonOptions) -> i32 {
         engine.set_tuning(Duration::from_secs(3), Duration::from_millis(500), status_port);
     }
 
-    let self_service = Arc::new(SelfServiceClient::new(&cfg.self_service_url));
+    let self_service = Arc::new(SelfServiceClient::new(&engine.effective_config().self_service_url));
+    engine.set_self_service(self_service.clone());
+    engine.set_hooks_allowed(!opts.is_service);
+    {
+        let bus_lb = bus.clone();
+        engine.set_low_balance_callback(Arc::new(move |alert| {
+            bus_lb.publish_json("low_balance", &alert);
+        }));
+    }
     let traffic = Arc::new(TrafficMonitor::new(TRAFFIC_HISTORY_CAP, platform::counter_reader()));
     let ui_mgr = UiChildManager::new(opts.exe_path.clone(), opts.data_dir.clone(), cfg.ui_theme.clone());
     let shutdown = ShutdownGate::new();
@@ -1483,6 +1638,7 @@ pub fn run_daemon(opts: DaemonOptions) -> i32 {
         last_session_at: Mutex::new(None),
         session_syncing: AtomicBool::new(false),
         last_self_service: Mutex::new(None),
+        last_self_service_label: Mutex::new(None),
         last_discovery: Mutex::new(None),
         last_diag: Mutex::new(None),
         last_update: Mutex::new(None),
@@ -1692,6 +1848,9 @@ fn run_service_tray_frontend(opts: DaemonOptions, initial_info: IpcInfo) -> i32 
             active_profile_name: String::new(),
             profile_silent: false,
             profile_reason: String::new(),
+            quiet_active: false,
+            quiet_resume_unix: None,
+            quiet_reason: String::new(),
         });
 
     let (tx, rx) = std::sync::mpsc::sync_channel::<TrayUpdate>(32);
@@ -1855,11 +2014,266 @@ fn run_service_tray_frontend(opts: DaemonOptions, initial_info: IpcInfo) -> i32 
     0
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+    use halcyon_core::selfservice::SelfServiceAccountInfo;
     use halcyon_core::util::random_hex;
 
+    struct DummyNetInfo;
+    impl NetInfoProvider for DummyNetInfo {}
+
+    fn make_test_handler(mode: &'static str, cfg: Config) -> (PathBuf, ApiHandler) {
+        let dir = std::env::temp_dir().join(format!("cn_rt_api_{}", random_hex(6)));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mut cfg_copy = cfg;
+        cfg_copy.save(&cfg_path).unwrap();
+
+        let log = Arc::new(Logger::new(None));
+        let bus = Arc::new(EventBus::new());
+        let store = Arc::new(AccountStore::new(
+            dir.join("accounts.txt"),
+            Arc::new(PlaintextProtector),
+            None,
+        ));
+        let net_info: Arc<dyn NetInfoProvider> = Arc::new(DummyNetInfo);
+        let resolver = Arc::new(NetAddrResolver::new(
+            cfg_copy.portal_host.clone(),
+            cfg_copy.portal_port,
+            cfg_copy.wlan_user_ip.clone(),
+            cfg_copy.wlan_user_mac.clone(),
+            net_info.clone(),
+        ));
+        let notifier = DaemonNotifier::ServiceBus(Arc::new(ServiceBusNotifier::new(
+            bus.clone(),
+            false,
+        )));
+        let engine = Arc::new(LoginEngine::new(
+            cfg_copy.clone(),
+            store.clone(),
+            resolver,
+            log.clone(),
+            notifier.as_notifier(),
+        ));
+        let self_service = Arc::new(SelfServiceClient::new(&cfg_copy.self_service_url));
+        engine.set_self_service(self_service.clone());
+        engine.set_hooks_allowed(mode != "service");
+        let bus_lb = bus.clone();
+        engine.set_low_balance_callback(Arc::new(move |alert| {
+            bus_lb.publish_json("low_balance", &alert);
+        }));
+        let traffic = Arc::new(TrafficMonitor::new(TRAFFIC_HISTORY_CAP, platform::counter_reader()));
+        let ui_mgr = UiChildManager::new(PathBuf::from("Halcyon.exe"), dir.clone(), "light".into());
+        let shutdown = ShutdownGate::new();
+
+        let state = Arc::new(AppState {
+            data_dir: dir.clone(),
+            exe_path: PathBuf::from("Halcyon.exe"),
+            cfg_path,
+            mode,
+            status_port: 80,
+            log,
+            notifier,
+            store,
+            net_info,
+            engine,
+            self_service,
+            traffic,
+            bus,
+            ui_mgr,
+            shutdown,
+            #[cfg(windows)]
+            tray_tx: Mutex::new(None),
+            last_session: Mutex::new(None),
+            last_session_at: Mutex::new(None),
+            session_syncing: AtomicBool::new(false),
+            last_self_service: Mutex::new(None),
+            last_self_service_label: Mutex::new(None),
+            last_discovery: Mutex::new(None),
+            last_diag: Mutex::new(None),
+            last_update: Mutex::new(None),
+            cfg_lock: Mutex::new(()),
+        });
+        (dir, ApiHandler { state })
+    }
+
+    fn make_req(method: &str, path: &str, body: Value) -> HttpRequest {
+        HttpRequest {
+            method: method.into(),
+            path: path.into(),
+            query: HashMap::new(),
+            headers: HashMap::new(),
+            body: if method == "GET" {
+                Vec::new()
+            } else {
+                serde_json::to_vec(&body).unwrap()
+            },
+        }
+    }
+
+    #[test]
+    fn hooks_test_returns_403_in_service_mode() {
+        let (dir, handler) = make_test_handler("service", Config::default());
+        let resp = handler.handle(&make_req(
+            "POST",
+            "/api/hooks/test",
+            json!({ "event": "login", "path": "C:\\nonexistent.cmd" }),
+        ));
+        assert_eq!(resp.status, 403);
+        let body: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert!(body["error"].as_str().unwrap_or("").contains("系统服务模式"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hooks_test_validates_and_runs_in_user_mode() {
+        let (dir, handler) = make_test_handler("user", Config::default());
+
+        // Invalid event -> 400
+        let bad_ev = handler.handle(&make_req(
+            "POST",
+            "/api/hooks/test",
+            json!({ "event": "bogus" }),
+        ));
+        assert_eq!(bad_ev.status, 400);
+
+        // Missing path & empty config path -> 400
+        let empty_path = handler.handle(&make_req(
+            "POST",
+            "/api/hooks/test",
+            json!({ "event": "login" }),
+        ));
+        assert_eq!(empty_path.status, 400);
+
+        // Real tiny script -> 200 ok
+        #[cfg(windows)]
+        let script = {
+            let p = dir.join("hook_ok.cmd");
+            fs::write(&p, "@echo off\r\necho EV=%HALCYON_EVENT% REASON=%HALCYON_REASON%\r\n").unwrap();
+            p
+        };
+        #[cfg(not(windows))]
+        let script = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = dir.join("hook_ok.sh");
+            fs::write(&p, "#!/bin/sh\necho EV=$HALCYON_EVENT REASON=$HALCYON_REASON\n").unwrap();
+            let mut perms = fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&p, perms).unwrap();
+            p
+        };
+
+        let ok_resp = handler.handle(&make_req(
+            "POST",
+            "/api/hooks/test",
+            json!({
+                "event": "login",
+                "path": script.display().to_string(),
+                "timeout_sec": 10
+            }),
+        ));
+        assert_eq!(ok_resp.status, 200);
+        let body: Value = serde_json::from_slice(&ok_resp.body).unwrap();
+        assert_eq!(body["ok"], Value::Bool(true));
+        let out = body["output"].as_str().unwrap_or("");
+        assert!(out.contains("EV=login"), "unexpected hook output: {out}");
+        assert!(out.contains("REASON=manual test"), "unexpected hook output: {out}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn service_mode_config_post_blocks_hook_modifications() {
+        let init_cfg = Config {
+            hook_on_login: "C:\\existing.cmd".into(),
+            hook_timeout_sec: 20,
+            ..Default::default()
+        };
+        let (dir, handler) = make_test_handler("service", init_cfg);
+
+        let resp = handler.handle(&make_req(
+            "POST",
+            "/api/config",
+            json!({
+                "quiet_hours_enabled": true,
+                "hook_on_login": "C:\\evil.cmd",
+                "hook_on_offline": "C:\\evil2.cmd",
+                "hook_timeout_sec": 99
+            }),
+        ));
+        assert_eq!(resp.status, 200);
+        let cfg = handler.state.engine.config();
+        assert!(cfg.quiet_hours_enabled);
+        assert_eq!(cfg.hook_on_login, "C:\\existing.cmd");
+        assert_eq!(cfg.hook_on_offline, "");
+        assert_eq!(cfg.hook_timeout_sec, 20);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bootstrap_exposes_hooks_allowed_and_low_balance_alert() {
+        let cfg_user = Config {
+            low_balance_enabled: true,
+            low_balance_threshold: 20.0,
+            ..Default::default()
+        };
+        let (dir_u, h_user) = make_test_handler("user", cfg_user);
+        let (dir_s, h_svc) = make_test_handler("service", Config::default());
+
+        let b_svc: Value =
+            serde_json::from_slice(&h_svc.handle(&make_req("GET", "/api/bootstrap", json!({}))).body)
+                .unwrap();
+        assert_eq!(b_svc["hooks_allowed"], Value::Bool(false));
+        assert!(b_svc["low_balance_alert"].is_null());
+
+        let b_u1: Value =
+            serde_json::from_slice(&h_user.handle(&make_req("GET", "/api/bootstrap", json!({}))).body)
+                .unwrap();
+        assert_eq!(b_u1["hooks_allowed"], Value::Bool(true));
+        assert!(b_u1["low_balance_alert"].is_null());
+
+        let info = SelfServiceAccountInfo {
+            user_name: "20260001".into(),
+            real_name: String::new(),
+            left_money: 8.5,
+            status_text: "正常".into(),
+            is_stopped: false,
+            stop_reason: String::new(),
+            package_name: String::new(),
+            max_devices: 2,
+            left_flow_kb: 0,
+            use_flow_kb: 0,
+            online_devices: Vec::new(),
+            fetched_at_unix: now_unix_secs(),
+        };
+        h_user.state.engine.evaluate_self_service_balance("主账号", &info);
+
+        let b_u2: Value =
+            serde_json::from_slice(&h_user.handle(&make_req("GET", "/api/bootstrap", json!({}))).body)
+                .unwrap();
+        assert_eq!(b_u2["low_balance_alert"]["active"], Value::Bool(true));
+        assert_eq!(b_u2["low_balance_alert"]["account_name"], Value::String("主账号".into()));
+
+        // Disabling low_balance_enabled via POST /api/config clears the active alert.
+        let r_off = h_user.handle(&make_req(
+            "POST",
+            "/api/config",
+            json!({ "low_balance_enabled": false }),
+        ));
+        assert_eq!(r_off.status, 200);
+        let b_u3: Value =
+            serde_json::from_slice(&h_user.handle(&make_req("GET", "/api/bootstrap", json!({}))).body)
+                .unwrap();
+        assert!(b_u3["low_balance_alert"].is_null());
+
+        let _ = fs::remove_dir_all(&dir_u);
+        let _ = fs::remove_dir_all(&dir_s);
+    }
+
+    #[cfg(windows)]
     #[test]
     fn service_migrate_roundtrips_user_dpapi_to_machine_dpapi_readonly() {
         let base = std::env::temp_dir().join(format!("cn_svc_mig_{}", random_hex(6)));
@@ -1871,7 +2285,7 @@ mod tests {
         // Prepare legacy WinUI-style config + current-user DPAPI encrypted accounts.txt
         fs::write(
             src.join("config.json"),
-            r#"{"portal_host":"10.1.2.3","portal_port":801,"self_service_url":"http://10.1.2.4"}"#,
+            r#"{"portal_host":"10.1.2.3","portal_port":801,"self_service_url":"http://10.1.2.4","hook_on_login":"C:\\user\\login.cmd","hook_on_offline":"C:\\user\\offline.cmd"}"#,
         )
         .unwrap();
         let legacy_store = AccountStore::new(
@@ -1914,6 +2328,12 @@ mod tests {
 
         let ok_res = migrate_for_service(&src, &dst, &svc_store, Some(&list), warn.as_deref());
         assert!(ok_res.ok && ok_res.imported_config && ok_res.imported_accounts);
+
+        // Migrated service config must strip hook paths to prevent privilege escalation
+        let (migrated_cfg, migrated_err) = Config::load_read_only(&dst.join("config.json"));
+        assert!(migrated_err.is_none());
+        assert!(migrated_cfg.hook_on_login.is_empty());
+        assert!(migrated_cfg.hook_on_offline.is_empty());
 
         // Legacy source file must remain byte-for-byte untouched
         assert_eq!(fs::read(src.join("accounts.txt")).unwrap(), legacy_bytes_before);

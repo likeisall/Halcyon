@@ -16,15 +16,16 @@ use halcyon_core::config::{
     PROTO_EPORTAL, PROTO_EPORTAL_LEGACY,
 };
 use halcyon_core::diag::build_bundle;
-use halcyon_core::engine::{DiagResult, LoginEngine, NoopNotifier};
+use halcyon_core::engine::{DiagResult, LoginEngine, NoopNotifier, Notifier};
+use halcyon_core::hooks::{run_hook_sync, HookContext, HookDispatcher, HookEvent};
 use halcyon_core::ipc::{EventBus, HttpRequest, HttpResponse, IpcClient, IpcInfo, IpcServer, RequestHandler};
 use halcyon_core::logging::Logger;
 use halcyon_core::migrate::migrate_from_dir;
 use halcyon_core::netaddr::{DefaultNetInfo, LocalIface, NetAddrResolver, NetInfoProvider, NetworkSnapshot};
 use halcyon_core::portal::discovery::{discover, DiscoveryOptions};
 use halcyon_core::portal::{
-    classify, create_adapter, parse_legacy_response, Adapter, DrComAdapter, FailureKind,
-    LoginRequest, PortalResult,
+    classify, create_adapter, is_device_limit_error, parse_legacy_response, Adapter, DrComAdapter,
+    FailureKind, LoginRequest, PortalResult,
 };
 use halcyon_core::presets;
 use halcyon_core::probe::Prober;
@@ -32,10 +33,16 @@ use halcyon_core::profiles::{
     evaluate_profiles, normalize_profiles, suggest_subnet_cidr, NetworkProfile, PortalOverrides,
     ProfileDecision, ProfileMatch,
 };
-use halcyon_core::selfservice::{is_captcha_visible, resolve_url, SelfServiceClient};
+use halcyon_core::schedule::{
+    evaluate_quiet_windows, normalize_quiet_windows, parse_hhmm, LowBalanceAlert, QuietWindow,
+    POLICY_DEVICE_KICK_OLDEST, POLICY_DEVICE_NOTIFY, POLICY_DEVICE_SWITCH_ACCOUNT,
+};
+use halcyon_core::selfservice::{
+    is_captcha_visible, resolve_url, SelfServiceAccountInfo, SelfServiceClient,
+};
 use halcyon_core::traffic::{is_virtual_adapter, CounterReader, CounterSample, TrafficMonitor};
 use halcyon_core::update::is_newer;
-use halcyon_core::util::{ipv4_to_hex, random_hex};
+use halcyon_core::util::{format_local_hm, ipv4_to_hex, local_date_time, random_hex};
 
 fn temp_dir(tag: &str) -> PathBuf {
     let base = std::env::temp_dir().join(format!("cn_test_{tag}_{}", random_hex(6)));
@@ -1618,3 +1625,1125 @@ fn diag_bundle_redacts_profile_id_name_case_variants_and_preset_hosts() {
         assert!(!json.contains(forbidden), "leaked {forbidden} in {json}");
     }
 }
+
+struct RecordingNotifier {
+    events: Mutex<Vec<(String, String, Vec<String>)>>,
+}
+
+impl RecordingNotifier {
+    fn new() -> Self {
+        Self {
+            events: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn titles(&self) -> Vec<(String, String)> {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(a, t, _)| (a.clone(), t.clone()))
+            .collect()
+    }
+}
+
+impl Notifier for RecordingNotifier {
+    fn notify(&self, accent: &str, title: &str, lines: &[String]) {
+        self.events
+            .lock()
+            .unwrap()
+            .push((accent.to_string(), title.to_string(), lines.to_vec()));
+    }
+}
+
+/// Helper: builds a Unix timestamp (seconds) that corresponds to the given local UTC+8 date/time.
+fn utc8_ts(days_since_1970: i64, h: i64, m: i64, s: i64) -> i64 {
+    days_since_1970 * 86_400 + h * 3600 + m * 60 + s - 8 * 3600
+}
+
+#[test]
+fn local_date_time_weekday_anchors_and_format_hm() {
+    // Default local offset is UTC+8.
+    // 1970-01-01 08:00:00 +08:00 -> unix 0, Thursday (4)
+    assert_eq!(local_date_time(0), (1970, 1, 1, 4, 8, 0, 0));
+    assert_eq!(format_local_hm(0), "08:00");
+
+    // 1970-01-01 00:00:00 +08:00 -> unix -28800, Thursday (4)
+    assert_eq!(local_date_time(utc8_ts(0, 0, 0, 0)), (1970, 1, 1, 4, 0, 0, 0));
+
+    // 2024-02-29 12:34:56 +08:00 (leap day, Thursday = 4; days = 19782)
+    let leap = utc8_ts(19_782, 12, 34, 56);
+    assert_eq!(local_date_time(leap), (2024, 2, 29, 4, 12, 34, 56));
+    assert_eq!(format_local_hm(leap), "12:34");
+
+    // 2026-12-29 23:45:07 +08:00 (Tuesday = 2; days = 20816)
+    let tue = utc8_ts(20_816, 23, 45, 7);
+    assert_eq!(local_date_time(tue), (2026, 12, 29, 2, 23, 45, 7));
+    assert_eq!(format_local_hm(tue), "23:45");
+}
+
+#[test]
+fn quiet_windows_parsing_normalization_and_evaluation() {
+    assert_eq!(parse_hhmm("0:05"), Some(5));
+    assert_eq!(parse_hhmm("23:30"), Some(23 * 60 + 30));
+    assert_eq!(parse_hhmm("24:00"), None);
+    assert_eq!(parse_hhmm("12:60"), None);
+    assert_eq!(parse_hhmm("12:5"), None);
+    assert_eq!(parse_hhmm("abc"), None);
+
+    // Normalization trims, formats HH:MM, drops invalid/equal, sorts/dedups days, caps at 16.
+    let mut wins = vec![
+        QuietWindow {
+            name: "  午休  ".into(),
+            enabled: true,
+            start: "9:05".into(),
+            end: "11:30".into(),
+            days: vec![5, 1, 5, 0, 8, 3],
+        },
+        QuietWindow {
+            name: "equal".into(),
+            enabled: true,
+            start: "10:00".into(),
+            end: "10:00".into(),
+            days: vec![],
+        },
+        QuietWindow {
+            name: "bad".into(),
+            enabled: true,
+            start: "99:00".into(),
+            end: "06:00".into(),
+            days: vec![],
+        },
+    ];
+    for idx in 0..20 {
+        wins.push(QuietWindow {
+            name: format!("w{idx}"),
+            enabled: true,
+            start: "23:00".into(),
+            end: "06:00".into(),
+            days: vec![],
+        });
+    }
+    normalize_quiet_windows(&mut wins);
+    assert_eq!(wins.len(), 16);
+    assert_eq!(wins[0].name, "午休");
+    assert_eq!(wins[0].start, "09:05");
+    assert_eq!(wins[0].end, "11:30");
+    assert_eq!(wins[0].days, vec![1, 3, 5]);
+
+    // Same-day window: 13:00 - 14:30 on Tuesday (2026-12-29, days=20816, dow=2).
+    let same_day = vec![QuietWindow {
+        name: "午休".into(),
+        enabled: true,
+        start: "13:00".into(),
+        end: "14:30".into(),
+        days: vec![2],
+    }];
+    assert!(evaluate_quiet_windows(&same_day, utc8_ts(20_816, 12, 59, 59), 5).is_none());
+    let active = evaluate_quiet_windows(&same_day, utc8_ts(20_816, 13, 30, 0), 10).unwrap();
+    assert_eq!(active.window_name, "午休");
+    assert_eq!(active.window_label, "午休 (13:00-14:30)");
+    assert_eq!(active.seconds_until_resume, 3600 + 10);
+    assert_eq!(active.resume_unix, utc8_ts(20_816, 14, 30, 10));
+    // Exact end boundary is NOT active.
+    assert!(evaluate_quiet_windows(&same_day, utc8_ts(20_816, 14, 30, 0), 5).is_none());
+
+    // Overnight window: Sun-Thu (days=[1,2,3,4,7]) 23:30 - 06:30.
+    let overnight = vec![QuietWindow {
+        name: "宿舍断网".into(),
+        enabled: true,
+        start: "23:30".into(),
+        end: "06:30".into(),
+        days: vec![1, 2, 3, 4, 7],
+    }];
+    // Tue 23:45 (dow=2) -> active, resumes Wed 06:30 + 5s.
+    let before_mid = evaluate_quiet_windows(&overnight, utc8_ts(20_816, 23, 45, 0), 5).unwrap();
+    assert_eq!(before_mid.resume_unix, utc8_ts(20_817, 6, 30, 5));
+    // Wed 01:00 (dow=3, prev_dow=2 matches!) -> active, resumes Wed 06:30 + 5s.
+    let after_mid = evaluate_quiet_windows(&overnight, utc8_ts(20_817, 1, 0, 0), 5).unwrap();
+    assert_eq!(after_mid.resume_unix, utc8_ts(20_817, 6, 30, 5));
+    // Sat 01:00 (2027-01-02, days=20820, dow=6, prev_dow=5 Friday NOT in days) -> inactive!
+    assert!(evaluate_quiet_windows(&overnight, utc8_ts(20_820, 1, 0, 0), 5).is_none());
+    // Mon 01:00 (2026-12-28, days=20815, dow=1, prev_dow=7 Sunday IN days!) -> active!
+    let mon_early = evaluate_quiet_windows(&overnight, utc8_ts(20_815, 1, 0, 0), 5).unwrap();
+    assert_eq!(mon_early.resume_unix, utc8_ts(20_815, 6, 30, 5));
+
+    // Overlapping windows pick the LATEST resume_unix; disabled/invalid windows ignored; delay clamped to 300.
+    let overlap = vec![
+        QuietWindow {
+            name: "短窗口".into(),
+            enabled: true,
+            start: "23:00".into(),
+            end: "06:00".into(),
+            days: vec![],
+        },
+        QuietWindow {
+            name: "长窗口".into(),
+            enabled: true,
+            start: "23:30".into(),
+            end: "07:00".into(),
+            days: vec![],
+        },
+        QuietWindow {
+            name: "已禁用".into(),
+            enabled: false,
+            start: "22:00".into(),
+            end: "09:00".into(),
+            days: vec![],
+        },
+    ];
+    let best = evaluate_quiet_windows(&overlap, utc8_ts(20_816, 23, 40, 0), 999).unwrap();
+    assert_eq!(best.window_name, "长窗口");
+    assert_eq!(best.resume_unix, utc8_ts(20_817, 7, 0, 300));
+
+    // Config & ConfigPatch normalization for P1.3 fields.
+    let mut cfg = Config::default();
+    let patch = ConfigPatch {
+        quiet_hours_enabled: Some(true),
+        quiet_reconnect_delay_sec: Some(500),
+        low_balance_enabled: Some(true),
+        low_balance_threshold: Some(f64::NAN),
+        low_balance_cooldown_hours: Some(0),
+        device_limit_policy: Some("INVALID".into()),
+        hook_on_login: Some("  C:\\tmp\\login.cmd  ".into()),
+        hook_timeout_sec: Some(999),
+        ..Default::default()
+    };
+    patch.apply(&mut cfg);
+    assert!(cfg.quiet_hours_enabled);
+    assert_eq!(cfg.quiet_reconnect_delay_sec, 300);
+    assert_eq!(cfg.low_balance_threshold, 10.0);
+    assert_eq!(cfg.low_balance_cooldown_hours, 1);
+    assert_eq!(cfg.device_limit_policy, POLICY_DEVICE_NOTIFY);
+    assert_eq!(cfg.hook_on_login, "C:\\tmp\\login.cmd");
+    assert_eq!(cfg.hook_timeout_sec, 120);
+}
+
+#[test]
+fn engine_quiet_hours_suppresses_probes_allows_force_and_wakes_on_resume() {
+    use std::sync::atomic::AtomicI64;
+
+    let probe_hits = Arc::new(AtomicUsize::new(0));
+    let login_hits = Arc::new(AtomicUsize::new(0));
+    let online = Arc::new(AtomicBool::new(false));
+    let probe_hits_bg = probe_hits.clone();
+    let login_hits_bg = login_hits.clone();
+    let online_bg = online.clone();
+
+    let srv = MockHttp::start(move |_, target, _| {
+        if target == "/probe" {
+            probe_hits_bg.fetch_add(1, Ordering::SeqCst);
+            if online_bg.load(Ordering::SeqCst) {
+                return "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_string();
+            }
+            return "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1/login\r\nConnection: close\r\n\r\n".to_string();
+        }
+        if target.starts_with("/eportal/portal/login") {
+            login_hits_bg.fetch_add(1, Ordering::SeqCst);
+            online_bg.store(true, Ordering::SeqCst);
+            return http_ok(r#"{"result":1,"msg":"ok"}"#);
+        }
+        "HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n".to_string()
+    });
+
+    let dir = temp_dir("eng_quiet");
+    let store = Arc::new(AccountStore::new(dir.join("accounts.txt"), Arc::new(PlaintextProtector), None));
+    store
+        .save_accounts(&[Account {
+            line_no: 1,
+            name: "主号".into(),
+            id: "20230001".into(),
+            carrier: "校园网".into(),
+            full: "20230001".into(),
+            password: "p1".into(),
+            preserved_ciphertext: None,
+        }])
+        .unwrap();
+
+    let mut cfg = Config::default();
+    cfg.portal_host = "127.0.0.1".into();
+    cfg.portal_port = srv.port;
+    cfg.account_prefix = String::new();
+    cfg.wlan_user_ip = "10.0.0.9".into();
+    cfg.probe_urls = vec![format!("http://127.0.0.1:{}/probe", srv.port)];
+    cfg.interval_seconds = 60;
+    cfg.post_login_poll_sec = 1;
+    cfg.post_login_wait_sec = 5;
+    cfg.quiet_hours_enabled = true;
+    cfg.quiet_reconnect_delay_sec = 0;
+    cfg.quiet_windows = vec![QuietWindow {
+        name: "夜间断网".into(),
+        enabled: true,
+        start: "23:30".into(),
+        end: "06:30".into(),
+        days: vec![],
+    }];
+
+    let notifier = Arc::new(RecordingNotifier::new());
+    let resolver = Arc::new(NetAddrResolver::new(
+        "127.0.0.1".into(),
+        srv.port,
+        "10.0.0.9".into(),
+        String::new(),
+        Arc::new(DefaultNetInfo),
+    ));
+    let eng = Arc::new(LoginEngine::new(
+        cfg,
+        store,
+        resolver,
+        Arc::new(Logger::new(None)),
+        notifier.clone(),
+    ));
+    eng.set_tuning(Duration::from_millis(10), Duration::from_millis(10), srv.port);
+
+    // Clock inside quiet window: 02:00:00 +08:00
+    let fake_now = Arc::new(AtomicI64::new(utc8_ts(20_817, 2, 0, 0)));
+    let fake_now_ref = fake_now.clone();
+    eng.set_now_provider(Arc::new(move || fake_now_ref.load(Ordering::SeqCst)));
+
+    // 1. Non-forced check enters Quiet with ZERO probes, ZERO logins, ZERO toasts.
+    eng.cycle_once(false);
+    let st = eng.status();
+    assert_eq!(st.state, "quiet");
+    assert!(st.quiet_active);
+    assert_eq!(st.quiet_resume_unix, Some(utc8_ts(20_817, 6, 30, 0)));
+    assert!(st.quiet_reason.contains("夜间断网"));
+    assert_eq!(probe_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(login_hits.load(Ordering::SeqCst), 0);
+    assert!(notifier.titles().is_empty());
+
+    // 2. Forced check bypasses quiet window and logs in.
+    eng.cycle_once(true);
+    let st_after_force = eng.status();
+    assert_eq!(st_after_force.state, "online");
+    assert!(!st_after_force.quiet_active);
+    assert_eq!(st_after_force.quiet_resume_unix, None);
+    assert_eq!(login_hits.load(Ordering::SeqCst), 1);
+
+    // 3. Test run() waking promptly on resume (1s before end, NOT waiting 60s interval).
+    online.store(false, Ordering::SeqCst);
+    let base_real = Instant::now();
+    let start_ts = utc8_ts(20_817, 6, 29, 59); // 1 second before 06:30:00
+    eng.set_now_provider(Arc::new(move || {
+        start_ts + base_real.elapsed().as_secs() as i64
+    }));
+
+    let eng_bg = eng.clone();
+    let handle = thread::spawn(move || eng_bg.run());
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        if eng.status().state == "online" && login_hits.load(Ordering::SeqCst) >= 2 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    eng.stop();
+    let _ = handle.join();
+
+    assert_eq!(eng.status().state, "online", "engine must wake promptly when quiet window ends");
+    assert!(login_hits.load(Ordering::SeqCst) >= 2);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn device_limit_policies_notify_switch_and_kick_oldest_with_captcha_fallback() {
+    // 1. Unit checks for is_device_limit_error.
+    assert!(!is_device_limit_error(&PortalResult {
+        ok: true,
+        msg: "在线数达最大".into(),
+        ret_code: "0".into(),
+    }));
+    for msg in [
+        "当前账号在线终端数已达最大限制",
+        "同时在线设备数超过最大限制",
+        "IP数超限，请下线其他设备",
+        "账号已在其他设备登录",
+        "Max Online User Limit Exceeded",
+        "Too many devices connected",
+        "Already logged in on another terminal",
+    ] {
+        assert!(
+            is_device_limit_error(&PortalResult {
+                ok: false,
+                msg: msg.into(),
+                ret_code: "1".into(),
+            }),
+            "expected device limit match for: {msg}"
+        );
+    }
+    assert!(!is_device_limit_error(&PortalResult {
+        ok: false,
+        msg: "密码错误".into(),
+        ret_code: "1".into(),
+    }));
+
+    // 2. Policy: kick_oldest (kicks oldest non-self device, ignores self, retries immediately & succeeds).
+    let kicked_sid = Arc::new(Mutex::new(String::new()));
+    let kicked_sid_bg = kicked_sid.clone();
+    let online = Arc::new(AtomicBool::new(false));
+    let online_bg = online.clone();
+    let login_calls = Arc::new(AtomicUsize::new(0));
+    let login_calls_bg = login_calls.clone();
+    let require_captcha = Arc::new(AtomicBool::new(false));
+    let require_captcha_bg = require_captcha.clone();
+
+    let srv = MockHttp::start(move |method, target, _| {
+        if target == "/probe" {
+            if online_bg.load(Ordering::SeqCst) {
+                return "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_string();
+            }
+            return "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1/login\r\nConnection: close\r\n\r\n".to_string();
+        }
+        if target.starts_with("/eportal/portal/login") {
+            login_calls_bg.fetch_add(1, Ordering::SeqCst);
+            if target.contains("backup") {
+                online_bg.store(true, Ordering::SeqCst);
+                return http_ok(r#"{"result":1,"msg":"ok"}"#);
+            }
+            if kicked_sid_bg.lock().unwrap().as_str() == "sid_oldest" {
+                online_bg.store(true, Ordering::SeqCst);
+                return http_ok(r#"{"result":1,"msg":"ok"}"#);
+            }
+            return http_ok(r#"{"result":0,"msg":"当前账号在线终端数已达最大限制","ret_code":1}"#);
+        }
+        if target == "/Self/login/" {
+            let div = if require_captcha_bg.load(Ordering::SeqCst) {
+                r#"<div id="randomDiv" class="row"></div>"#
+            } else {
+                r#"<div id="randomDiv" class="hide"></div>"#
+            };
+            return http_ok(&format!(
+                r#"<form action="/Self/login/verify"><input name="checkcode" value="c1">{div}</form>"#
+            ));
+        }
+        if target.starts_with("/Self/login/randomCode") {
+            return http_ok("PNG");
+        }
+        if method == "POST" && target == "/Self/login/verify" {
+            return "HTTP/1.1 302 Found\r\nLocation: /Self/dashboard\r\nSet-Cookie: JSESSIONID=k1; Path=/\r\nConnection: close\r\n\r\n".to_string();
+        }
+        if target == "/Self/dashboard" {
+            return http_ok(r#"<script>(function(user){window.user=user||{};})({"userName":"20230001","leftMoney":50.0,"useFlag":1});</script><span class="label label-success">正常</span>"#);
+        }
+        if target == "/Self/dashboard/getOnlineList" {
+            return http_ok(r#"[
+                {"sessionId":"sid_self","ip":"10.10.0.5","mac":"aa-bb-cc-dd-ee-ff","useTime":99999,"loginTime":"2026-12-28 01:00:00"},
+                {"sessionId":"sid_newer","ip":"10.10.0.88","mac":"11-22-33-44-55-66","useTime":120,"loginTime":"2026-12-29 10:00:00"},
+                {"sessionId":"sid_oldest","ip":"10.10.0.99","mac":"66-55-44-33-22-11","useTime":7200,"loginTime":"2026-12-29 08:00:00"}
+            ]"#);
+        }
+        if target.starts_with("/Self/dashboard/tooffline?sessionid=") {
+            let sid = target.split("sessionid=").nth(1).unwrap_or("").to_string();
+            *kicked_sid_bg.lock().unwrap() = sid;
+            return http_ok(r#"{"success":true,"msg":"ok"}"#);
+        }
+        "HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n".to_string()
+    });
+
+    let dir = temp_dir("eng_devlim");
+    let store = Arc::new(AccountStore::new(dir.join("accounts.txt"), Arc::new(PlaintextProtector), None));
+    store
+        .save_accounts(&[Account {
+            line_no: 1,
+            name: "主号".into(),
+            id: "20230001".into(),
+            carrier: "校园网".into(),
+            full: "20230001".into(),
+            password: "p1".into(),
+            preserved_ciphertext: None,
+        }])
+        .unwrap();
+
+    let mut cfg = Config::default();
+    cfg.portal_host = "127.0.0.1".into();
+    cfg.portal_port = srv.port;
+    cfg.account_prefix = String::new();
+    cfg.wlan_user_ip = "10.10.0.5".into();
+    cfg.wlan_user_mac = "aabbccddeeff".into();
+    cfg.probe_urls = vec![format!("http://127.0.0.1:{}/probe", srv.port)];
+    cfg.self_service_url = format!("http://127.0.0.1:{}/Self", srv.port);
+    cfg.device_limit_policy = POLICY_DEVICE_KICK_OLDEST.into();
+    cfg.login_retry_count = 1; // Must still retry once immediately after auto-kick!
+    cfg.post_login_poll_sec = 1;
+    cfg.post_login_wait_sec = 5;
+
+    let notifier = Arc::new(RecordingNotifier::new());
+    let resolver = Arc::new(NetAddrResolver::new(
+        "127.0.0.1".into(),
+        srv.port,
+        "10.10.0.5".into(),
+        "aabbccddeeff".into(),
+        Arc::new(DefaultNetInfo),
+    ));
+    let eng = LoginEngine::new(cfg.clone(), store.clone(), resolver, Arc::new(Logger::new(None)), notifier.clone());
+    eng.set_tuning(Duration::from_millis(10), Duration::from_millis(10), srv.port);
+    eng.set_self_service(Arc::new(SelfServiceClient::new(&cfg.self_service_url)));
+
+    eng.cycle_once(false);
+    assert_eq!(eng.status().state, "online");
+    assert_eq!(kicked_sid.lock().unwrap().as_str(), "sid_oldest");
+    assert_eq!(login_calls.load(Ordering::SeqCst), 2);
+    assert!(notifier
+        .titles()
+        .iter()
+        .any(|(acc, t)| acc == "blue" && t == "校园网 · 已自动下线最早设备并重登"));
+
+    // 3. Captcha fallback under kick_oldest: must fall back to yellow notify toast without looping.
+    online.store(false, Ordering::SeqCst);
+    kicked_sid.lock().unwrap().clear();
+    require_captcha.store(true, Ordering::SeqCst);
+    login_calls.store(0, Ordering::SeqCst);
+    // Reset SelfServiceClient so it fetches fresh login page with captcha.
+    eng.set_self_service(Arc::new(SelfServiceClient::new(&cfg.self_service_url)));
+    eng.cycle_once(true);
+    assert_eq!(eng.status().state, "failed");
+    assert_eq!(login_calls.load(Ordering::SeqCst), 1);
+    assert!(notifier
+        .titles()
+        .iter()
+        .any(|(acc, t)| acc == "yellow" && t == "校园网 · 在线设备已满"));
+
+    // 4. Policy: notify dedups toast across repeated failing cycles.
+    let before_yellow = notifier
+        .titles()
+        .iter()
+        .filter(|(_, t)| t == "校园网 · 在线设备已满")
+        .count();
+    let mut cfg_notify = cfg.clone();
+    cfg_notify.device_limit_policy = POLICY_DEVICE_NOTIFY.into();
+    cfg_notify.login_retry_count = 3;
+    eng.reload(cfg_notify);
+    login_calls.store(0, Ordering::SeqCst);
+    eng.cycle_once(true);
+    assert_eq!(login_calls.load(Ordering::SeqCst), 1, "notify must not waste retries");
+    let after_yellow = notifier
+        .titles()
+        .iter()
+        .filter(|(_, t)| t == "校园网 · 在线设备已满")
+        .count();
+    assert_eq!(after_yellow, before_yellow, "same failing account must dedup device limit toast");
+
+    // 5. Policy: switch_account skips primary immediately and logs in with backup.
+    store
+        .save_accounts(&[
+            Account {
+                line_no: 1,
+                name: "主号".into(),
+                id: "20230001".into(),
+                carrier: "校园网".into(),
+                full: "20230001".into(),
+                password: "p1".into(),
+                preserved_ciphertext: None,
+            },
+            Account {
+                line_no: 2,
+                name: "备用".into(),
+                id: "backup".into(),
+                carrier: "校园网".into(),
+                full: "backup".into(),
+                password: "p2".into(),
+                preserved_ciphertext: None,
+            },
+        ])
+        .unwrap();
+
+    // 4b. Primary account device-limit under notify with 2 accounts must NOT also emit generic "主账号登录失败".
+    let notify2_notifier = Arc::new(RecordingNotifier::new());
+    let mut cfg_notify2 = cfg.clone();
+    cfg_notify2.device_limit_policy = POLICY_DEVICE_NOTIFY.into();
+    let resolver2 = Arc::new(NetAddrResolver::new(
+        "127.0.0.1".into(),
+        srv.port,
+        "10.10.0.5".into(),
+        "aabbccddeeff".into(),
+        Arc::new(DefaultNetInfo),
+    ));
+    let eng_notify2 = LoginEngine::new(
+        cfg_notify2,
+        store.clone(),
+        resolver2,
+        Arc::new(Logger::new(None)),
+        notify2_notifier.clone(),
+    );
+    eng_notify2.set_tuning(Duration::from_millis(10), Duration::from_millis(10), srv.port);
+    online.store(false, Ordering::SeqCst);
+    eng_notify2.cycle_once(true);
+    assert_eq!(eng_notify2.status().state, "online");
+    assert_eq!(eng_notify2.status().account_full, "backup");
+    let n2_titles = notify2_notifier.titles();
+    assert!(
+        n2_titles
+            .iter()
+            .any(|(a, t)| a == "yellow" && t == "校园网 · 在线设备已满"),
+        "expected device limit toast in {n2_titles:?}"
+    );
+    assert!(
+        !n2_titles
+            .iter()
+            .any(|(_, t)| t == "校园网 · 主账号登录失败"),
+        "must not double-toast primary failure alongside device-limit toast: {n2_titles:?}"
+    );
+
+    online.store(false, Ordering::SeqCst);
+    let mut cfg_sw = cfg.clone();
+    cfg_sw.device_limit_policy = POLICY_DEVICE_SWITCH_ACCOUNT.into();
+    cfg_sw.login_retry_count = 3;
+    eng.reload(cfg_sw);
+    eng.refresh_accounts();
+    login_calls.store(0, Ordering::SeqCst);
+    eng.cycle_once(true);
+    assert_eq!(eng.status().state, "online");
+    assert_eq!(eng.status().account_full, "backup");
+    assert_eq!(login_calls.load(Ordering::SeqCst), 2, "must try primary once then backup once");
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn low_balance_evaluation_and_post_login_background_check_with_cooldown() {
+    use std::sync::atomic::AtomicI64;
+
+    let ss_hits = Arc::new(AtomicUsize::new(0));
+    let ss_hits_bg = ss_hits.clone();
+    let online = Arc::new(AtomicBool::new(false));
+    let online_bg = online.clone();
+
+    let srv = MockHttp::start(move |method, target, _| {
+        if target == "/probe" {
+            if online_bg.load(Ordering::SeqCst) {
+                return "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_string();
+            }
+            return "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1/login\r\nConnection: close\r\n\r\n".to_string();
+        }
+        if target.starts_with("/eportal/portal/login") {
+            online_bg.store(true, Ordering::SeqCst);
+            return http_ok(r#"{"result":1,"msg":"ok"}"#);
+        }
+        if target == "/Self/login/" {
+            ss_hits_bg.fetch_add(1, Ordering::SeqCst);
+            return http_ok(r#"<form action="/Self/login/verify"><input name="checkcode" value="c1"><div id="randomDiv" class="hide"></div></form>"#);
+        }
+        if target.starts_with("/Self/login/randomCode") {
+            return http_ok("PNG");
+        }
+        if method == "POST" && target == "/Self/login/verify" {
+            return "HTTP/1.1 302 Found\r\nLocation: /Self/dashboard\r\nSet-Cookie: JSESSIONID=b1; Path=/\r\nConnection: close\r\n\r\n".to_string();
+        }
+        if target == "/Self/dashboard" {
+            return http_ok(r#"<script>(function(user){window.user=user||{};})({"userName":"20230001","leftMoney":5.5,"useFlag":1});</script><span class="label label-success">正常</span>"#);
+        }
+        if target == "/Self/dashboard/getOnlineList" {
+            return http_ok("[]");
+        }
+        "HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n".to_string()
+    });
+
+    let dir = temp_dir("eng_lowbal");
+    let store = Arc::new(AccountStore::new(dir.join("accounts.txt"), Arc::new(PlaintextProtector), None));
+    store
+        .save_accounts(&[Account {
+            line_no: 1,
+            name: "主号".into(),
+            id: "20230001".into(),
+            carrier: "校园网".into(),
+            full: "20230001".into(),
+            password: "p1".into(),
+            preserved_ciphertext: None,
+        }])
+        .unwrap();
+
+    let mut cfg = Config::default();
+    cfg.portal_host = "127.0.0.1".into();
+    cfg.portal_port = srv.port;
+    cfg.account_prefix = String::new();
+    cfg.wlan_user_ip = "10.0.0.5".into();
+    cfg.probe_urls = vec![format!("http://127.0.0.1:{}/probe", srv.port)];
+    cfg.self_service_url = format!("http://127.0.0.1:{}/Self", srv.port);
+    cfg.low_balance_enabled = true;
+    cfg.low_balance_threshold = 10.0;
+    cfg.low_balance_cooldown_hours = 24;
+    cfg.post_login_poll_sec = 1;
+    cfg.post_login_wait_sec = 5;
+
+    let notifier = Arc::new(RecordingNotifier::new());
+    let cb_events: Arc<Mutex<Vec<Option<LowBalanceAlert>>>> = Arc::new(Mutex::new(Vec::new()));
+    let cb_events_bg = cb_events.clone();
+    let fake_now = Arc::new(AtomicI64::new(1_750_000_000));
+    let fake_now_ref = fake_now.clone();
+
+    let resolver = Arc::new(NetAddrResolver::new(
+        "127.0.0.1".into(),
+        srv.port,
+        "10.0.0.5".into(),
+        String::new(),
+        Arc::new(DefaultNetInfo),
+    ));
+    let eng = LoginEngine::new(cfg.clone(), store, resolver, Arc::new(Logger::new(None)), notifier.clone());
+    eng.set_tuning(Duration::from_millis(10), Duration::from_millis(10), srv.port);
+    eng.set_now_provider(Arc::new(move || fake_now_ref.load(Ordering::SeqCst)));
+    eng.set_self_service(Arc::new(SelfServiceClient::new(&cfg.self_service_url)));
+    eng.set_low_balance_callback(Arc::new(move |a| {
+        cb_events_bg.lock().unwrap().push(a);
+    }));
+
+    // 1. Login triggers background low-balance check.
+    eng.cycle_once(false);
+    assert_eq!(eng.status().state, "online");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && eng.low_balance_alert().is_none() {
+        thread::sleep(Duration::from_millis(25));
+    }
+    let alert = eng.low_balance_alert().expect("background check must populate low balance alert");
+    assert!(alert.active);
+    assert_eq!(alert.account_name, "主号");
+    assert!((alert.left_money - 5.5).abs() < 1e-6);
+    assert!((alert.threshold - 10.0).abs() < 1e-6);
+    assert_eq!(
+        notifier
+            .titles()
+            .iter()
+            .filter(|(a, t)| a == "yellow" && t == "校园网 · 余额偏低提醒")
+            .count(),
+        1
+    );
+
+    // 2. Repeated manual evaluate within cooldown must NOT send duplicate toast.
+    let low_info = SelfServiceAccountInfo {
+        user_name: "20230001".into(),
+        real_name: String::new(),
+        left_money: 4.0,
+        status_text: "正常".into(),
+        is_stopped: false,
+        stop_reason: String::new(),
+        package_name: String::new(),
+        max_devices: 2,
+        left_flow_kb: 0,
+        use_flow_kb: 0,
+        online_devices: vec![],
+        fetched_at_unix: 1_750_000_100,
+    };
+    eng.evaluate_self_service_balance("主号", &low_info);
+    assert_eq!(
+        notifier
+            .titles()
+            .iter()
+            .filter(|(_, t)| t == "校园网 · 余额偏低提醒")
+            .count(),
+        1
+    );
+
+    // 3. Re-login within cooldown must NOT trigger another background self-service fetch.
+    let hits_before = ss_hits.load(Ordering::SeqCst);
+    online.store(false, Ordering::SeqCst);
+    eng.cycle_once(false);
+    thread::sleep(Duration::from_millis(120));
+    assert_eq!(ss_hits.load(Ordering::SeqCst), hits_before);
+
+    // 3b. Reconcile active LowBalanceAlert when reload() adjusts threshold:
+    // Raising/changing threshold while still >= left_money (4.0 <= 8.0) updates alert & fires Some(updated).
+    let mut cfg_chg = cfg.clone();
+    cfg_chg.low_balance_threshold = 8.0;
+    eng.reload(cfg_chg.clone());
+    let updated = eng.low_balance_alert().expect("alert must stay active when 4.0 <= 8.0");
+    assert!((updated.threshold - 8.0).abs() < 1e-6);
+    assert!(cb_events
+        .lock()
+        .unwrap()
+        .last()
+        .and_then(|v| v.as_ref())
+        .is_some_and(|a| (a.threshold - 8.0).abs() < 1e-6));
+
+    // Lowering threshold below left_money (4.0 > 2.0) clears active alert & fires None.
+    cfg_chg.low_balance_threshold = 2.0;
+    eng.reload(cfg_chg);
+    assert!(eng.low_balance_alert().is_none());
+    assert!(cb_events.lock().unwrap().last().is_some_and(|v| v.is_none()));
+
+    // Restore threshold=10.0, re-trigger alert, then verify recharge above threshold clears it.
+    eng.reload(cfg.clone());
+    eng.evaluate_self_service_balance("主号", &low_info);
+    assert!(eng.low_balance_alert().is_some());
+
+    // 4. Recharge above threshold clears the alert and fires callback with None.
+    let ok_info = SelfServiceAccountInfo {
+        left_money: 35.0,
+        ..low_info
+    };
+    eng.evaluate_self_service_balance("主号", &ok_info);
+    assert!(eng.low_balance_alert().is_none());
+    assert!(cb_events.lock().unwrap().last().is_some_and(|v| v.is_none()));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn hooks_run_sync_env_vars_sanitization_timeout_and_service_guard() {
+    let dir = temp_dir("hooks_test");
+
+    // 1. Path validation rejects empty, NUL, nonexistent, directory.
+    let ctx = HookContext {
+        event: HookEvent::Login,
+        state: "online".into(),
+        account_name: "主号".into(),
+        ip: "10.1.2.3".into(),
+        portal: "10.0.0.1:801".into(),
+        profile_name: "宿舍".into(),
+        reason: "登录成功".into(),
+        timestamp: "2026-12-29 12:00:00".into(),
+    };
+    assert!(!run_hook_sync("", &ctx, 5).ok);
+    assert!(!run_hook_sync("bad\0path.cmd", &ctx, 5).ok);
+    assert!(!run_hook_sync("bad\"quote.cmd", &ctx, 5).ok);
+    assert!(!run_hook_sync("bad\nline.cmd", &ctx, 5).ok);
+    assert!(!run_hook_sync("bad\rline.cmd", &ctx, 5).ok);
+    assert!(!run_hook_sync(&dir.join("missing.cmd").to_string_lossy(), &ctx, 5).ok);
+    assert!(!run_hook_sync(&dir.to_string_lossy(), &ctx, 5).ok);
+
+    #[cfg(windows)]
+    {
+        // Reject '%' in .bat/.cmd paths.
+        let pct = dir.join("bad%PATH%.cmd");
+        fs::write(&pct, "@echo off\r\necho hi\r\n").unwrap();
+        let pct_res = run_hook_sync(&pct.to_string_lossy(), &ctx, 5);
+        assert!(!pct_res.ok);
+        assert!(pct_res.error.contains('%'));
+
+        // Execute .cmd inside a directory with spaces, parentheses, and '&'.
+        let tricky_dir = dir.join("dir (1) & test");
+        fs::create_dir_all(&tricky_dir).unwrap();
+        let tricky_cmd = tricky_dir.join("hook.cmd");
+        fs::write(&tricky_cmd, "@echo off\r\necho TRICKY=%HALCYON_EVENT%:%HALCYON_IP%\r\n").unwrap();
+        let tricky_res = run_hook_sync(&tricky_cmd.to_string_lossy(), &ctx, 10);
+        assert!(
+            tricky_res.ok,
+            "tricky .cmd path failed: err={} out={}",
+            tricky_res.error,
+            tricky_res.output
+        );
+        assert!(
+            tricky_res.output.contains("TRICKY=login:10.1.2.3"),
+            "unexpected output: {}",
+            tricky_res.output
+        );
+    }
+
+    // 2. Real script verifying HALCYON_* env vars, absence of password env vars, and output sanitization.
+    #[cfg(windows)]
+    let (script_path, slow_path, marker_script) = {
+        let p = dir.join("check_env.cmd");
+        fs::write(
+            &p,
+            "@echo off\r\necho EV=%HALCYON_EVENT% ST=%HALCYON_STATE% IP=%HALCYON_IP% PT=%HALCYON_PORTAL% AC=%HALCYON_ACCOUNT_NAME%\r\necho PWD=%HALCYON_PASSWORD%\r\necho user_password=TopSecret999\r\n",
+        )
+        .unwrap();
+
+        let slow = dir.join("slow.cmd");
+        fs::write(&slow, "@echo off\r\n:loop\r\ngoto loop\r\n").unwrap();
+
+        let marker = dir.join("marker.txt");
+        let ms = dir.join("write_marker.cmd");
+        fs::write(
+            &ms,
+            format!("@echo off\r\necho %HALCYON_EVENT%>>\"{}\"\r\n", marker.display()),
+        )
+        .unwrap();
+        (p, slow, (ms, marker))
+    };
+
+    #[cfg(not(windows))]
+    let (script_path, slow_path, marker_script) = {
+        let p = dir.join("check_env.sh");
+        fs::write(
+            &p,
+            "#!/bin/sh\necho \"EV=$HALCYON_EVENT ST=$HALCYON_STATE IP=$HALCYON_IP PT=$HALCYON_PORTAL AC=$HALCYON_ACCOUNT_NAME\"\necho \"PWD=$HALCYON_PASSWORD\"\necho \"user_password=TopSecret999\"\n",
+        )
+        .unwrap();
+
+        let slow = dir.join("slow.sh");
+        fs::write(&slow, "#!/bin/sh\nsleep 10\n").unwrap();
+
+        let marker = dir.join("marker.txt");
+        let ms = dir.join("write_marker.sh");
+        fs::write(
+            &ms,
+            format!("#!/bin/sh\necho \"$HALCYON_EVENT\" >> \"{}\"\n", marker.display()),
+        )
+        .unwrap();
+        (p, slow, (ms, marker))
+    };
+
+    let res = run_hook_sync(&script_path.to_string_lossy(), &ctx, 10);
+    assert!(res.ok, "hook failed: err={} out={}", res.error, res.output);
+    assert_eq!(res.exit_code, Some(0));
+    assert!(!res.timed_out);
+    assert!(res.output.contains("EV=login"));
+    assert!(res.output.contains("ST=online"));
+    assert!(res.output.contains("IP=10.1.2.3"));
+    assert!(res.output.contains("PT=10.0.0.1:801"));
+    assert!(res.output.contains("PWD="));
+    assert!(!res.output.contains("TopSecret999"), "output must be sanitized: {}", res.output);
+    assert!(res.output.contains("user_password=***"));
+
+    // 3. Timeout kills runaway script promptly.
+    let t0 = Instant::now();
+    let slow_res = run_hook_sync(&slow_path.to_string_lossy(), &ctx, 1);
+    assert!(!slow_res.ok);
+    assert!(slow_res.timed_out);
+    assert!(t0.elapsed() < Duration::from_secs(6));
+
+    // 4. HookDispatcher blocks execution when allowed == false (service mode).
+    let (ms_path, marker_file) = marker_script;
+    let disp = HookDispatcher::new(false);
+    let log = Arc::new(Logger::new(None));
+    disp.dispatch(&ms_path.to_string_lossy(), ctx.clone(), 5, log.clone());
+    thread::sleep(Duration::from_millis(150));
+    assert!(!marker_file.exists(), "service mode must block hook execution");
+    assert!(log.tail(10).iter().any(|l| l.contains("已禁用外部事件脚本")));
+
+    // Re-enabling executes cleanly.
+    disp.set_allowed(true);
+    disp.dispatch(&ms_path.to_string_lossy(), ctx, 5, log);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !marker_file.exists() {
+        thread::sleep(Duration::from_millis(30));
+    }
+    assert!(marker_file.exists(), "enabled dispatcher must run script");
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn diag_bundle_redacts_hooks_and_quiet_window_names_and_sets_p13_flags() {
+    let mut cfg = Config::default();
+    cfg.portal_host = "10.22.33.44".into();
+    cfg.quiet_hours_enabled = true;
+    cfg.quiet_windows = vec![QuietWindow {
+        name: "宿舍十一点断网".into(),
+        enabled: true,
+        start: "23:00".into(),
+        end: "06:30".into(),
+        days: vec![],
+    }];
+    cfg.low_balance_enabled = true;
+    cfg.device_limit_policy = POLICY_DEVICE_KICK_OLDEST.into();
+    cfg.hook_on_login = r"C:\Users\alice\scripts\on_login.ps1".into();
+    cfg.hook_on_offline = r"C:\Users\alice\scripts\on_offline.cmd".into();
+    cfg.normalize();
+
+    let dir = temp_dir("diag_p13");
+    let store = Arc::new(AccountStore::new(dir.join("a.txt"), Arc::new(PlaintextProtector), None));
+    let eng = LoginEngine::new(
+        cfg.clone(),
+        store,
+        Arc::new(NetAddrResolver::new("".into(), 0, "".into(), "".into(), Arc::new(DefaultNetInfo))),
+        Arc::new(Logger::new(None)),
+        Arc::new(NoopNotifier),
+    );
+    let mut st = eng.status();
+    st.quiet_active = true;
+    st.quiet_reason = "免打扰时段「宿舍十一点断网 (23:00-06:30)」，将于 06:30 自动恢复".into();
+
+    let logs = vec![
+        r"触发事件脚本（event=login）：C:\Users\alice\scripts\on_login.ps1".to_string(),
+        r"触发事件脚本（event=offline）：C:\Users\alice\scripts\on_offline.cmd".to_string(),
+        "进入免打扰模式：宿舍十一点断网".to_string(),
+    ];
+    let bundle = build_bundle(
+        "3.0.3",
+        "user",
+        &cfg,
+        &[],
+        st,
+        DiagResult {
+            probe_results: vec![],
+            portal_ok: false,
+            self_check: vec![],
+            accounts: 0,
+            online: false,
+        },
+        None,
+        &logs,
+    );
+
+    assert!(bundle.config.quiet_hours_enabled);
+    assert_eq!(bundle.config.quiet_windows_count, 1);
+    assert!(bundle.config.low_balance_enabled);
+    assert_eq!(bundle.config.device_limit_policy, POLICY_DEVICE_KICK_OLDEST);
+    assert!(bundle.config.has_hook_on_login);
+    assert!(bundle.config.has_hook_on_offline);
+
+    let json = serde_json::to_string(&bundle).unwrap();
+    for forbidden in [
+        r"C:\Users\alice\scripts\on_login.ps1",
+        r"C:\Users\alice\scripts\on_offline.cmd",
+        "alice",
+        "宿舍十一点断网",
+    ] {
+        assert!(!json.contains(forbidden), "leaked {forbidden} in {json}");
+    }
+
+    // Historical hook log lines must still be redacted even after hook_on_login/hook_on_offline are cleared.
+    let cleared_cfg = Config::default();
+    let hist_logs = vec![
+        r"2026-12-29 12:00:00 [INFO ] 触发事件脚本（event=login）：C:\Users\bob\old_secret_login.ps1".to_string(),
+        r"2026-12-29 12:05:00 [INFO ] 触发事件脚本（event=offline）：/home/charlie/old_offline.sh".to_string(),
+    ];
+    let hist_bundle = build_bundle(
+        "3.0.3",
+        "user",
+        &cleared_cfg,
+        &[],
+        eng.status(),
+        DiagResult {
+            probe_results: vec![],
+            portal_ok: false,
+            self_check: vec![],
+            accounts: 0,
+            online: false,
+        },
+        None,
+        &hist_logs,
+    );
+    let hist_json = serde_json::to_string(&hist_bundle).unwrap();
+    for forbidden in ["bob", "old_secret_login.ps1", "charlie", "old_offline.sh"] {
+        assert!(!hist_json.contains(forbidden), "leaked historical hook path {forbidden} in {hist_json}");
+    }
+    assert!(hist_json.contains("触发事件脚本（event=login）：***"));
+    assert!(hist_json.contains("触发事件脚本（event=offline）：***"));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn engine_hooks_are_edge_triggered_and_respect_hooks_allowed() {
+    let online = Arc::new(AtomicBool::new(false));
+    let online_bg = online.clone();
+    let srv = MockHttp::start(move |_, target, _| {
+        if target == "/probe" {
+            if online_bg.load(Ordering::SeqCst) {
+                return "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_string();
+            }
+            return "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1/login\r\nConnection: close\r\n\r\n".to_string();
+        }
+        if target.starts_with("/eportal/portal/login") {
+            online_bg.store(true, Ordering::SeqCst);
+            return http_ok(r#"{"result":1,"msg":"ok"}"#);
+        }
+        if target.starts_with("/eportal/portal/logout") || target.starts_with("/drcom/logout") {
+            online_bg.store(false, Ordering::SeqCst);
+            return http_ok(r#"{"result":1,"msg":"ok"}"#);
+        }
+        "HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n".to_string()
+    });
+
+    let dir = temp_dir("eng_hooks_edge");
+    let log_file = dir.join("events.txt");
+    #[cfg(windows)]
+    let hook_script = {
+        let p = dir.join("record.cmd");
+        fs::write(
+            &p,
+            format!(
+                "@echo off\r\necho %HALCYON_EVENT%:%HALCYON_STATE%>>\"{}\"\r\n",
+                log_file.display()
+            ),
+        )
+        .unwrap();
+        p
+    };
+    #[cfg(not(windows))]
+    let hook_script = {
+        let p = dir.join("record.sh");
+        fs::write(
+            &p,
+            format!(
+                "#!/bin/sh\necho \"$HALCYON_EVENT:$HALCYON_STATE\" >> \"{}\"\n",
+                log_file.display()
+            ),
+        )
+        .unwrap();
+        p
+    };
+
+    let store = Arc::new(AccountStore::new(dir.join("accounts.txt"), Arc::new(PlaintextProtector), None));
+    store
+        .save_accounts(&[Account {
+            line_no: 1,
+            name: "主号".into(),
+            id: "20230001".into(),
+            carrier: "校园网".into(),
+            full: "20230001".into(),
+            password: "p1".into(),
+            preserved_ciphertext: None,
+        }])
+        .unwrap();
+
+    let mut cfg = Config::default();
+    cfg.portal_host = "127.0.0.1".into();
+    cfg.portal_port = srv.port;
+    cfg.account_prefix = String::new();
+    cfg.wlan_user_ip = "10.0.0.5".into();
+    cfg.probe_urls = vec![format!("http://127.0.0.1:{}/probe", srv.port)];
+    cfg.post_login_poll_sec = 1;
+    cfg.post_login_wait_sec = 5;
+    cfg.hook_on_login = hook_script.to_string_lossy().into_owned();
+    cfg.hook_on_offline = hook_script.to_string_lossy().into_owned();
+    cfg.hook_timeout_sec = 5;
+
+    let resolver = Arc::new(NetAddrResolver::new(
+        "127.0.0.1".into(),
+        srv.port,
+        "10.0.0.5".into(),
+        String::new(),
+        Arc::new(DefaultNetInfo),
+    ));
+    let eng = LoginEngine::new(
+        cfg,
+        store,
+        resolver,
+        Arc::new(Logger::new(None)),
+        Arc::new(NoopNotifier),
+    );
+    eng.set_tuning(Duration::from_millis(10), Duration::from_millis(10), srv.port);
+
+    // 1. Blocked while hooks_allowed == false (service mode).
+    eng.set_hooks_allowed(false);
+    eng.cycle_once(false);
+    assert_eq!(eng.status().state, "online");
+    thread::sleep(Duration::from_millis(150));
+    assert!(!log_file.exists(), "hooks_allowed=false must prevent hook execution");
+
+    // 2. Enable hooks, go offline -> fires offline:paused once; repeated logout does not re-fire.
+    eng.set_hooks_allowed(true);
+    eng.logout_and_pause_sync();
+    eng.logout_and_pause_sync();
+
+    // 3. Re-login -> fires login:online once; repeated online cycle does NOT re-fire.
+    eng.cycle_once(true);
+    assert_eq!(eng.status().state, "online");
+    eng.cycle_once(false);
+    eng.cycle_once(false);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(text) = fs::read_to_string(&log_file) {
+            let count = text.lines().filter(|l| !l.trim().is_empty()).count();
+            if count >= 2 {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    thread::sleep(Duration::from_millis(150));
+    let final_lines: Vec<String> = fs::read_to_string(&log_file)
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(final_lines, vec!["offline:paused", "login:online"]);
+
+    let _ = fs::remove_dir_all(dir);
+}
+

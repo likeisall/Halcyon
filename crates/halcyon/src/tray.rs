@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use halcyon_core::engine::EngineStatus;
+use halcyon_core::util::format_local_hm;
 use tao::event::{Event, StartCause};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -96,13 +97,15 @@ pub fn run_tray(
     // when a click arrives so `ControlFlow::Wait` stays completely asleep at idle!
     let proxy_wake1 = proxy.clone();
     let cb_menu = cb.clone();
+    let last_state_menu = last_state.clone();
     let id_l = id_login.clone();
     let id_o = id_logout.clone();
     let id_u = id_open.clone();
     let id_q = id_quit.clone();
     MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
         if ev.id == id_l {
-            (cb_menu.on_login)(false);
+            let force = should_force_manual_login(&last_state_menu.lock().unwrap().0);
+            (cb_menu.on_login)(force);
         } else if ev.id == id_o {
             (cb_menu.on_logout)();
         } else if ev.id == id_u {
@@ -215,6 +218,10 @@ pub fn run_tray(
     });
 }
 
+fn should_force_manual_login(state: &str) -> bool {
+    state == "quiet"
+}
+
 fn make_icon(state: &str, light_taskbar: bool) -> Option<Icon> {
     let bytes = icons::tray_ico_for(state, light_taskbar);
     let (rgba, w, h) = icons::ico_to_rgba(bytes, 32)?;
@@ -228,6 +235,17 @@ fn format_status_label(st: &EngineStatus) -> String {
             format!("状态：{}", st.state_text)
         } else {
             format!("状态：静默（{prof}）")
+        };
+    }
+    if st.state == "quiet" {
+        let base = match st.quiet_resume_unix {
+            Some(ts) => format!("状态：免打扰（至 {}）", format_local_hm(ts)),
+            None => "状态：免打扰（定时断网）".to_string(),
+        };
+        return if prof.is_empty() {
+            base
+        } else {
+            format!("{base} · {prof}")
         };
     }
     let base = if prof.is_empty() {
@@ -280,6 +298,13 @@ fn format_tooltip(st: &EngineStatus) -> String {
                 format!("Halcyon · 静默（{prof}）")
             }
         }
+        "quiet" => match st.quiet_resume_unix {
+            Some(ts) => format!(
+                "Halcyon · 免打扰（预计 {} 复网重连）{prof_suffix}",
+                format_local_hm(ts)
+            ),
+            None => format!("Halcyon · 免打扰（定时断网）{prof_suffix}"),
+        },
         "failed" => {
             if st.cooldown_sec > 0 {
                 format!("Halcyon · 登录失败（{} 秒后重试）{prof_suffix}", st.cooldown_sec)
@@ -324,6 +349,9 @@ mod tests {
             active_profile_name: String::new(),
             profile_silent: state == "silent",
             profile_reason: String::new(),
+            quiet_active: state == "quiet",
+            quiet_resume_unix: None,
+            quiet_reason: String::new(),
         }
     }
 
@@ -336,6 +364,50 @@ mod tests {
         assert_eq!(
             icons::tray_ico_for("silent", true),
             icons::tray_ico_for("paused", true)
+        );
+    }
+
+    #[test]
+    fn tray_icon_quiet_uses_idle_icon() {
+        assert_eq!(
+            icons::tray_ico_for("quiet", false),
+            icons::tray_ico_for("nocampus", false)
+        );
+        assert_eq!(
+            icons::tray_ico_for("quiet", true),
+            icons::tray_ico_for("paused", true)
+        );
+        assert!(should_force_manual_login("quiet"));
+        assert!(!should_force_manual_login("online"));
+        assert!(!should_force_manual_login("silent"));
+    }
+
+    #[test]
+    fn tray_label_and_tooltip_handle_quiet() {
+        let mut st = sample_status("quiet", "免打扰（定时断网）");
+        assert_eq!(format_status_label(&st), "状态：免打扰（定时断网）");
+        assert_eq!(format_tooltip(&st), "Halcyon · 免打扰（定时断网）");
+
+        let ts = 1_700_000_000i64;
+        let expected_hm = format_local_hm(ts);
+        st.quiet_resume_unix = Some(ts);
+        assert_eq!(
+            format_status_label(&st),
+            format!("状态：免打扰（至 {expected_hm}）")
+        );
+        assert_eq!(
+            format_tooltip(&st),
+            format!("Halcyon · 免打扰（预计 {expected_hm} 复网重连）")
+        );
+
+        st.active_profile_name = "宿舍区".into();
+        assert_eq!(
+            format_status_label(&st),
+            format!("状态：免打扰（至 {expected_hm}） · 宿舍区")
+        );
+        assert_eq!(
+            format_tooltip(&st),
+            format!("Halcyon · 免打扰（预计 {expected_hm} 复网重连） · 宿舍区")
         );
     }
 

@@ -101,6 +101,36 @@ pub fn classify(cfg: &Config, res: &PortalResult) -> FailureKind {
     FailureKind::Soft
 }
 
+pub fn is_device_limit_error(res: &PortalResult) -> bool {
+    if res.ok {
+        return false;
+    }
+    let low = res.msg.to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        "在线数",
+        "终端数",
+        "设备数",
+        "同时在线",
+        "终端上限",
+        "设备上限",
+        "在线上限",
+        "达最大",
+        "已达最大",
+        "超过最大",
+        "max online",
+        "max user",
+        "max device",
+        "device limit",
+        "limit exceeded",
+        "too many",
+        "online limit",
+        "already logged in on another",
+        "ip数超限",
+        "账号已在其他",
+    ];
+    PATTERNS.iter().any(|pat| low.contains(pat))
+}
+
 pub struct DrComAdapter {
     cfg: Config,
     agent: ureq::Agent,

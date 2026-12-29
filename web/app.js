@@ -83,6 +83,13 @@
     return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
   }
 
+  function fmtHm(unix) {
+    if (!unix) return '';
+    const d = new Date(unix * 1000);
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
   function fmtDuration(sec) {
     const s = Math.max(0, Math.floor(Number(sec) || 0));
     const h = Math.floor(s / 3600);
@@ -225,6 +232,10 @@
     addingNew: false,
     profEditingIdx: -1,
     profAddingNew: false,
+    quietEditingIdx: -1,
+    quietAddingNew: false,
+    hooksAllowed: true,
+    lowBalanceAlert: null,
     lastDiscovery: null,
     updateUrl: '',
     cfgDirty: false,
@@ -511,6 +522,7 @@
             syncBoolSeg('cfgProfilesOnlyMatched');
           }
           if (state.profEditingIdx < 0 && !state.profAddingNew) renderProfilesSection();
+          if (state.quietEditingIdx < 0 && !state.quietAddingNew) renderQuietWindowsSection();
         }
         renderAllStatus();
         if (!IS_PANEL) renderSelfService();
@@ -521,6 +533,12 @@
         state.selfService = JSON.parse(e.data);
         if (IS_PANEL) renderPanelBalance();
         else renderSelfService();
+      } catch (_) {}
+    });
+    es.addEventListener('low_balance', (e) => {
+      try {
+        state.lowBalanceAlert = JSON.parse(e.data);
+        renderLowBalanceUi();
       } catch (_) {}
     });
     es.addEventListener('log', (e) => {
@@ -594,7 +612,60 @@
   function shortStateWord(st) {
     if (!st) return '启动中…';
     if (st.state === 'failed') return '登录失败';
+    if (st.state === 'quiet') return st.state_text || '免打扰（定时断网）';
     return st.state_text || '未知';
+  }
+
+  function formatLowBalanceText(alert) {
+    if (!alert || !alert.active) return '';
+    const left = Number(alert.left_money || 0).toFixed(2);
+    const thresh = Number(alert.threshold || 0).toFixed(2);
+    const who = alert.account_name ? `${alert.account_name} · ` : '';
+    return `余额偏低（${who}当前 ¥${left}，低于阈值 ¥${thresh}）`;
+  }
+
+  function renderLowBalanceUi() {
+    const alert = state.lowBalanceAlert;
+    const active = !!(alert && alert.active);
+    const text = formatLowBalanceText(alert);
+
+    if (IS_PANEL) {
+      const note = $('pNote');
+      if (note) {
+        if (active) {
+          note.textContent = text;
+          note.className = 'panel-note warn';
+          note.hidden = false;
+        } else {
+          note.textContent = '';
+          note.className = 'panel-note';
+          note.hidden = true;
+        }
+      }
+      renderPanelBalance();
+      notifyPanelResize();
+      return;
+    }
+
+    const banner = $('sLowBalanceBanner');
+    const bannerTxt = $('sLowBalanceText');
+    if (banner && bannerTxt) {
+      banner.hidden = !active;
+      bannerTxt.textContent = active ? text : '';
+    }
+
+    const ssTag = $('ssLowBalanceTag');
+    if (ssTag) {
+      ssTag.hidden = !active;
+      if (active) {
+        const thresh = Number(alert.threshold || 0).toFixed(2);
+        ssTag.textContent = `余额偏低 · 低于 ¥${thresh}`;
+        ssTag.title = text;
+      } else {
+        ssTag.textContent = '余额偏低';
+        ssTag.title = '';
+      }
+    }
   }
 
   // ==================== MINI TRAY PANEL RENDER ====================
@@ -608,6 +679,9 @@
     else if (st.state === 'online' && state.session?.session_duration_sec > 0) subParts.push(`已在线 ${fmtDuration(state.session.session_duration_sec)}`);
     else if (st.state === 'paused') subParts.push('已暂停自动守护');
     else if (st.state === 'silent') subParts.push('非校园网自动免打扰');
+    else if (st.state === 'quiet') {
+      subParts.push(st.quiet_resume_unix ? `预计 ${fmtHm(st.quiet_resume_unix)} 复网重连` : (st.quiet_reason || '定时断网免打扰中'));
+    }
     if (st.state !== 'silent' && st.active_profile_name) subParts.push(st.active_profile_name);
     $('pStateSub').textContent = subParts.join(' · ');
 
@@ -621,6 +695,9 @@
     } else if (st.state === 'silent') {
       btn.textContent = '重测';
       btn.className = 'btn ghost sm';
+    } else if (st.state === 'quiet') {
+      btn.textContent = '立即登录';
+      btn.className = 'btn primary sm';
     } else {
       btn.textContent = '登录';
       btn.className = 'btn primary sm';
@@ -642,6 +719,10 @@
     } else if (st.state === 'silent') {
       pKey.textContent = '情境';
       pVal.textContent = st.active_profile_name || '仅匹配模式 · 静默';
+      pVal.className = 'v muted';
+    } else if (st.state === 'quiet') {
+      pKey.textContent = '免打扰';
+      pVal.textContent = st.quiet_reason || (st.quiet_resume_unix ? `预计 ${fmtHm(st.quiet_resume_unix)} 复网` : '可点立即登录测试');
       pVal.className = 'v muted';
     } else if (st.state === 'nocampus' && !st.portal) {
       pKey.textContent = '门户';
@@ -681,9 +762,10 @@
     if (!configured) return;
     const ss = state.selfService;
     const val = $('pBalVal');
+    const lowActive = !!(state.lowBalanceAlert && state.lowBalanceAlert.active);
     if (ss && ss.ok && ss.info) {
       val.textContent = `¥${Number(ss.info.left_money || 0).toFixed(2)}`;
-      val.className = `v mono ${ss.info.is_stopped ? 'err' : ''}`;
+      val.className = `v mono ${ss.info.is_stopped ? 'err' : (lowActive ? 'warn' : '')}`;
     } else if (ss && ss.needs_captcha) {
       val.textContent = '需主窗口验证';
       val.className = 'v warn';
@@ -710,14 +792,15 @@
     const st = state.status;
     if (!st) return;
     $('sDot').dataset.state = st.state;
-    $('sStateText').textContent = st.state_text || '启动中';
+    const stateLabel = st.state_text || (st.state === 'quiet' ? '免打扰（定时断网）' : '启动中');
+    $('sStateText').textContent = stateLabel;
     const sideDot = $('sideDot');
     const sideTxt = $('sideStatusText');
     if (sideDot) sideDot.dataset.state = st.state;
     if (sideTxt) {
       sideTxt.textContent = st.state === 'online' && st.ip
-        ? `${st.state_text} · ${st.ip}`
-        : (st.state_text || '启动中…');
+        ? `${stateLabel} · ${st.ip}`
+        : stateLabel;
     }
 
     const subs = [];
@@ -728,6 +811,12 @@
       subs.push(st.profile_reason || (st.active_profile_name
         ? `已匹配静默情境「${st.active_profile_name}」，离开校园网自动免打扰`
         : '非校园网静默模式，已停止探活与认证'));
+    } else if (st.state === 'quiet') {
+      const resumeTxt = st.quiet_resume_unix
+        ? `预计 ${fmtHm(st.quiet_resume_unix)} 复网重连`
+        : (st.quiet_reason || '定时断网免打扰中');
+      subs.push(resumeTxt);
+      subs.push('仍可点击「立即登录」手动测试');
     } else if (st.state === 'nocampus') subs.push(st.portal ? '门户暂不可达，已静默等待' : '请先在设置中配置门户地址');
     if (st.last_check_unix) subs.push(`上次检测 ${fmtTime(st.last_check_unix)}`);
     $('sStateSub').textContent = subs.join(' · ');
@@ -745,6 +834,10 @@
     } else if (st.state === 'silent') {
       act.textContent = '重测';
       act.className = 'btn ghost';
+      rechk.hidden = true;
+    } else if (st.state === 'quiet') {
+      act.textContent = '立即登录';
+      act.className = 'btn primary';
       rechk.hidden = true;
     } else {
       act.textContent = '登录';
@@ -787,6 +880,7 @@
 
     renderStatusProfileRow();
     renderStatusTraffic();
+    renderLowBalanceUi();
   }
 
   function renderStatusProfileRow() {
@@ -962,6 +1056,7 @@
     const pkgParts = [info.package_name, info.status_text, info.stop_reason].filter(Boolean);
     $('ssPkgSub').textContent = pkgParts.join(' · ') || '—';
     $('ssStopTag').hidden = !info.is_stopped;
+    renderLowBalanceUi();
 
     const hasFlow = (info.use_flow_kb > 0) || (info.left_flow_kb > 0);
     $('ssFlowRow').hidden = !hasFlow;
@@ -1065,6 +1160,7 @@
   function renderAllStatus() {
     if (IS_PANEL) renderPanel();
     else renderStatusTab();
+    renderLowBalanceUi();
     syncCooldownTimer();
   }
 
@@ -1294,10 +1390,20 @@
     $('cfgWait').value = c.post_login_wait_sec || 45;
     $('cfgNotify').checked = !!c.notify_enabled;
     if ($('cfgProfilesOnlyMatched')) $('cfgProfilesOnlyMatched').checked = !!c.profiles_only_matched;
+    if ($('cfgQuietEnabled')) $('cfgQuietEnabled').checked = !!c.quiet_hours_enabled;
+    if ($('cfgQuietDelay')) $('cfgQuietDelay').value = c.quiet_reconnect_delay_sec ?? 5;
+    if ($('cfgLowBalanceEnabled')) $('cfgLowBalanceEnabled').checked = !!c.low_balance_enabled;
+    if ($('cfgLowBalanceThreshold')) $('cfgLowBalanceThreshold').value = c.low_balance_threshold ?? 10;
+    if ($('cfgLowBalanceCooldown')) $('cfgLowBalanceCooldown').value = c.low_balance_cooldown_hours ?? 24;
+    if ($('cfgDeviceLimitPolicy')) $('cfgDeviceLimitPolicy').value = c.device_limit_policy || 'notify';
+    if ($('cfgHookOnLogin')) $('cfgHookOnLogin').value = c.hook_on_login || '';
+    if ($('cfgHookOnOffline')) $('cfgHookOnOffline').value = c.hook_on_offline || '';
+    if ($('cfgHookTimeout')) $('cfgHookTimeout').value = c.hook_timeout_sec ?? 15;
     syncAllBoolSegs();
     syncThemeSeg();
     syncAccentDots();
     syncScaleSeg();
+    syncHooksAllowedUi();
     if (c.preset_id) {
       $('presetCurSub').textContent = `当前预设：${c.preset_id}（可随时搜索切换）`;
     } else {
@@ -1305,6 +1411,7 @@
     }
     setCfgDirty(false);
     renderProfilesSection();
+    renderQuietWindowsSection();
   }
 
   // ==================== MULTI-NETWORK PROFILES ====================
@@ -1728,6 +1835,349 @@
     }
   }
 
+  // ==================== CAMPUS SCHEDULE & SAFEGUARDS (P1.3) ====================
+  const QUIET_DAY_SHORT = ['', '一', '二', '三', '四', '五', '六', '日'];
+  const QUIET_DAY_FULL = ['', '周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+  const QUIET_TEMPLATES = [
+    { key: 'daily', label: '每日 23:30–06:30', name: '夜间定时断网', start: '23:30', end: '06:30', days: [] },
+    { key: 'sun_thu', label: '周日–周四 23:30–06:30', name: '工作日夜间断网', start: '23:30', end: '06:30', days: [1, 2, 3, 4, 7] },
+  ];
+
+  function getQuietWindows() {
+    return Array.isArray(state.config?.quiet_windows) ? state.config.quiet_windows : [];
+  }
+
+  function normalizeQuietDays(days) {
+    if (!Array.isArray(days)) return [];
+    const set = new Set();
+    for (const d of days) {
+      const n = Number(d);
+      if (Number.isInteger(n) && n >= 1 && n <= 7) set.add(n);
+    }
+    if (set.size === 0 || set.size === 7) return [];
+    return Array.from(set).sort((a, b) => a - b);
+  }
+
+  function cloneQuietWindow(w) {
+    return {
+      name: String(w?.name || ''),
+      enabled: w?.enabled !== false,
+      start: String(w?.start || '23:30'),
+      end: String(w?.end || '06:30'),
+      days: normalizeQuietDays(w?.days),
+    };
+  }
+
+  function formatQuietDays(days) {
+    const norm = normalizeQuietDays(days);
+    if (!norm.length) return '每天';
+    const key = norm.join(',');
+    if (key === '1,2,3,4,5') return '周一至周五';
+    if (key === '6,7') return '周末（周六、周日）';
+    if (key === '1,2,3,4,7') return '周日–周四';
+    if (norm.length >= 3) {
+      let contiguous = true;
+      for (let i = 1; i < norm.length; i++) {
+        if (norm[i] !== norm[i - 1] + 1) { contiguous = false; break; }
+      }
+      if (contiguous) return `${QUIET_DAY_FULL[norm[0]]}至${QUIET_DAY_FULL[norm[norm.length - 1]]}`;
+    }
+    return norm.map((d) => QUIET_DAY_FULL[d]).join('、');
+  }
+
+  function isValidHm(s) {
+    return /^([01]\d|2[0-3]):[0-5]\d$/.test(String(s || '').trim());
+  }
+
+  function buildQuietWindowEditor(initial, isNew) {
+    const w = cloneQuietWindow(initial);
+    const activeDays = new Set(w.days);
+    const chipsHtml = [1, 2, 3, 4, 5, 6, 7].map((d) => {
+      const on = activeDays.has(d);
+      return `<button type="button" class="day-chip ${on ? 'on' : ''}" data-day="${d}" aria-pressed="${on}" title="${QUIET_DAY_FULL[d]}">${QUIET_DAY_SHORT[d]}</button>`;
+    }).join('');
+    const tplRow = isNew
+      ? `<div class="qw-tpl-bar">
+          <span class="sec-meta">常用模板：</span>
+          ${QUIET_TEMPLATES.map((t) => `<button type="button" class="chip" data-qw-tpl="${esc(t.key)}">${esc(t.label)}</button>`).join('')}
+        </div>`
+      : '';
+    return `<div class="editor-body">
+      ${tplRow}
+      <div class="ed-field">
+        <label>时段名称</label>
+        <input type="text" class="inp full" data-qw="name" value="${esc(w.name)}" placeholder="例如 宿舍夜间断网">
+      </div>
+      <div class="ed-grid">
+        <div class="ed-field">
+          <label>开始时间</label>
+          <input type="time" class="inp full mono" data-qw="start" value="${esc(w.start)}">
+        </div>
+        <div class="ed-field">
+          <label>结束时间（早于开始则按跨夜）</label>
+          <input type="time" class="inp full mono" data-qw="end" value="${esc(w.end)}">
+        </div>
+      </div>
+      <div class="ed-field">
+        <label>生效星期（全不选或全选表示每天）</label>
+        <div class="day-chips" data-qw-days>${chipsHtml}</div>
+      </div>
+      <div class="ed-foot">
+        <button type="button" class="btn ghost sm" data-qw-cancel>取消</button>
+        <button type="button" class="btn primary sm" data-qw-save>${isNew ? '保存时段' : '保存更改'}</button>
+      </div>
+    </div>`;
+  }
+
+  function wireQuietWindowEditor(container, editIdx) {
+    container.querySelectorAll('.day-chip[data-day]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const next = !btn.classList.contains('on');
+        btn.classList.toggle('on', next);
+        btn.setAttribute('aria-pressed', String(next));
+      });
+    });
+
+    container.querySelectorAll('[data-qw-tpl]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const tpl = QUIET_TEMPLATES.find((t) => t.key === btn.dataset.qwTpl);
+        if (!tpl) return;
+        const nameInp = container.querySelector('[data-qw="name"]');
+        const startInp = container.querySelector('[data-qw="start"]');
+        const endInp = container.querySelector('[data-qw="end"]');
+        if (nameInp) nameInp.value = tpl.name;
+        if (startInp) startInp.value = tpl.start;
+        if (endInp) endInp.value = tpl.end;
+        const set = new Set(tpl.days);
+        container.querySelectorAll('.day-chip[data-day]').forEach((c) => {
+          const on = set.has(Number(c.dataset.day));
+          c.classList.toggle('on', on);
+          c.setAttribute('aria-pressed', String(on));
+        });
+      });
+    });
+
+    container.querySelector('[data-qw-cancel]')?.addEventListener('click', () => {
+      state.quietEditingIdx = -1;
+      state.quietAddingNew = false;
+      $('quietNewFold')?.classList.remove('open');
+      renderQuietWindowsSection();
+    });
+
+    container.querySelector('[data-qw-save]')?.addEventListener('click', async () => {
+      const name = (container.querySelector('[data-qw="name"]')?.value || '').trim();
+      const start = (container.querySelector('[data-qw="start"]')?.value || '').trim();
+      const end = (container.querySelector('[data-qw="end"]')?.value || '').trim();
+      if (!isValidHm(start) || !isValidHm(end)) {
+        toast('请填写有效的开始与结束时间（HH:MM）');
+        return;
+      }
+      if (start === end) {
+        toast('开始时间与结束时间不能相同');
+        return;
+      }
+      const picked = [];
+      container.querySelectorAll('.day-chip.on[data-day]').forEach((c) => {
+        picked.push(Number(c.dataset.day));
+      });
+      const days = normalizeQuietDays(picked);
+      const list = getQuietWindows().map(cloneQuietWindow);
+      const nextItem = {
+        name: name || '定时断网',
+        enabled: editIdx >= 0 ? list[editIdx].enabled : true,
+        start,
+        end,
+        days,
+      };
+      if (editIdx >= 0) list[editIdx] = nextItem;
+      else list.push(nextItem);
+
+      const ok = await submitQuietWindows(list, editIdx >= 0 ? '已更新断网时段' : '已新增断网时段');
+      if (ok) {
+        state.quietEditingIdx = -1;
+        state.quietAddingNew = false;
+        $('quietNewFold')?.classList.remove('open');
+        renderQuietWindowsSection();
+      }
+    });
+  }
+
+  async function submitQuietWindows(nextWindows, okMsg) {
+    try {
+      await saveConfigPatch({ quiet_windows: nextWindows });
+      renderQuietWindowsSection();
+      if (okMsg) toast(okMsg);
+      return true;
+    } catch (e) {
+      toast(e.message, 3200);
+      return false;
+    }
+  }
+
+  function openNewQuietWindowEditor(initial) {
+    state.quietEditingIdx = -1;
+    state.quietAddingNew = true;
+    renderQuietWindowsSection();
+    const card = $('quietNewCard');
+    const fold = $('quietNewFold');
+    if (card && fold) {
+      card.innerHTML = buildQuietWindowEditor(initial || {}, true);
+      wireQuietWindowEditor(card, -1);
+      fold.classList.add('open');
+      setTimeout(() => {
+        fold.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        card.querySelector('[data-qw="name"]')?.focus();
+      }, 60);
+    }
+  }
+
+  function renderQuietWindowsSection() {
+    const listEl = $('quietList');
+    if (!listEl) return;
+    const windows = getQuietWindows();
+    if (!windows.length) {
+      listEl.innerHTML = `<div class="row prof-empty-row qw-empty-row">
+        <div class="who">
+          <div class="sub">暂无断网时段 · 可一键添加常用寝室断网模板</div>
+        </div>
+        <div class="qw-tpl-bar">
+          ${QUIET_TEMPLATES.map((t) => `<button type="button" class="btn ghost xs" data-qw-quick="${esc(t.key)}">＋ ${esc(t.label)}</button>`).join('')}
+        </div>
+      </div>`;
+      listEl.querySelectorAll('[data-qw-quick]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const tpl = QUIET_TEMPLATES.find((t) => t.key === btn.dataset.qwQuick);
+          if (!tpl) return;
+          const next = getQuietWindows().map(cloneQuietWindow);
+          next.push({ name: tpl.name, enabled: true, start: tpl.start, end: tpl.end, days: [...tpl.days] });
+          submitQuietWindows(next, `已添加「${tpl.label}」`);
+        });
+      });
+      return;
+    }
+
+    listEl.innerHTML = windows.map((w, i) => {
+      const enabled = w.enabled !== false;
+      const editing = state.quietEditingIdx === i;
+      const overnight = String(w.start || '') > String(w.end || '');
+      const disTag = !enabled ? '<span class="tag xs warn">已禁用</span>' : '';
+      const ovTag = overnight ? '<span class="tag xs">跨夜</span>' : '';
+      return `<div class="row qw-row ${enabled ? '' : 'disabled'}" data-qw-idx="${i}">
+        <div class="who">
+          <div class="prof-title-line">
+            <span class="prof-name">${esc(w.name || '定时断网')}</span>
+            <span class="tag xs mono">${esc(w.start)} – ${esc(w.end)}</span>
+            ${ovTag}${disTag}
+          </div>
+          <div class="sub">${esc(formatQuietDays(w.days))}</div>
+        </div>
+        <div class="row-acts">
+          <button type="button" class="text" data-qw-toggle="${i}">${enabled ? '禁用' : '启用'}</button>
+          <button type="button" class="text" data-qw-edit="${i}">${editing ? '收起' : '编辑'}</button>
+          <button type="button" class="text danger" data-qw-del="${i}">删除</button>
+        </div>
+      </div>
+      ${editing ? `<div class="inline-ed" data-qw-ed-idx="${i}">${buildQuietWindowEditor(w, false)}</div>` : ''}`;
+    }).join('');
+
+    listEl.querySelectorAll('[data-qw-toggle]').forEach((b) => b.addEventListener('click', () => {
+      const idx = Number(b.dataset.qwToggle);
+      const next = getQuietWindows().map(cloneQuietWindow);
+      if (!next[idx]) return;
+      next[idx].enabled = !next[idx].enabled;
+      submitQuietWindows(next, next[idx].enabled ? `已启用「${next[idx].name || '定时断网'}」` : `已禁用「${next[idx].name || '定时断网'}」`);
+    }));
+    listEl.querySelectorAll('[data-qw-edit]').forEach((b) => b.addEventListener('click', () => {
+      const idx = Number(b.dataset.qwEdit);
+      state.quietEditingIdx = state.quietEditingIdx === idx ? -1 : idx;
+      state.quietAddingNew = false;
+      $('quietNewFold')?.classList.remove('open');
+      renderQuietWindowsSection();
+    }));
+    listEl.querySelectorAll('[data-qw-del]').forEach((b) => b.addEventListener('click', () => {
+      const idx = Number(b.dataset.qwDel);
+      const cur = getQuietWindows();
+      const target = cur[idx];
+      const next = cur.filter((_, i) => i !== idx).map(cloneQuietWindow);
+      state.quietEditingIdx = -1;
+      submitQuietWindows(next, target ? `已删除「${target.name || '定时断网'}」` : '已删除断网时段');
+    }));
+
+    const edWrap = listEl.querySelector('.inline-ed[data-qw-ed-idx]');
+    if (edWrap) {
+      wireQuietWindowEditor(edWrap, Number(edWrap.dataset.qwEdIdx));
+    }
+  }
+
+  function syncHooksAllowedUi() {
+    const allowed = state.hooksAllowed !== false;
+    const banner = $('hookLockedBanner');
+    if (banner) banner.hidden = allowed;
+    ['cfgHookOnLogin', 'cfgHookOnOffline', 'cfgHookTimeout', 'hookTestLoginBtn', 'hookTestOfflineBtn'].forEach((id) => {
+      const node = $(id);
+      if (node) node.disabled = !allowed;
+    });
+  }
+
+  async function runHookTest(eventType) {
+    if (state.hooksAllowed === false) {
+      toast('Windows 系统服务模式下已禁用本地脚本 Hook');
+      return;
+    }
+    const isLogin = eventType === 'login';
+    const inp = $(isLogin ? 'cfgHookOnLogin' : 'cfgHookOnOffline');
+    const btn = $(isLogin ? 'hookTestLoginBtn' : 'hookTestOfflineBtn');
+    const path = (inp?.value || '').trim();
+    if (!path) {
+      toast('请先填写脚本路径');
+      inp?.focus();
+      return;
+    }
+    const toRaw = ($('cfgHookTimeout')?.value || '').trim();
+    const toNum = toRaw === '' ? 15 : Number(toRaw);
+    const timeoutSec = Number.isFinite(toNum) ? Math.max(1, Math.min(120, Math.round(toNum))) : 15;
+
+    const box = $('hookTestResult');
+    if (btn) { btn.disabled = true; btn.textContent = '执行中…'; }
+    try {
+      const r = await api('/api/hooks/test', {
+        method: 'POST',
+        body: { event: eventType, path, timeout_sec: timeoutSec },
+      });
+      if (box) {
+        const badge = r.timed_out
+          ? '<span class="tag warn">执行超时</span>'
+          : (r.ok ? '<span class="tag ok">执行成功</span>' : '<span class="tag danger">执行失败</span>');
+        const metaParts = [`事件 ${eventType}`];
+        if (r.exit_code !== null && r.exit_code !== undefined) metaParts.push(`退出码 ${r.exit_code}`);
+        if (typeof r.duration_ms === 'number') metaParts.push(`${r.duration_ms} ms`);
+        const detail = [r.error, r.output].filter(Boolean).join('\n').trim();
+        box.hidden = false;
+        box.innerHTML = `<div class="ip-head">
+          <div class="inline-grp">${badge}<span class="sec-meta mono">${esc(metaParts.join(' · '))}</span></div>
+          <button type="button" class="text" data-action="close-hook-test">收起</button>
+        </div>${detail ? `<pre class="hook-out-pre">${esc(detail)}</pre>` : '<div class="sub">无标准输出</div>'}`;
+        box.querySelector('[data-action="close-hook-test"]')?.addEventListener('click', () => { box.hidden = true; });
+      }
+      toast(r.ok ? 'Hook 测试执行成功' : (r.timed_out ? 'Hook 执行超时' : (r.error || 'Hook 测试执行失败')), 3000);
+    } catch (e) {
+      if (box) {
+        box.hidden = false;
+        box.innerHTML = `<div class="ip-head">
+          <div class="inline-grp"><span class="tag danger">调用失败</span><span class="sec-meta">${esc(e.message)}</span></div>
+          <button type="button" class="text" data-action="close-hook-test">收起</button>
+        </div>`;
+        box.querySelector('[data-action="close-hook-test"]')?.addEventListener('click', () => { box.hidden = true; });
+      }
+      toast(e.message, 3200);
+    } finally {
+      if (btn) {
+        btn.textContent = '测试';
+        btn.disabled = state.hooksAllowed === false;
+      }
+    }
+  }
+
   function setCfgDirty(dirty) {
     state.cfgDirty = dirty;
     const btn = $('cfgSaveBtn');
@@ -2018,8 +2468,9 @@
   function bindPanelEvents() {
     $('pActionBtn').addEventListener('click', async () => {
       const online = state.status?.state === 'online';
+      const force = state.status?.state === 'quiet';
       try {
-        await api(online ? '/api/logout' : '/api/login', { method: 'POST', body: online ? {} : { force: false } });
+        await api(online ? '/api/logout' : '/api/login', { method: 'POST', body: online ? {} : { force } });
       } catch (e) { toast(e.message); }
     });
     $('pAccRow').addEventListener('click', () => togglePanelAcc());
@@ -2135,8 +2586,9 @@
 
     $('sActionBtn').addEventListener('click', async () => {
       const online = state.status?.state === 'online';
+      const force = state.status?.state === 'quiet';
       try {
-        await api(online ? '/api/logout' : '/api/login', { method: 'POST', body: online ? {} : { force: false } });
+        await api(online ? '/api/logout' : '/api/login', { method: 'POST', body: online ? {} : { force } });
       } catch (e) { toast(e.message); }
     });
     $('sRecheckBtn').addEventListener('click', async () => {
@@ -2230,6 +2682,7 @@
       }
     });
     $('sPortalRow').addEventListener('click', () => switchTab('settings', 'network'));
+    $('sLowBalanceBtn')?.addEventListener('click', () => switchTab('selfservice'));
 
     $('ssRefreshBtn').addEventListener('click', () => refreshSelfService());
     $('ssGoSettingsBtn').addEventListener('click', () => {
@@ -2305,12 +2758,29 @@
     ['cfgHost', 'cfgScheme', 'cfgPort', 'cfgProtocol', 'cfgHttpMethod', 'cfgPrefix',
       'cfgInsecureTls', 'cfgSelfUrl', 'cfgLoginMethod', 'cfgTerminalType', 'cfgJsVersion',
       'cfgSendIpm', 'cfgAcIp', 'cfgAcName', 'cfgUserIp', 'cfgUserMac',
-      'cfgInterval', 'cfgRetry', 'cfgWait'].forEach((id) => {
-      $(id).addEventListener('change', () => setCfgDirty(true));
-      if ($(id).tagName === 'INPUT' && $(id).type !== 'checkbox') {
-        $(id).addEventListener('input', () => setCfgDirty(true));
+      'cfgInterval', 'cfgRetry', 'cfgWait',
+      'cfgQuietEnabled', 'cfgQuietDelay',
+      'cfgLowBalanceEnabled', 'cfgLowBalanceThreshold', 'cfgLowBalanceCooldown',
+      'cfgDeviceLimitPolicy',
+      'cfgHookOnLogin', 'cfgHookOnOffline', 'cfgHookTimeout'].forEach((id) => {
+      const node = $(id);
+      if (!node) return;
+      node.addEventListener('change', () => setCfgDirty(true));
+      if (node.tagName === 'INPUT' && node.type !== 'checkbox') {
+        node.addEventListener('input', () => setCfgDirty(true));
       }
     });
+
+    $('quietAddBtn')?.addEventListener('click', () => {
+      if (state.quietAddingNew) {
+        state.quietAddingNew = false;
+        $('quietNewFold')?.classList.remove('open');
+        return;
+      }
+      openNewQuietWindowEditor(null);
+    });
+    $('hookTestLoginBtn')?.addEventListener('click', () => runHookTest('login'));
+    $('hookTestOfflineBtn')?.addEventListener('click', () => runHookTest('offline'));
 
     // Multi-network profiles instant-apply controls
     $('cfgProfilesOnlyMatched')?.addEventListener('change', async () => {
@@ -2364,6 +2834,30 @@
       const btn = $('cfgSaveBtn');
       btn.disabled = true;
       try {
+        const quietDelayRaw = ($('cfgQuietDelay')?.value ?? '').trim();
+        const quietDelayNum = quietDelayRaw === '' ? 5 : Number(quietDelayRaw);
+        const quietReconnectDelaySec = Number.isFinite(quietDelayNum)
+          ? Math.max(0, Math.min(300, Math.round(quietDelayNum)))
+          : 5;
+
+        const lbThreshRaw = ($('cfgLowBalanceThreshold')?.value ?? '').trim();
+        const lbThreshNum = lbThreshRaw === '' ? 10 : Number(lbThreshRaw);
+        const lowBalanceThreshold = Number.isFinite(lbThreshNum)
+          ? Math.max(0, Math.min(10000, lbThreshNum))
+          : 10;
+
+        const lbCoolRaw = ($('cfgLowBalanceCooldown')?.value ?? '').trim();
+        const lbCoolNum = lbCoolRaw === '' ? 24 : Number(lbCoolRaw);
+        const lowBalanceCooldownHours = Number.isFinite(lbCoolNum)
+          ? Math.max(1, Math.min(720, Math.round(lbCoolNum)))
+          : 24;
+
+        const hookToRaw = ($('cfgHookTimeout')?.value ?? '').trim();
+        const hookToNum = hookToRaw === '' ? 15 : Number(hookToRaw);
+        const hookTimeoutSec = Number.isFinite(hookToNum)
+          ? Math.max(1, Math.min(120, Math.round(hookToNum)))
+          : 15;
+
         const patch = {
           portal_host: $('cfgHost').value.trim(),
           portal_scheme: $('cfgScheme').value,
@@ -2385,7 +2879,18 @@
           login_retry_count: Number($('cfgRetry').value) || 3,
           post_login_wait_sec: Number($('cfgWait').value) || 45,
           notify_enabled: $('cfgNotify').checked,
+          quiet_hours_enabled: !!$('cfgQuietEnabled')?.checked,
+          quiet_reconnect_delay_sec: quietReconnectDelaySec,
+          low_balance_enabled: !!$('cfgLowBalanceEnabled')?.checked,
+          low_balance_threshold: lowBalanceThreshold,
+          low_balance_cooldown_hours: lowBalanceCooldownHours,
+          device_limit_policy: $('cfgDeviceLimitPolicy')?.value || 'notify',
         };
+        if (state.hooksAllowed !== false) {
+          patch.hook_on_login = ($('cfgHookOnLogin')?.value || '').trim();
+          patch.hook_on_offline = ($('cfgHookOnOffline')?.value || '').trim();
+          patch.hook_timeout_sec = hookTimeoutSec;
+        }
         const res = await api('/api/config', { method: 'POST', body: patch });
         state.config = res.config;
         fillConfigForm();
@@ -2662,6 +3167,8 @@
       state.autostart = !!b.autostart;
       state.service = b.service || state.service;
       state.selfService = b.self_service || null;
+      state.hooksAllowed = b.hooks_allowed !== false;
+      state.lowBalanceAlert = b.low_balance_alert || null;
       state.legacyDirs = b.legacy_dirs || [];
       state.logs = b.logs || [];
 
@@ -2679,6 +3186,7 @@
 
       if (IS_PANEL) {
         renderPanel();
+        renderLowBalanceUi();
       } else {
         $('wModeBadge').hidden = state.mode !== 'service';
         if (b.presets_count) $('presetCountMeta').textContent = `${b.presets_count} 条预设`;
@@ -2688,6 +3196,7 @@
         renderAccountsTab();
         fillConfigForm();
         renderSystemSettings();
+        renderLowBalanceUi();
         if (state.mode === 'service') {
           postHost('autostart-query');
         }
