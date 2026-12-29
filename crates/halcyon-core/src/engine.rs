@@ -115,6 +115,7 @@ enum Command {
 
 struct Shared {
     cfg: Config,
+    cfg_gen: u64,
     effective_cfg: Config,
     active_profile_id: String,
     active_profile_name: String,
@@ -187,6 +188,7 @@ impl LoginEngine {
             resolver,
             shared: Mutex::new(Shared {
                 cfg,
+                cfg_gen: 0,
                 effective_cfg,
                 active_profile_id: String::new(),
                 active_profile_name: String::new(),
@@ -272,10 +274,19 @@ impl LoginEngine {
     pub fn reload(&self, mut cfg: Config) {
         cfg.normalize();
         let snap = self.resolver.snapshot();
-        let eff = match evaluate_profiles(&cfg, &snap) {
-            ProfileDecision::Active { effective_cfg, .. } => effective_cfg,
-            ProfileDecision::Default { effective_cfg } => effective_cfg,
-            ProfileDecision::Silent { .. } => cfg.clone(),
+        // (profile id, name, silent, reason) mirrored into the shared status immediately so that
+        // API guards never observe a stale non-silent flag between reload and the next cycle.
+        let (eff, prof_id, prof_name, silent, reason) = match evaluate_profiles(&cfg, &snap) {
+            ProfileDecision::Active { effective_cfg, profile_id, profile_name, .. } => {
+                let r = format!("已匹配情境「{profile_name}」");
+                (effective_cfg, profile_id, profile_name, false, r)
+            }
+            ProfileDecision::Default { effective_cfg } => {
+                (effective_cfg, String::new(), String::new(), false, String::new())
+            }
+            ProfileDecision::Silent { profile_id, profile_name, reason } => {
+                (silent_effective_cfg(&cfg), profile_id, profile_name, true, reason)
+            }
         };
         self.store.set_carriers(eff.carriers.clone());
         let next_target = (
@@ -284,17 +295,33 @@ impl LoginEngine {
             eff.wlan_user_ip.clone(),
             eff.wlan_user_mac.clone(),
         );
-        self.resolver.update(
-            next_target.0.clone(),
-            next_target.1,
-            next_target.2.clone(),
-            next_target.3.clone(),
-        );
         {
             let mut g = self.shared.lock().unwrap();
+            let same_profile = !silent && !g.profile_silent && g.active_profile_id == prof_id;
             g.cfg = cfg;
+            g.cfg_gen = g.cfg_gen.wrapping_add(1);
             g.effective_cfg = eff;
-            g.resolver_target = next_target;
+            g.active_profile_id = prof_id;
+            g.active_profile_name = prof_name;
+            g.profile_silent = silent;
+            g.profile_reason = reason;
+            if !same_profile {
+                // Identity changed: force the next cycle to treat it as a fresh profile switch.
+                g.preferred_account.clear();
+                g.last_profile_key = None;
+            }
+            if silent && g.state != EngineState::Paused && g.state != EngineState::Silent {
+                g.state = EngineState::Silent;
+                g.current_name.clear();
+                g.current_full.clear();
+                g.current_ip.clear();
+                g.last_attempts.clear();
+            }
+            g.resolver_target = next_target.clone();
+            // `update` only touches an in-memory cache (no IO, never takes the engine lock), so
+            // it is safe — and race-free — to call inside the same critical section.
+            self.resolver
+                .update(next_target.0, next_target.1, next_target.2, next_target.3);
             g.cooldown_until = None;
         }
         self.emit_status();
@@ -392,6 +419,8 @@ impl LoginEngine {
         self.resolver.reset();
         {
             let mut g = self.shared.lock().unwrap();
+            // Abort any in-flight login retry loop: it was started against the previous network.
+            g.cycle_cancel.store(true, Ordering::SeqCst);
             while g.bg_cmds.len() >= 4 {
                 g.bg_cmds.pop_front();
             }
@@ -557,27 +586,32 @@ impl LoginEngine {
     }
 
     pub fn logout_and_pause_sync(&self) {
+        let silent = self.silent_now();
         let cfg = self.effective_config();
         let status_port = self.shared.lock().unwrap().status_port;
         {
             let mut g = self.shared.lock().unwrap();
             g.pause_requested = true;
         }
-        let mut ip = self.shared.lock().unwrap().current_ip.clone();
-        let mut mac = String::new();
-        if let Ok((rip, rmac)) = self.resolver.resolve() {
-            ip = rip;
-            mac = rmac;
-        }
-        if !cfg.portal_host.is_empty() {
-            let adapter = create_adapter(&cfg, Some(default_portal_agent(cfg.insecure_tls)), status_port);
-            match adapter.logout(&ip, &mac) {
-                Ok(r) if r.ok => self.log.ok(format!("已手动下线（ip={ip}），暂停自动守护。")),
-                Ok(r) => self.log.warn(format!("注销返回非成功（msg={}），已暂停自动守护。", r.msg)),
-                Err(e) => self.log.warn(format!("注销请求异常（仍将暂停自动守护）：{e}")),
-            }
+        if silent.is_some() {
+            self.log.info("当前网络已设为非校园网静默，未向门户发送注销请求，仅暂停自动守护。");
         } else {
-            self.log.info("门户地址未配置，已直接进入手动下线暂停状态。");
+            let mut ip = self.shared.lock().unwrap().current_ip.clone();
+            let mut mac = String::new();
+            if let Ok((rip, rmac)) = self.resolver.resolve() {
+                ip = rip;
+                mac = rmac;
+            }
+            if !cfg.portal_host.is_empty() {
+                let adapter = create_adapter(&cfg, Some(default_portal_agent(cfg.insecure_tls)), status_port);
+                match adapter.logout(&ip, &mac) {
+                    Ok(r) if r.ok => self.log.ok(format!("已手动下线（ip={ip}），暂停自动守护。")),
+                    Ok(r) => self.log.warn(format!("注销返回非成功（msg={}），已暂停自动守护。", r.msg)),
+                    Err(e) => self.log.warn(format!("注销请求异常（仍将暂停自动守护）：{e}")),
+                }
+            } else {
+                self.log.info("门户地址未配置，已直接进入手动下线暂停状态。");
+            }
         }
         {
             let mut g = self.shared.lock().unwrap();
@@ -598,6 +632,21 @@ impl LoginEngine {
     }
 
     pub fn run_diag(&self) -> DiagResult {
+        if self.silent_now().is_some() {
+            let (accts, _) = self.store.load();
+            {
+                self.shared.lock().unwrap().loaded_accounts = accts.len();
+            }
+            self.log.info("当前网络已设为非校园网静默，诊断已跳过外网探测与门户连接。");
+            self.emit_status();
+            return DiagResult {
+                probe_results: Vec::new(),
+                portal_ok: false,
+                self_check: vec!["当前处于非校园网静默状态，已跳过外网探测与门户连接检查。".to_string()],
+                accounts: accts.len(),
+                online: false,
+            };
+        }
         let cfg = self.effective_config();
         let status_port = self.shared.lock().unwrap().status_port;
         let prober = Prober::new(cfg.probe_urls.clone(), cfg.portal_host.clone(), Some(self.probe_agent.clone()));
@@ -658,24 +707,29 @@ impl LoginEngine {
         }
     }
 
-    fn sync_resolver_if_needed(&self, eff: &Config) {
+    /// Keeps `resolver_target` and the resolver itself in lock-step. Must be called with the
+    /// `shared` lock held (`NetAddrResolver::update` is a pure in-memory update).
+    fn sync_resolver_locked(&self, g: &mut Shared, eff: &Config) {
         let next = (
             eff.portal_host.clone(),
             eff.portal_port,
             eff.wlan_user_ip.clone(),
             eff.wlan_user_mac.clone(),
         );
-        let need_update = {
-            let mut g = self.shared.lock().unwrap();
-            if g.resolver_target != next {
-                g.resolver_target = next.clone();
-                true
-            } else {
-                false
-            }
-        };
-        if need_update {
+        if g.resolver_target != next {
+            g.resolver_target = next.clone();
             self.resolver.update(next.0, next.1, next.2, next.3);
+        }
+    }
+
+    /// Re-evaluates the profiles against the *current* network. Returns the silent reason when
+    /// the machine is on a network configured as silent (no credentials/requests may be sent).
+    pub fn silent_now(&self) -> Option<String> {
+        let base = self.config();
+        let snap = self.resolver.snapshot();
+        match evaluate_profiles(&base, &snap) {
+            ProfileDecision::Silent { reason, .. } => Some(reason),
+            _ => None,
         }
     }
 
@@ -691,7 +745,10 @@ impl LoginEngine {
             }
         }
 
-        let base_cfg = self.config();
+        let (base_cfg, cycle_gen) = {
+            let g = self.shared.lock().unwrap();
+            (g.cfg.clone(), g.cfg_gen)
+        };
         let snap = self.resolver.snapshot();
         let decision = evaluate_profiles(&base_cfg, &snap);
 
@@ -703,6 +760,10 @@ impl LoginEngine {
             } => {
                 let changed = {
                     let mut g = self.shared.lock().unwrap();
+                    if g.cfg_gen != cycle_gen {
+                        // Config was reloaded mid-cycle; the reload already re-evaluated and queued a re-check.
+                        return;
+                    }
                     let c = g.state != EngineState::Silent
                         || g.active_profile_id != profile_id
                         || g.active_profile_name != profile_name
@@ -713,7 +774,8 @@ impl LoginEngine {
                     g.profile_silent = true;
                     g.profile_reason = reason.clone();
                     g.preferred_account.clear();
-                    g.effective_cfg = base_cfg.clone();
+                    // Never keep the base portal / self-service address while silent.
+                    g.effective_cfg = silent_effective_cfg(&base_cfg);
                     g.last_profile_key = None;
                     g.manual_account_override = false;
                     g.pending_preferred = false;
@@ -722,6 +784,7 @@ impl LoginEngine {
                     if c {
                         g.current_name.clear();
                         g.current_full.clear();
+                        g.current_ip.clear();
                         g.last_attempts.clear();
                         g.cooldown_until = None;
                     }
@@ -745,6 +808,9 @@ impl LoginEngine {
             } => {
                 let (profile_changed, carriers_changed) = {
                     let mut g = self.shared.lock().unwrap();
+                    if g.cfg_gen != cycle_gen {
+                        return;
+                    }
                     let new_key = Some(profile_id.clone());
                     let p_changed = g.last_profile_key != new_key || g.profile_silent;
                     let pref_changed = g.preferred_account != preferred_account;
@@ -764,12 +830,12 @@ impl LoginEngine {
                         g.cooldown_until = None;
                     }
                     g.last_check_unix = Some(now_unix_secs());
+                    self.sync_resolver_locked(&mut g, &effective_cfg);
                     (p_changed, c_changed)
                 };
                 if carriers_changed {
                     self.store.set_carriers(effective_cfg.carriers.clone());
                 }
-                self.sync_resolver_if_needed(&effective_cfg);
                 if profile_changed {
                     self.log.info(format!(
                         "已匹配网络情境「{profile_name}」（门户={}）。",
@@ -781,6 +847,9 @@ impl LoginEngine {
             ProfileDecision::Default { effective_cfg } => {
                 let (profile_changed, carriers_changed) = {
                     let mut g = self.shared.lock().unwrap();
+                    if g.cfg_gen != cycle_gen {
+                        return;
+                    }
                     let p_changed = g.last_profile_key.is_some() || g.profile_silent;
                     let c_changed = g.effective_cfg.carriers != effective_cfg.carriers;
                     g.active_profile_id.clear();
@@ -796,12 +865,12 @@ impl LoginEngine {
                         g.cooldown_until = None;
                     }
                     g.last_check_unix = Some(now_unix_secs());
+                    self.sync_resolver_locked(&mut g, &effective_cfg);
                     (p_changed, c_changed)
                 };
                 if carriers_changed {
                     self.store.set_carriers(effective_cfg.carriers.clone());
                 }
-                self.sync_resolver_if_needed(&effective_cfg);
                 if profile_changed {
                     self.log.info("未命中自定义情境，已恢复使用默认配置。");
                 }
@@ -975,6 +1044,21 @@ impl LoginEngine {
     }
 
     fn switch_account_with_token(&self, index: usize, expected_full: Option<&str>, tok: &AtomicBool) {
+        if self.silent_now().is_some() {
+            let msg = "当前网络已设为非校园网静默，未发送认证请求".to_string();
+            self.log.warn(format!("切换账号已拒绝：{msg}。"));
+            let need_reeval = {
+                let mut g = self.shared.lock().unwrap();
+                g.last_attempts = vec![AttemptRecord { name: String::new(), full: String::new(), reason: msg }];
+                g.last_check_unix = Some(now_unix_secs());
+                !g.profile_silent || g.state != EngineState::Silent
+            };
+            self.emit_status();
+            if need_reeval {
+                self.trigger_profile_reeval();
+            }
+            return;
+        }
         let cfg = self.effective_config();
         if cfg.portal_host.is_empty() {
             self.set_not_on_campus(true);
@@ -1477,6 +1561,13 @@ fn build_status(g: &Shared) -> EngineStatus {
         profile_silent: g.profile_silent,
         profile_reason: g.profile_reason.clone(),
     }
+}
+
+fn silent_effective_cfg(base: &Config) -> Config {
+    let mut c = base.clone();
+    c.portal_host.clear();
+    c.self_service_url.clear();
+    c
 }
 
 fn find_preferred_account_idx(accts: &[Account], pref: &str) -> Option<usize> {

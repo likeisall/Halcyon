@@ -1458,3 +1458,163 @@ fn diag_bundle_redacts_profile_secrets_and_uses_effective_portal() {
         assert!(!json.contains(forbidden), "leaked {forbidden} in {json}");
     }
 }
+
+
+#[test]
+fn engine_silent_blocks_switch_logout_diag_and_reload_leaves_silent() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = hits.clone();
+    let srv = MockHttp::start(move |_, _, _| {
+        hits_bg.fetch_add(1, Ordering::SeqCst);
+        http_ok(r#"{"result":1,"msg":"ok"}"#)
+    });
+    let dir = temp_dir("eng_silent_guard");
+    let store = Arc::new(AccountStore::new(dir.join("accounts.txt"), Arc::new(PlaintextProtector), None));
+    store
+        .save_accounts(&[Account {
+            line_no: 1,
+            name: "主号".into(),
+            id: "20230001".into(),
+            carrier: "校园网".into(),
+            full: "20230001".into(),
+            password: "p1".into(),
+            preserved_ciphertext: None,
+        }])
+        .unwrap();
+
+    let mut cfg = Config::default();
+    cfg.portal_host = "127.0.0.1".into();
+    cfg.portal_port = srv.port;
+    cfg.self_service_url = format!("http://127.0.0.1:{}/selfservice", srv.port);
+    cfg.probe_urls = vec![format!("http://127.0.0.1:{}/probe", srv.port)];
+    cfg.profiles = vec![NetworkProfile {
+        id: "home-silent".into(),
+        name: "Home".into(),
+        enabled: true,
+        silent: true,
+        matcher: ProfileMatch { ssids: vec!["Home-5G".into()], ..Default::default() },
+        preferred_account: String::new(),
+        overrides: PortalOverrides::default(),
+    }];
+    let net = Arc::new(MockNetInfo::new(vec!["Home-5G"], vec!["192.168.1.1"], vec![], vec![]));
+    let resolver = Arc::new(NetAddrResolver::new("127.0.0.1".into(), srv.port, "10.1.2.3".into(), String::new(), net));
+    let eng = LoginEngine::new(cfg.clone(), store, resolver, Arc::new(Logger::new(None)), Arc::new(NoopNotifier));
+    eng.set_tuning(Duration::from_millis(10), Duration::from_millis(10), srv.port);
+
+    eng.cycle_once(false);
+    let st = eng.status();
+    assert_eq!(st.state, "silent");
+    assert!(st.ip.is_empty());
+    assert!(st.portal.is_empty(), "silent status must not expose the base portal: {}", st.portal);
+    let eff = eng.effective_config();
+    assert!(eff.portal_host.is_empty() && eff.self_service_url.is_empty());
+    assert_eq!(eng.config().portal_host, "127.0.0.1", "base config must stay untouched");
+
+    // H1: none of these may touch the network while silent.
+    eng.switch_account_sync(0, Some("20230001"));
+    let st = eng.status();
+    assert_eq!(st.state, "silent");
+    assert!(st.last_attempts.iter().any(|a| a.reason.contains("静默")));
+    let d = eng.run_diag();
+    assert!(!d.portal_ok && !d.online && d.probe_results.is_empty());
+    assert!(d.self_check.iter().any(|s| s.contains("静默")));
+    eng.logout_and_pause_sync();
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "silent mode must send 0 HTTP requests");
+    assert!(eng.status().paused);
+
+    // M3-ish: clearing the profiles via reload leaves Silent immediately and restores the portal.
+    let mut cleared = cfg.clone();
+    cleared.profiles.clear();
+    eng.reload(cleared);
+    let st = eng.status();
+    assert!(!st.profile_silent);
+    assert!(st.active_profile_id.is_empty());
+    assert_eq!(eng.effective_config().portal_host, "127.0.0.1");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn diag_bundle_redacts_profile_id_name_case_variants_and_preset_hosts() {
+    let preset = presets::all()
+        .into_iter()
+        .find(|p| !p.portal_host.is_empty())
+        .expect("a preset with portal_host");
+    let mut cfg = Config::default();
+    cfg.portal_host = "10.22.33.44".into();
+    cfg.profiles = vec![
+        NetworkProfile {
+            id: "silent-tust-wifi".into(),
+            name: "宿舍楼栋乙".into(),
+            enabled: true,
+            silent: true,
+            matcher: ProfileMatch {
+                ssids: vec!["TUST-WiFi".into()],
+                adapters: vec!["MyOddAdapter".into()],
+                ..Default::default()
+            },
+            preferred_account: String::new(),
+            overrides: PortalOverrides::default(),
+        },
+        NetworkProfile {
+            id: "preset-net".into(),
+            name: "CustomCampusName".into(),
+            enabled: true,
+            silent: false,
+            matcher: ProfileMatch { gateways: vec!["10.5.5.1".into()], ..Default::default() },
+            preferred_account: String::new(),
+            overrides: PortalOverrides {
+                preset_id: Some(preset.id.clone()),
+                self_service_url: Some("http://ss.secret-campus.example/selfservice".into()),
+                ..Default::default()
+            },
+        },
+    ];
+    let store = Arc::new(AccountStore::new(temp_dir("diag_ci").join("a.txt"), Arc::new(PlaintextProtector), None));
+    let eng = LoginEngine::new(
+        cfg.clone(),
+        store,
+        Arc::new(NetAddrResolver::new("".into(), 0, "".into(), "".into(), Arc::new(DefaultNetInfo))),
+        Arc::new(Logger::new(None)),
+        Arc::new(NoopNotifier),
+    );
+    let mut st = eng.status();
+    st.active_profile_id = "silent-tust-wifi".into();
+    st.active_profile_name = "宿舍楼栋乙".into();
+    st.profile_reason = "命中 tust-WIFI 情境「宿舍楼栋乙」 customcampusname".into();
+    let logs = vec![
+        format!("ssid=TUST-WiFi / tust-wifi / TUST-WIFI host={} adapter=myoddadapter", preset.portal_host),
+        "已匹配网络情境「宿舍楼栋乙」 id=silent-tust-wifi name=CUSTOMCAMPUSNAME url=http://ss.secret-campus.example/selfservice"
+            .to_string(),
+    ];
+    let bundle = build_bundle(
+        "3.0.2",
+        "user",
+        &cfg,
+        &[],
+        st,
+        DiagResult {
+            probe_results: vec![],
+            portal_ok: false,
+            self_check: vec!["adapter MYODDADAPTER".into()],
+            accounts: 0,
+            online: false,
+        },
+        None,
+        &logs,
+    );
+    assert_eq!(bundle.status.active_profile_id, "***");
+    assert_eq!(bundle.status.active_profile_name, "***");
+    let json = serde_json::to_string(&bundle).unwrap().to_lowercase();
+    for forbidden in [
+        "tust-wifi",
+        "silent-tust-wifi",
+        "宿舍楼栋乙",
+        "customcampusname",
+        "myoddadapter",
+        "ss.secret-campus.example",
+        preset.portal_host.to_lowercase().as_str(),
+        "10.5.5.1",
+    ] {
+        assert!(!json.contains(forbidden), "leaked {forbidden} in {json}");
+    }
+}

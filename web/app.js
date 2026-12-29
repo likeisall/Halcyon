@@ -368,16 +368,50 @@
       if (cidr && !seenSub.has(cidr)) { seenSub.add(cidr); subnets.push(cidr); }
     }
     const name = ssids[0] || (gateways[0] ? `网络 ${gateways[0]}` : (subnets[0] ? `网段 ${subnets[0]}` : (adapters[0] || '')));
-    const useAdapters = (!ssids.length && !gateways.length && !subnets.length && adapters.length) ? [adapters[0]] : [];
+    // Matching is AND across groups, so prefilling every dimension makes the rule too strict
+    // (a different AP / VLAN / building gateway would no longer match). Prefill only the single
+    // most stable dimension: SSID > gateway > /24 subnet > adapter.
+    const picked = { ssids: [], gateways: [], subnets: [], adapters: [] };
+    const extras = [];
+    let usedKey = '';
+    if (ssids.length) { picked.ssids = [ssids[0]]; usedKey = 'ssids'; }
+    else if (gateways.length) { picked.gateways = [gateways[0]]; usedKey = 'gateways'; }
+    else if (subnets.length) { picked.subnets = [subnets[0]]; usedKey = 'subnets'; }
+    else if (adapters.length) { picked.adapters = [adapters[0]]; usedKey = 'adapters'; }
+    const labels = { ssids: 'SSID', gateways: '网关', subnets: '网段', adapters: '网卡' };
+    const all = { ssids, gateways, subnets, adapters };
+    for (const k of Object.keys(all)) {
+      if (k === usedKey) continue;
+      if (all[k].length) extras.push(`${labels[k]} ${all[k].slice(0, 2).join(' / ')}`);
+    }
+    const hint = usedKey
+      ? `已仅填入最稳定的「${labels[usedKey]}」（多条件同时满足才命中，换 AP/楼栋可能失配）。${extras.length ? `其余可按需手动追加：${extras.join('；')}` : ''}`
+      : '';
     return {
       id: '',
       name,
       enabled: true,
       silent: false,
-      matcher: { ssids, gateways, subnets, adapters: useAdapters },
+      matcher: picked,
       preferred_account: '',
       overrides: {},
+      hint,
     };
+  }
+
+  function isSilentNow() {
+    const st = state.status;
+    return !!(st && (st.state === 'silent' || st.profile_silent));
+  }
+
+  const SILENT_TOAST = '当前网络处于非校园网静默状态，已跳过请求';
+
+  function showProfilePrefillHint(container, hint) {
+    if (!container) return;
+    container.querySelectorAll('[data-pf-hint]').forEach((n) => n.remove());
+    if (!hint) return;
+    const head = container.querySelector('.prof-ed-subhead');
+    if (head) head.insertAdjacentHTML('afterend', `<div class="sub" data-pf-hint style="margin:2px 0 8px;opacity:.75">${esc(hint)}</div>`);
   }
 
   let readySent = false;
@@ -441,6 +475,7 @@
       try {
         state.status = JSON.parse(e.data);
         renderAllStatus();
+        if (!IS_PANEL && state.activeTab === 'selfservice') renderSelfService();
         if (!IS_PANEL && state.profEditingIdx < 0 && !state.profAddingNew) renderProfilesSection();
       } catch (_) {}
     });
@@ -538,6 +573,7 @@
     if (IS_PANEL) {
       renderSwitchListInto($('pAccList'), async (idx, full) => {
         togglePanelAcc(false);
+        if (isSilentNow()) { toast(SILENT_TOAST); return; }
         try {
           await api('/api/switch', { method: 'POST', body: { index: idx, expected_full: full } });
         } catch (e) { toast(e.message); }
@@ -546,6 +582,7 @@
     } else {
       renderSwitchListInto($('sAccList'), async (idx, full) => {
         toggleStatusAcc(false);
+        if (isSilentNow()) { toast(SILENT_TOAST); return; }
         try {
           await api('/api/switch', { method: 'POST', body: { index: idx, expected_full: full } });
           toast('已发起切换账号');
@@ -848,6 +885,18 @@
     const infoWrap = $('ssInfoWrap');
     const devSec = $('ssDevicesSection');
 
+    if (isSilentNow()) {
+      $('ssRefreshBtn').hidden = true;
+      emptyRow.hidden = false;
+      $('ssEmptyTitle').textContent = '当前处于非校园网静默状态';
+      $('ssEmptySub').textContent = '为避免向非校园网发送账号凭据，已暂停自助服务查询；回到校园网后会自动恢复';
+      $('ssGoSettingsBtn').hidden = true;
+      capBox.hidden = true;
+      infoWrap.hidden = true;
+      if (devSec) devSec.hidden = true;
+      return;
+    }
+
     if (!configured) {
       emptyRow.hidden = false;
       $('ssEmptyTitle').textContent = '未配置自助服务地址';
@@ -958,6 +1007,11 @@
 
   async function refreshSelfService(captcha) {
     if (state.ssLoading) return;
+    if (isSilentNow()) {
+      toast(SILENT_TOAST);
+      if (!IS_PANEL) renderSelfService();
+      return;
+    }
     state.ssLoading = true;
     const btn = $('ssRefreshBtn');
     const pIcon = $('pBalRow')?.querySelector('.spin-target');
@@ -1090,6 +1144,7 @@
     list.querySelectorAll('[data-acc-use]').forEach((b) => b.addEventListener('click', async () => {
       const idx = Number(b.dataset.accUse);
       const a = state.accounts[idx];
+      if (isSilentNow()) { toast(SILENT_TOAST); return; }
       try {
         await api('/api/switch', { method: 'POST', body: { index: idx, expected_full: a?.full } });
         toast(`已切换至 ${a?.name || idx}`);
@@ -1442,12 +1497,14 @@
           toast('暂未检测到当前网络的 SSID、网关或网段');
           return;
         }
-        container.querySelector('[data-pf="ssids"]').value = pf.matcher.ssids.join(', ');
-        container.querySelector('[data-pf="gateways"]').value = pf.matcher.gateways.join(', ');
-        container.querySelector('[data-pf="subnets"]').value = pf.matcher.subnets.join(', ');
-        if (pf.matcher.adapters.length) {
-          container.querySelector('[data-pf="adapters"]').value = pf.matcher.adapters.join(', ');
+        // Only the single most stable dimension is filled; the others are left as the user typed them.
+        for (const key of ['ssids', 'gateways', 'subnets', 'adapters']) {
+          if (pf.matcher[key].length) {
+            const inp = container.querySelector(`[data-pf="${key}"]`);
+            if (inp) inp.value = pf.matcher[key].join(', ');
+          }
         }
+        showProfilePrefillHint(container, pf.hint);
         const nameInp = container.querySelector('[data-pf="name"]');
         if (nameInp && !nameInp.value.trim() && pf.name) nameInp.value = pf.name;
         toast('已填入当前网络特征');
@@ -1561,6 +1618,7 @@
     if (card && fold) {
       card.innerHTML = buildProfileEditor(initial, true);
       wireProfileEditor(card, -1, initial);
+      showProfilePrefillHint(card, prefill?.hint || '');
       fold.classList.add('open');
       setTimeout(() => {
         fold.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -1942,7 +2000,7 @@
     if (tab === 'logs') renderLogsTab();
     if (tab === 'selfservice') {
       renderSelfService();
-      if (state.config?.self_service_url && !state.selfService && !state.ssLoading) {
+      if (state.config?.self_service_url && !isSilentNow() && !state.selfService && !state.ssLoading) {
         refreshSelfService();
       }
     }
@@ -2061,7 +2119,7 @@
       const btn = $('wRefreshBtn');
       btn.classList.add('spin');
       try {
-        if (state.activeTab === 'selfservice' && state.config?.self_service_url) {
+        if (state.activeTab === 'selfservice' && state.config?.self_service_url && !isSilentNow()) {
           await refreshSelfService();
         } else {
           const [st] = await Promise.all([

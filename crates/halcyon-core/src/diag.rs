@@ -115,7 +115,31 @@ pub fn build_bundle(
     if !cfg.wlan_ac_name.is_empty() {
         secrets.push(cfg.wlan_ac_name.clone());
     }
+    push_url_and_host(&mut secrets, &cfg.self_service_url);
     for p in &cfg.profiles {
+        // Profile ids are slugs of the SSID/name (e.g. `silent-tust-wifi`), names and adapter
+        // names are user-chosen: all of them can leak the network identity.
+        for s in [p.id.trim(), p.name.trim()] {
+            if s.chars().count() >= 2 {
+                secrets.push(s.to_string());
+            }
+        }
+        for s in &p.matcher.adapters {
+            if s.trim().chars().count() >= 2 {
+                secrets.push(s.trim().to_string());
+            }
+        }
+        if let Some(ref u) = p.overrides.self_service_url {
+            push_url_and_host(&mut secrets, u);
+        }
+        // Hosts/AC values that arrive via `preset_id` (not spelled out in the overrides).
+        let merged = p.overrides.apply_to(cfg);
+        for s in [&merged.portal_host, &merged.wlan_ac_ip, &merged.wlan_ac_name] {
+            if !s.trim().is_empty() {
+                secrets.push(s.trim().to_string());
+            }
+        }
+        push_url_and_host(&mut secrets, &merged.self_service_url);
         for s in &p.matcher.ssids {
             if !s.trim().is_empty() {
                 secrets.push(s.trim().to_string());
@@ -195,7 +219,7 @@ pub fn build_bundle(
         let mut out = redact_query_params(&sanitize_secrets(s));
         for sec in &secrets {
             if !sec.is_empty() {
-                out = out.replace(sec.as_str(), "***");
+                out = replace_ci(&out, sec.as_str(), "***");
             }
         }
         out
@@ -206,8 +230,12 @@ pub fn build_bundle(
     status.account_text = redact(&status.account_text);
     status.ip = mask_ip(&status.ip);
     status.portal = mask_authority(&status.portal);
-    status.active_profile_name = redact(&status.active_profile_name);
-    status.profile_reason = redact(&status.profile_reason);
+    if !status.active_profile_id.is_empty() {
+        status.active_profile_id = "***".to_string();
+    }
+    if !status.active_profile_name.is_empty() {
+        status.active_profile_name = "***".to_string();
+    }    status.profile_reason = redact(&status.profile_reason);
     for att in &mut status.last_attempts {
         att.name = redact(&att.name);
         att.full = "***".to_string();
@@ -300,6 +328,48 @@ pub fn build_bundle(
         discovery,
         logs,
     }
+}
+
+fn push_url_and_host(secrets: &mut Vec<String>, raw: &str) {
+    let t = raw.trim();
+    if t.is_empty() {
+        return;
+    }
+    secrets.push(t.to_string());
+    if let Ok(u) = url::Url::parse(t) {
+        if let Some(h) = u.host_str() {
+            if !h.is_empty() {
+                secrets.push(h.to_string());
+            }
+        }
+    }
+}
+
+/// Case-insensitive (ASCII folding) substring replacement that never panics on UTF-8 boundaries.
+fn replace_ci(hay: &str, needle: &str, rep: &str) -> String {
+    let nb = needle.as_bytes();
+    let hb = hay.as_bytes();
+    if nb.is_empty() || nb.len() > hb.len() {
+        return hay.to_string();
+    }
+    let mut out = String::with_capacity(hay.len());
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i + nb.len() <= hb.len() {
+        if hay.is_char_boundary(i)
+            && hay.is_char_boundary(i + nb.len())
+            && hb[i..i + nb.len()].eq_ignore_ascii_case(nb)
+        {
+            out.push_str(&hay[last..i]);
+            out.push_str(rep);
+            i += nb.len();
+            last = i;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&hay[last..]);
+    out
 }
 
 fn mask_ip(ip: &str) -> String {

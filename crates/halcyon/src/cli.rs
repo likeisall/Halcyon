@@ -823,7 +823,17 @@ fn load_config_for_profiles(data_dir: &Path) -> Result<(Config, Option<IpcClient
         return Ok((cfg, Some(client)));
     }
     let cfg_path = data_dir.join("config.json");
-    let (cfg, _) = Config::load_read_only(&cfg_path);
+    let (cfg, err) = Config::load_read_only(&cfg_path);
+    if let Some(e) = err {
+        // A missing file yields `(default, None)`; any error here means the file exists but is
+        // unreadable/corrupt. Never fall back to defaults, or a later `cfg.save()` would
+        // silently overwrite the user's original configuration.
+        if cfg_path.is_file() {
+            return Err(format!(
+                "读取 config.json 失败（{e}），为避免覆盖原配置已中止；请修复或备份该文件后重试。"
+            ));
+        }
+    }
     Ok((cfg, None))
 }
 

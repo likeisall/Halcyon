@@ -688,9 +688,8 @@ impl AppState {
         let eff = self.engine.effective_config();
         self.self_service.update_base_url(&eff.self_service_url);
         self.engine.refresh_accounts();
-        if !cfg.profiles.is_empty() || cfg.profiles_only_matched {
-            self.engine.trigger_profile_reeval();
-        }
+        // Unconditional: clearing the last profile / only_matched flag must also leave Silent at once.
+        self.engine.trigger_profile_reeval();
         self.bus.publish_json("config", &cfg);
         let (views, warn) = self.store.load_views();
         self.bus.publish_json(
@@ -712,6 +711,18 @@ impl AppState {
         self.engine.stop();
         self.shutdown.trigger();
     }
+}
+
+/// Rejects requests that would send credentials/requests to the portal while the machine is on a
+/// network configured as silent (re-evaluated live so a stale status flag cannot leak anything).
+fn silent_guard(s: &AppState) -> Option<HttpResponse> {
+    if s.engine.status().profile_silent || s.engine.silent_now().is_some() {
+        return Some(HttpResponse::err_json(
+            400,
+            "当前网络处于非校园网静默状态，已跳过请求",
+        ));
+    }
+    None
 }
 
 struct ApiHandler {
@@ -794,6 +805,9 @@ impl RequestHandler for ApiHandler {
             }
 
             ("POST", "/api/switch") => {
+                if let Some(resp) = silent_guard(s) {
+                    return resp;
+                }
                 #[derive(Deserialize, Default)]
                 struct Body {
                     index: Option<usize>,
@@ -831,7 +845,7 @@ impl RequestHandler for ApiHandler {
             }
 
             ("GET", "/api/accounts") => {
-                let cfg = s.engine.config();
+                let cfg = s.engine.effective_config();
                 let (accounts, warning) = s.store.load_views();
                 HttpResponse::ok_json(&json!({
                     "accounts": accounts,
@@ -857,7 +871,7 @@ impl RequestHandler for ApiHandler {
                     return HttpResponse::err_json(400, &e);
                 }
                 s.engine.refresh_accounts();
-                let cfg = s.engine.config();
+                let cfg = s.engine.effective_config();
                 let (accounts, warning) = s.store.load_views();
                 let payload = json!({
                     "ok": true,
@@ -1021,6 +1035,9 @@ impl RequestHandler for ApiHandler {
             }
 
             ("GET", "/api/selfservice") => {
+                if let Some(resp) = silent_guard(s) {
+                    return resp;
+                }
                 let eff = s.engine.effective_config();
                 s.self_service.update_base_url(&eff.self_service_url);
                 let cached = s.last_self_service.lock().unwrap().clone();
@@ -1031,6 +1048,9 @@ impl RequestHandler for ApiHandler {
             }
 
             ("POST", "/api/selfservice") => {
+                if let Some(resp) = silent_guard(s) {
+                    return resp;
+                }
                 #[derive(Deserialize, Default)]
                 struct Body {
                     account_index: Option<usize>,
@@ -1060,6 +1080,9 @@ impl RequestHandler for ApiHandler {
             }
 
             ("POST", "/api/selfservice/captcha") => {
+                if let Some(resp) = silent_guard(s) {
+                    return resp;
+                }
                 #[derive(Deserialize, Default)]
                 struct Body {
                     account_index: Option<usize>,
@@ -1083,6 +1106,9 @@ impl RequestHandler for ApiHandler {
             }
 
             ("POST", "/api/selfservice/kick") => {
+                if let Some(resp) = silent_guard(s) {
+                    return resp;
+                }
                 #[derive(Deserialize, Default)]
                 struct Body {
                     #[serde(default)]

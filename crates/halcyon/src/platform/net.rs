@@ -15,7 +15,7 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
 use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
 use windows_sys::Win32::System::LibraryLoader::{
-    GetProcAddress, LoadLibraryExW, LoadLibraryW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
 
 use super::security::to_wide;
@@ -328,14 +328,12 @@ fn read_connected_wifi_ssids() -> Vec<String> {
     let dll_name = to_wide("wlanapi.dll");
 
     unsafe {
-        let mut hmod = LoadLibraryExW(
+        // System32 only: no fallback to the default DLL search path (DLL hijacking surface).
+        let hmod = LoadLibraryExW(
             dll_name.as_ptr(),
             ptr::null_mut(),
             LOAD_LIBRARY_SEARCH_SYSTEM32,
         );
-        if hmod.is_null() {
-            hmod = LoadLibraryW(dll_name.as_ptr());
-        }
         if hmod.is_null() {
             return out;
         }
