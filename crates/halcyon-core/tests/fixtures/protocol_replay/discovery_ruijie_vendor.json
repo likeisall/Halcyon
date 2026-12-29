@@ -1,0 +1,163 @@
+{
+  "schema": 1,
+  "id": "discovery_ruijie_vendor",
+  "kind": "discovery",
+  "description": "Ruijie (锐捷) ePortal detection (unsupported_vendor=ruijie + warning note); Dr.COM's /eportal/index.jsp without wlanuserip= must NOT be flagged.",
+  "cases": [
+    {
+      "id": "captive_interface_do",
+      "description": "302 -> /eportal/InterFace.do",
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/generate_204",
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "{{BASE_URL}}/eportal/InterFace.do?method=login&wlanuserip=192.0.2.45&nasip=198.51.100.1"
+            }
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "discover",
+          "expect": {
+            "unsupported_vendor": "ruijie",
+            "portal_found": false,
+            "portal_host": "127.0.0.1",
+            "wlan_user_ip": "192.0.2.45",
+            "notes~": [
+              "锐捷",
+              "暂未内置锐捷登录协议"
+            ]
+          },
+          "expect_requests": [
+            {
+              "method": "GET",
+              "path": "/eportal/portal/page/loadConfig",
+              "none": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "captive_index_jsp_with_wlanuserip",
+      "description": "302 -> /eportal/index.jsp?wlanuserip=.. is the Ruijie shape",
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/generate_204",
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "{{BASE_URL}}/eportal/index.jsp?wlanuserip=192.0.2.45&wlanacname=ac-test-01"
+            }
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "discover",
+          "expect": {
+            "unsupported_vendor": "ruijie",
+            "portal_found": false,
+            "wlan_ac_name": "ac-test-01",
+            "notes~": "锐捷"
+          }
+        }
+      ]
+    },
+    {
+      "id": "root_form_interface_do",
+      "description": "manual hint whose login page posts to InterFace.do?method=login",
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/generate_204",
+          "response": {
+            "status": 204
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html"
+            },
+            "body_text": "<html><form method=\"post\" action=\"/eportal/InterFace.do?method=login\"></form></html>"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "discover",
+          "args": {
+            "portal_hint": "{{HOST}}:{{PORT}}"
+          },
+          "expect": {
+            "unsupported_vendor": "ruijie",
+            "portal_found": false,
+            "portal_host": "127.0.0.1",
+            "notes~": "锐捷"
+          },
+          "expect_requests": [
+            {
+              "method": "GET",
+              "path": "/eportal/portal/page/loadConfig",
+              "none": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "drcom_index_jsp_is_not_ruijie",
+      "description": "/eportal/index.jsp WITHOUT wlanuserip= stays a Dr.COM candidate",
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/generate_204",
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "{{BASE_URL}}/eportal/index.jsp?foo=1"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/eportal/portal/page/loadConfig",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/javascript; charset=utf-8"
+            },
+            "body_text": "{\"login_method\":1,\"en_md5\":0,\"account_prefix\":1,\"program_index\":\"p\",\"page_index\":\"g\"}"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "discover",
+          "expect": {
+            "unsupported_vendor": "",
+            "portal_found": true,
+            "protocol": "eportal",
+            "portal_port": "{{PORT}}"
+          },
+          "expect_requests": [
+            {
+              "method": "GET",
+              "path": "/eportal/portal/page/loadConfig",
+              "count": 1
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,165 @@
+{
+  "schema": 1,
+  "id": "probe_204_online_baseline",
+  "kind": "probe",
+  "description": "Healthy online signals: HTTP 204, plain HTTP 200, Microsoft connecttest content match, multi-URL fallback and error reasons.",
+  "cases": [
+    {
+      "id": "online_signals",
+      "description": "204 / 200 / connecttest / fallback ordering / HTTP errors / refused connection",
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/generate_204",
+          "response": {
+            "status": 204
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/ok",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/plain"
+            },
+            "body_text": "hello world"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/ncsi/connecttest.txt",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/plain"
+            },
+            "body_text": "Microsoft Connect Test"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/hijacked/connecttest.txt",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/plain"
+            },
+            "body_text": "welcome to the campus network"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/down",
+          "response": {
+            "status": 500,
+            "body_text": "boom"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "check",
+          "args": {
+            "url": "{{BASE_URL}}/generate_204"
+          },
+          "expect": {
+            "online": true,
+            "reason~": "HTTP 204"
+          }
+        },
+        {
+          "op": "check",
+          "args": {
+            "url": "{{BASE_URL}}/ok"
+          },
+          "expect": {
+            "online": true,
+            "reason": "HTTP 200（正常响应）"
+          }
+        },
+        {
+          "op": "check",
+          "args": {
+            "url": "{{BASE_URL}}/ncsi/connecttest.txt"
+          },
+          "expect": {
+            "online": true,
+            "reason~": "Microsoft Connect Test"
+          }
+        },
+        {
+          "op": "check",
+          "args": {
+            "url": "{{BASE_URL}}/hijacked/connecttest.txt"
+          },
+          "expect": {
+            "online": false,
+            "reason~": "connecttest 内容不匹配"
+          }
+        },
+        {
+          "op": "check",
+          "args": {
+            "url": "{{BASE_URL}}/down"
+          },
+          "expect": {
+            "online": false,
+            "reason": "HTTP 500"
+          }
+        },
+        {
+          "op": "check",
+          "note": "port 1 refuses connections",
+          "args": {
+            "url": "http://127.0.0.1:1/"
+          },
+          "expect": {
+            "online": false,
+            "reason^": "请求异常"
+          }
+        },
+        {
+          "op": "check_all",
+          "note": "falls through to second URL",
+          "args": {
+            "urls": [
+              "{{BASE_URL}}/down",
+              "{{BASE_URL}}/generate_204"
+            ]
+          },
+          "expect": {
+            "online": true,
+            "reason~": "204"
+          },
+          "expect_requests": [
+            {
+              "method": "GET",
+              "path": "/down",
+              "count": 1
+            },
+            {
+              "method": "GET",
+              "path": "/generate_204",
+              "count": 1
+            }
+          ]
+        },
+        {
+          "op": "check_all",
+          "note": "last failure reason wins",
+          "args": {
+            "urls": [
+              "{{BASE_URL}}/down",
+              "{{BASE_URL}}/missing"
+            ]
+          },
+          "expect": {
+            "online": false,
+            "reason": "HTTP 404"
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,149 @@
+{
+  "schema": 1,
+  "id": "probe_normal_html_no_false_positive",
+  "kind": "probe",
+  "description": "Ordinary 200 pages must not be reported as hijacked: plain homepage, GBK news page, benign JS reading window.location, JSON, empty body; real HTTP errors still report offline.",
+  "cases": [
+    {
+      "id": "benign_pages_stay_online",
+      "description": "no hijack markers, no location assignment",
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/home",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=utf-8"
+            },
+            "body_text": "<!doctype html><html><head><title>Example Domain</title></head><body><h1>Example Domain</h1><p>This domain is for use in illustrative examples in documents. Our location: anywhere.</p></body></html>"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/news-gbk",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=gbk"
+            },
+            "body_base64": "PGh0bWw+PGhlYWQ+PHRpdGxlPr3xyNXQws7FPC90aXRsZT48L2hlYWQ+PGJvZHk+PGgxPtCj1LDQws7FPC9oMT48cD7NvMrpud2xvtbcv6q3xcqxvOS199X7oaM8L3A+PC9ib2R5PjwvaHRtbD4=",
+            "body_note": "GBK: <html><head><title>今日新闻</title></head><body><h1>校园新闻</h1><p>图书馆本周开放时间调整。</p></body></html>"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/benign-js",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html"
+            },
+            "body_text": "<html><script>if (window.location.protocol == \"http:\") { console.log(\"plain http\"); } var h = document.location.hostname;</script></html>"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/json",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/json"
+            },
+            "body_text": "{\"status\":\"ok\"}"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/empty",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html"
+            },
+            "body_text": ""
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/unavailable",
+          "response": {
+            "status": 503,
+            "body_text": "maintenance"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "check",
+          "args": {
+            "url": "{{BASE_URL}}/home"
+          },
+          "expect": {
+            "online": true,
+            "reason": "HTTP 200（正常响应）",
+            "redirect_url": ""
+          }
+        },
+        {
+          "op": "check",
+          "args": {
+            "url": "{{BASE_URL}}/news-gbk"
+          },
+          "expect": {
+            "online": true,
+            "reason": "HTTP 200（正常响应）"
+          }
+        },
+        {
+          "op": "check",
+          "note": "window.location.protocol == / document.location.hostname are reads, not redirects",
+          "args": {
+            "url": "{{BASE_URL}}/benign-js"
+          },
+          "expect": {
+            "online": true
+          }
+        },
+        {
+          "op": "check",
+          "args": {
+            "url": "{{BASE_URL}}/json"
+          },
+          "expect": {
+            "online": true
+          }
+        },
+        {
+          "op": "check",
+          "args": {
+            "url": "{{BASE_URL}}/empty"
+          },
+          "expect": {
+            "online": true
+          }
+        },
+        {
+          "op": "check",
+          "args": {
+            "url": "{{BASE_URL}}/missing"
+          },
+          "expect": {
+            "online": false,
+            "reason": "HTTP 404"
+          }
+        },
+        {
+          "op": "check",
+          "args": {
+            "url": "{{BASE_URL}}/unavailable"
+          },
+          "expect": {
+            "online": false,
+            "reason": "HTTP 503"
+          }
+        }
+      ]
+    }
+  ]
+}

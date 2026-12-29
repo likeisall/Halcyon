@@ -1,0 +1,541 @@
+{
+  "schema": 1,
+  "id": "portal_eportal_failures",
+  "kind": "portal",
+  "description": "eportal failure classification: JSONP ret_code (1/4 Hard, 2 AlreadyOnline, 3 Soft beating hard patterns), hard_fail_patterns, 302 redirect Base64(GBK) failure messages (余额不足/密码错误 -> Hard), and short plain ASCII error words (fail/error/Fail/Auth) not mis-decoded as Base64.",
+  "cases": [
+    {
+      "id": "jsonp_failure_taxonomy",
+      "description": "sequential JSONP responses classified by ret_code first, then hard_fail_patterns",
+      "strict": true,
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/eportal/portal/login",
+          "times": 1,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/javascript; charset=utf-8"
+            },
+            "body_text": "jsonpReturn({\"result\":0,\"msg\":\"账号或密码错误\",\"ret_code\":1});"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/eportal/portal/login",
+          "times": 1,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/javascript; charset=utf-8"
+            },
+            "body_text": "jsonpReturn({\"result\":\"0\",\"msg\":\"余额不足，请先缴费\",\"ret_code\":\"\"});"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/eportal/portal/login",
+          "times": 1,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/javascript; charset=utf-8"
+            },
+            "body_text": "jsonpReturn({\"result\":0,\"msg\":\"IP: 192.0.2.45 已经在线了\",\"ret_code\":2});"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/eportal/portal/login",
+          "times": 1,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/javascript; charset=utf-8"
+            },
+            "body_text": "jsonpReturn({\"result\":0,\"msg\":\"密码错误\",\"ret_code\":3});"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/eportal/portal/login",
+          "times": 1,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/javascript; charset=utf-8"
+            },
+            "body_text": "jsonpReturn({\"result\":0,\"msg\":\"AC999\",\"ret_code\":\"4\"});"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/eportal/portal/login",
+          "times": 1,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/javascript; charset=utf-8"
+            },
+            "body_text": "jsonpReturn({\"result\":0,\"msg\":\"网络繁忙，请稍后再试\",\"ret_code\":\"\"});"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/eportal/portal/login",
+          "times": 1,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/javascript; charset=utf-8"
+            },
+            "body_text": "jsonpReturn({\"result\":\"fail\"});"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/eportal/portal/login",
+          "times": 1,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/javascript; charset=utf-8"
+            },
+            "body_text": "jsonpReturn({\"result\":\"OK\",\"msg\":\"ok\"});"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/eportal/portal/login",
+          "times": 1,
+          "response": {
+            "status": 500,
+            "body_text": "Internal Server Error"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/eportal/portal/login",
+          "times": 1,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html"
+            },
+            "body_text": "<html><body>Error</body></html>"
+          }
+        }
+      ],
+      "config": {
+        "protocol": "eportal",
+        "account_prefix": "",
+        "login_method": 1,
+        "terminal_type": 1,
+        "wlan_ac_ip": "198.51.100.1",
+        "wlan_ac_name": "ac-test-01",
+        "js_version": "4.1.3"
+      },
+      "steps": [
+        {
+          "op": "login",
+          "note": "ret_code=1 => Hard",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": false,
+            "ret_code": "1",
+            "failure_kind": "Hard",
+            "msg~": "密码错误"
+          }
+        },
+        {
+          "op": "login",
+          "note": "hard_fail_pattern without ret_code",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": false,
+            "ret_code": "",
+            "failure_kind": "Hard",
+            "msg~": "余额不足"
+          }
+        },
+        {
+          "op": "login",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": false,
+            "ret_code": "2",
+            "failure_kind": "AlreadyOnline"
+          }
+        },
+        {
+          "op": "login",
+          "note": "ret_code=3 overrides hard pattern",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": false,
+            "ret_code": "3",
+            "failure_kind": "Soft",
+            "msg~": "密码错误"
+          }
+        },
+        {
+          "op": "login",
+          "note": "string ret_code \"4\"",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": false,
+            "ret_code": "4",
+            "failure_kind": "Hard",
+            "msg": "AC999"
+          }
+        },
+        {
+          "op": "login",
+          "note": "unknown failure => Soft",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": false,
+            "failure_kind": "Soft",
+            "msg~": "网络繁忙"
+          }
+        },
+        {
+          "op": "login",
+          "note": "result=\"fail\" without msg",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": false,
+            "ret_code": "",
+            "msg": "",
+            "failure_kind": "Soft"
+          }
+        },
+        {
+          "op": "login",
+          "note": "result=\"OK\" (case-insensitive) => success",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": true,
+            "msg": "ok"
+          }
+        },
+        {
+          "op": "login",
+          "note": "HTTP 500",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "error": "门户返回 HTTP 500"
+          }
+        },
+        {
+          "op": "login",
+          "note": "HTML error page",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "error~": "响应不是 JSONP/JSON"
+          }
+        }
+      ]
+    },
+    {
+      "id": "eportal_302_base64_gbk_and_short_ascii",
+      "description": "eportal 302 redirects: Base64(GBK) ErrorMsg decoded to Hard chinese text; short ASCII words (fail/error/Fail/Auth) stay plain",
+      "strict": true,
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/eportal/portal/login",
+          "times": 1,
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "{{BASE_URL}}/2.htm?ErrorMsg=0%2BC27rK71%2BM%3D"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/eportal/portal/login",
+          "times": 1,
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "{{BASE_URL}}/2.htm?ErrorMsg=1cu6xbvyw9zC67TtzvM%3D&RetCode=1"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/eportal/portal/login",
+          "times": 1,
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "{{BASE_URL}}/2.htm?ErrorMsg=fail"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/eportal/portal/login",
+          "times": 1,
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "{{BASE_URL}}/2.htm?ErrorMsg=error"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/eportal/portal/login",
+          "times": 1,
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "{{BASE_URL}}/2.htm?ErrorMsg=Fail"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/eportal/portal/login",
+          "times": 1,
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "{{BASE_URL}}/2.htm?ErrorMsg=Auth"
+            }
+          }
+        }
+      ],
+      "config": {
+        "protocol": "eportal",
+        "account_prefix": "",
+        "login_method": 1,
+        "terminal_type": 1,
+        "wlan_ac_ip": "198.51.100.1",
+        "wlan_ac_name": "ac-test-01",
+        "js_version": "4.1.3"
+      },
+      "steps": [
+        {
+          "op": "login",
+          "note": "Base64(GBK) 余额不足 without RetCode -> Hard",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": false,
+            "msg": "余额不足",
+            "ret_code": "",
+            "failure_kind": "Hard"
+          }
+        },
+        {
+          "op": "login",
+          "note": "Base64(GBK) 账号或密码错误 + RetCode=1",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": false,
+            "msg": "账号或密码错误",
+            "ret_code": "1",
+            "failure_kind": "Hard"
+          }
+        },
+        {
+          "op": "login",
+          "note": "4-char lowercase ASCII must NOT be Base64-decoded",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": false,
+            "msg": "fail",
+            "failure_kind": "Soft"
+          }
+        },
+        {
+          "op": "login",
+          "note": "5-char ASCII stays plain",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": false,
+            "msg": "error",
+            "failure_kind": "Soft"
+          }
+        },
+        {
+          "op": "login",
+          "note": "mixed-case 4-char ASCII whose decode is invalid UTF-8 stays plain",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": false,
+            "msg": "Fail",
+            "failure_kind": "Soft"
+          }
+        },
+        {
+          "op": "login",
+          "note": "mixed-case 4-char ASCII whose decode has control char stays plain",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": false,
+            "msg": "Auth",
+            "failure_kind": "Soft"
+          }
+        }
+      ]
+    },
+    {
+      "id": "custom_hard_fail_patterns",
+      "description": "hard_fail_patterns is configurable: custom pattern marks Hard, replaced defaults become Soft",
+      "strict": true,
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/eportal/portal/login",
+          "times": 1,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/javascript; charset=utf-8"
+            },
+            "body_text": "jsonpReturn({\"result\":0,\"msg\":\"校内策略封禁\"});"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/eportal/portal/login",
+          "times": 1,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/javascript; charset=utf-8"
+            },
+            "body_text": "jsonpReturn({\"result\":0,\"msg\":\"余额不足\"});"
+          }
+        }
+      ],
+      "config": {
+        "protocol": "eportal",
+        "account_prefix": "",
+        "login_method": 1,
+        "terminal_type": 1,
+        "wlan_ac_ip": "198.51.100.1",
+        "wlan_ac_name": "ac-test-01",
+        "js_version": "4.1.3",
+        "hard_fail_patterns": [
+          "校内策略封禁"
+        ]
+      },
+      "steps": [
+        {
+          "op": "login",
+          "note": "custom pattern hit",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": false,
+            "failure_kind": "Hard"
+          }
+        },
+        {
+          "op": "login",
+          "note": "default pattern replaced => Soft",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": false,
+            "failure_kind": "Soft"
+          }
+        }
+      ]
+    }
+  ]
+}

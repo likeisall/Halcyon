@@ -1,0 +1,731 @@
+{
+  "schema": 1,
+  "id": "portal_acsetting_post_gbk_html",
+  "kind": "portal",
+  "description": "acsetting POST form login (CQNU style) answered with native GBK HTML: request shape (query + form + dashed lowercase MAC + Referer), HTML success heuristics, and regression ensuring explicit failure markers (Msg=/msga=) win over success heuristics and UID='' placeholders.",
+  "cases": [
+    {
+      "id": "post_request_shape_and_html_success",
+      "description": "POST /eportal/?c=ACSetting&a=Login with query params, urlencoded form and http://{{HOST}}/ Referer",
+      "strict": true,
+      "routes": [
+        {
+          "method": "POST",
+          "path": "/eportal/",
+          "query_contains": [
+            "c=ACSetting&a=Login"
+          ],
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=gbk"
+            },
+            "body_base64": "PGh0bWw+PGJvZHk+xPrS0b6ts8m5prXHwrw8L2JvZHk+PC9odG1sPg==",
+            "body_note": "GBK: <html><body>您已经成功登录</body></html>"
+          }
+        }
+      ],
+      "config": {
+        "protocol": "acsetting",
+        "http_method": "post",
+        "send_ipm": true,
+        "account_prefix": ",0,",
+        "wlan_ac_ip": "198.51.100.1",
+        "wlan_ac_name": "ac-test-01",
+        "terminal_type": 1,
+        "login_method": 1
+      },
+      "steps": [
+        {
+          "op": "login",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": true,
+            "msg~": "HTML 页确认"
+          },
+          "expect_requests": [
+            {
+              "method": "POST",
+              "path": "/eportal/",
+              "count": 1,
+              "query": {
+                "c": "ACSetting",
+                "a": "Login",
+                "protocol": "http:",
+                "hostname": "127.0.0.1",
+                "iTermType": "1",
+                "wlanuserip": "192.0.2.45",
+                "wlanacip": "198.51.100.1",
+                "wlanacname": "ac-test-01",
+                "mac": "00-00-5e-00-53-01",
+                "enAdvert": "0",
+                "queryACIP": "0",
+                "loginMethod": "1"
+              },
+              "form": {
+                "DDDDD": ",0,20260001",
+                "upass": "demo-pass-123",
+                "R1": "0",
+                "R2": "0",
+                "R3": "0",
+                "R6": "0",
+                "para": "00",
+                "0MKKey": "123456",
+                "cmd": "",
+                "Login": "",
+                "v6ip": "",
+                "ipm": "c000022d"
+              },
+              "form_keys_absent": [
+                "c",
+                "a",
+                "callback",
+                "wlanuserip"
+              ],
+              "headers": {
+                "referer": "http://127.0.0.1/",
+                "content-type": "application/x-www-form-urlencoded"
+              }
+            },
+            {
+              "method": "GET",
+              "path": "/eportal/",
+              "none": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "failure_markers_beat_success_heuristics",
+      "description": "GBK HTML bodies: Msg=/msga= codes are evaluated before 登录成功 / 注销页 / UID heuristics",
+      "strict": true,
+      "routes": [
+        {
+          "method": "POST",
+          "path": "/eportal/",
+          "query_contains": [
+            "c=ACSetting&a=Login"
+          ],
+          "times": 1,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=gbk"
+            },
+            "body_base64": "PGh0bWw+PGhlYWQ+PHRpdGxlPrXHwryzybmmPC90aXRsZT48L2hlYWQ+PGJvZHk+PHNjcmlwdD5Nc2c9MDE7bXNnYT0n1cu6xbvyw9zC67TtzvMnO1VJRD0nJzs8L3NjcmlwdD48L2JvZHk+PC9odG1sPg==",
+            "body_note": "GBK: <html><head><title>登录成功</title></head><body><script>Msg=01;msga='账号或密码错误';UID='';</script></body></html>"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/eportal/",
+          "query_contains": [
+            "c=ACSetting&a=Login"
+          ],
+          "times": 1,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=gbk"
+            },
+            "body_base64": "PGh0bWw+PGJvZHk+xPrS0b6ts8m5prXHwrw8c2NyaXB0Pk1zZz0wMjttc2dhPScnOzwvc2NyaXB0PjwvYm9keT48L2h0bWw+",
+            "body_note": "GBK: <html><body>您已经成功登录<script>Msg=02;msga='';</script></body></html>"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/eportal/",
+          "query_contains": [
+            "c=ACSetting&a=Login"
+          ],
+          "times": 1,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=gbk"
+            },
+            "body_base64": "PGh0bWw+PGJvZHk+PHNjcmlwdD5Nc2c9MDQ7bXNnYT0nJzs8L3NjcmlwdD48L2JvZHk+PC9odG1sPg==",
+            "body_note": "GBK: <html><body><script>Msg=04;msga='';</script></body></html>"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/eportal/",
+          "query_contains": [
+            "c=ACSetting&a=Login"
+          ],
+          "times": 1,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=gbk"
+            },
+            "body_base64": "PGh0bWw+PGJvZHk+PHNjcmlwdD5Nc2c9MDU7bXNnYT0nJzs8L3NjcmlwdD48L2JvZHk+PC9odG1sPg==",
+            "body_note": "GBK: <html><body><script>Msg=05;msga='';</script></body></html>"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/eportal/",
+          "query_contains": [
+            "c=ACSetting&a=Login"
+          ],
+          "times": 1,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=gbk"
+            },
+            "body_base64": "PGh0bWw+PGJvZHk+PHNjcmlwdD5Nc2c9MDM7bXNnYT0nJzs8L3NjcmlwdD48L2JvZHk+PC9odG1sPg==",
+            "body_note": "GBK: <html><body><script>Msg=03;msga='';</script></body></html>"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/eportal/",
+          "query_contains": [
+            "c=ACSetting&a=Login"
+          ],
+          "times": 1,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=gbk"
+            },
+            "body_base64": "PGh0bWw+PGhlYWQ+PHRpdGxlPteiz/rSszwvdGl0bGU+PC9oZWFkPjxib2R5PjxzY3JpcHQ+TXNnPTAxOzwvc2NyaXB0PjwvYm9keT48L2h0bWw+",
+            "body_note": "GBK: <html><head><title>注销页</title></head><body><script>Msg=01;</script></body></html>"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/eportal/",
+          "query_contains": [
+            "c=ACSetting&a=Login"
+          ],
+          "times": 1,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=gbk"
+            },
+            "body_base64": "PGh0bWw+PGJvZHk+PHNjcmlwdD5Nc2c9MTQ7bXNnYT0nJzs8L3NjcmlwdD48L2JvZHk+PC9odG1sPg==",
+            "body_note": "GBK: <html><body><script>Msg=14;msga='';</script></body></html>"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/eportal/",
+          "query_contains": [
+            "c=ACSetting&a=Login"
+          ],
+          "times": 1,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=gbk"
+            },
+            "body_base64": "PGh0bWw+PGhlYWQ+PHRpdGxlPkRyQ09NIFdlYiBMb2dpbjwvdGl0bGU+PC9oZWFkPjxib2R5PjxzY3JpcHQ+VUlEPScyMDI2MDAwMSc7PC9zY3JpcHQ+PC9ib2R5PjwvaHRtbD4=",
+            "body_note": "GBK: <html><head><title>DrCOM Web Login</title></head><body><script>UID='20260001';</script></body></html>"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/eportal/",
+          "query_contains": [
+            "c=ACSetting&a=Login"
+          ],
+          "times": 1,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=gbk"
+            },
+            "body_base64": "PGh0bWw+PGhlYWQ+PHRpdGxlPkRyQ09NIFdlYiBMb2dpbjwvdGl0bGU+PC9oZWFkPjxib2R5PjxzY3JpcHQ+VUlEPScnOzwvc2NyaXB0PjwvYm9keT48L2h0bWw+",
+            "body_note": "GBK: <html><head><title>DrCOM Web Login</title></head><body><script>UID='';</script></body></html>"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/eportal/",
+          "query_contains": [
+            "c=ACSetting&a=Login"
+          ],
+          "times": 1,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/javascript"
+            },
+            "body_text": "dr1003({\"result\":1,\"msg\":\"ok\"})"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/eportal/",
+          "query_contains": [
+            "c=ACSetting&a=Login"
+          ],
+          "times": 1,
+          "response": {
+            "status": 403,
+            "headers": {
+              "Content-Type": "text/html; charset=gbk"
+            },
+            "body_base64": "PGh0bWw+PGJvZHk+vfvWubfDzso8L2JvZHk+PC9odG1sPg==",
+            "body_note": "GBK: <html><body>禁止访问</body></html>"
+          }
+        }
+      ],
+      "config": {
+        "protocol": "acsetting",
+        "http_method": "post",
+        "send_ipm": true,
+        "account_prefix": ",0,",
+        "wlan_ac_ip": "198.51.100.1",
+        "wlan_ac_name": "ac-test-01",
+        "terminal_type": 1,
+        "login_method": 1
+      },
+      "steps": [
+        {
+          "op": "login",
+          "note": "page contains 登录成功 *and* Msg=01; failure wins",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": false,
+            "msg": "账号或密码错误",
+            "ret_code": "1",
+            "failure_kind": "Hard"
+          }
+        },
+        {
+          "op": "login",
+          "note": "Msg=02 while page says 您已经成功登录",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": false,
+            "msg": "该账号正在使用中",
+            "ret_code": "2",
+            "failure_kind": "AlreadyOnline"
+          }
+        },
+        {
+          "op": "login",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": false,
+            "msg": "本账号费用超支或时长流量保险",
+            "ret_code": "4",
+            "failure_kind": "Hard"
+          }
+        },
+        {
+          "op": "login",
+          "note": "Msg=05 normalises to hard ret_code 1",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": false,
+            "msg": "本账号暂停使用",
+            "ret_code": "1",
+            "failure_kind": "Hard"
+          }
+        },
+        {
+          "op": "login",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": false,
+            "msg": "此账号只能在指定地址使用",
+            "ret_code": "03",
+            "failure_kind": "Soft"
+          }
+        },
+        {
+          "op": "login",
+          "note": "Msg=01 on a 注销页 titled page",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": false,
+            "ret_code": "1",
+            "failure_kind": "Hard"
+          }
+        },
+        {
+          "op": "login",
+          "note": "Msg=14",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": true,
+            "ret_code": "14",
+            "msg": "注销成功"
+          }
+        },
+        {
+          "op": "login",
+          "note": "DrCOM Web Login page with a real UID",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": true,
+            "msg~": "HTML 页确认"
+          }
+        },
+        {
+          "op": "login",
+          "note": "UID='' template placeholder is NOT a login",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": false,
+            "msg~": "未知 HTML",
+            "failure_kind": "Soft"
+          }
+        },
+        {
+          "op": "login",
+          "note": "JSONP body on POST path",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": true,
+            "msg": "ok"
+          }
+        },
+        {
+          "op": "login",
+          "note": "HTTP 403 HTML without markers",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "error": "门户返回 HTTP 403"
+          }
+        }
+      ]
+    },
+    {
+      "id": "gbk_body_without_charset_header",
+      "description": "GBK bytes with no charset in Content-Type still decode via GB18030 fallback",
+      "strict": true,
+      "routes": [
+        {
+          "method": "POST",
+          "path": "/eportal/",
+          "query_contains": [
+            "c=ACSetting&a=Login"
+          ],
+          "times": 1,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html"
+            },
+            "body_base64": "PGh0bWw+PGJvZHk+xPrS0b6ts8m5prXHwrw8L2JvZHk+PC9odG1sPg==",
+            "body_note": "GBK: <html><body>您已经成功登录</body></html>"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/eportal/",
+          "query_contains": [
+            "c=ACSetting&a=Login"
+          ],
+          "times": 1,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html"
+            },
+            "body_base64": "PGh0bWw+PHNjcmlwdD5Nc2c9MDE7bXNnYT0n1cu6xbvyw9zC67TtzvMnOzwvc2NyaXB0PjwvaHRtbD4=",
+            "body_note": "GBK: <html><script>Msg=01;msga='账号或密码错误';</script></html>"
+          }
+        }
+      ],
+      "config": {
+        "protocol": "acsetting",
+        "http_method": "post",
+        "send_ipm": true,
+        "account_prefix": ",0,",
+        "wlan_ac_ip": "198.51.100.1",
+        "wlan_ac_name": "ac-test-01",
+        "terminal_type": 1,
+        "login_method": 1
+      },
+      "steps": [
+        {
+          "op": "login",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": true,
+            "msg~": "HTML 页确认"
+          }
+        },
+        {
+          "op": "login",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": false,
+            "msg": "账号或密码错误",
+            "ret_code": "1"
+          }
+        }
+      ]
+    },
+    {
+      "id": "post_302_success_and_failure",
+      "description": "POST answered by 302: 3.htm success, 2.htm?ErrorMsg=<Base64 GBK>&RetCode=4 hard failure",
+      "strict": true,
+      "routes": [
+        {
+          "method": "POST",
+          "path": "/eportal/",
+          "query_contains": [
+            "c=ACSetting&a=Login"
+          ],
+          "times": 1,
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "{{BASE_URL}}/3.htm"
+            }
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/eportal/",
+          "query_contains": [
+            "c=ACSetting&a=Login"
+          ],
+          "times": 1,
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "{{BASE_URL}}/2.htm?ErrorMsg=0%2BC27rK71%2BM%3D&RetCode=4"
+            }
+          }
+        }
+      ],
+      "config": {
+        "protocol": "acsetting",
+        "http_method": "post",
+        "send_ipm": true,
+        "account_prefix": ",0,",
+        "wlan_ac_ip": "198.51.100.1",
+        "wlan_ac_name": "ac-test-01",
+        "terminal_type": 1,
+        "login_method": 1
+      },
+      "steps": [
+        {
+          "op": "login",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": true
+          }
+        },
+        {
+          "op": "login",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": false,
+            "msg": "余额不足",
+            "ret_code": "4",
+            "failure_kind": "Hard"
+          }
+        }
+      ]
+    },
+    {
+      "id": "logout_html_ok",
+      "description": "GET ?c=ACSetting&a=Logout answered by a GBK 注销成功 page",
+      "strict": true,
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/eportal/",
+          "query_contains": [
+            "c=ACSetting&a=Logout"
+          ],
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=gbk"
+            },
+            "body_base64": "PGh0bWw+PGJvZHk+16LP+rPJuaY8L2JvZHk+PC9odG1sPg==",
+            "body_note": "GBK: <html><body>注销成功</body></html>"
+          }
+        }
+      ],
+      "config": {
+        "protocol": "acsetting",
+        "http_method": "post",
+        "send_ipm": true,
+        "account_prefix": ",0,",
+        "wlan_ac_ip": "198.51.100.1",
+        "wlan_ac_name": "ac-test-01",
+        "terminal_type": 1,
+        "login_method": 1
+      },
+      "steps": [
+        {
+          "op": "logout",
+          "args": {
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": true,
+            "msg": "操作成功"
+          },
+          "expect_requests": [
+            {
+              "method": "GET",
+              "path": "/eportal/",
+              "count": 1,
+              "query": {
+                "c": "ACSetting",
+                "a": "Logout"
+              }
+            },
+            {
+              "method": "GET",
+              "path": "/drcom/logout",
+              "none": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "logout_falls_back_to_drcom",
+      "description": "ACSetting logout 404 => /drcom/logout?callback=dr1004 on the status host",
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/drcom/logout",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/javascript; charset=utf-8"
+            },
+            "body_text": "dr1004({\"result\":1,\"msg\":\"注销成功\"})"
+          }
+        }
+      ],
+      "config": {
+        "protocol": "acsetting",
+        "http_method": "post",
+        "send_ipm": true,
+        "account_prefix": ",0,",
+        "wlan_ac_ip": "198.51.100.1",
+        "wlan_ac_name": "ac-test-01",
+        "terminal_type": 1,
+        "login_method": 1
+      },
+      "steps": [
+        {
+          "op": "logout",
+          "args": {
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": true,
+            "msg": "注销成功"
+          },
+          "expect_requests": [
+            {
+              "method": "GET",
+              "path": "/eportal/",
+              "count": 1
+            },
+            {
+              "method": "GET",
+              "path": "/drcom/logout",
+              "count": 1,
+              "query": {
+                "callback": "dr1004"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

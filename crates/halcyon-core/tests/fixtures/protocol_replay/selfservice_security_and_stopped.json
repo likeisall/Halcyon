@@ -1,0 +1,878 @@
+{
+  "schema": 1,
+  "id": "selfservice_security_and_stopped",
+  "kind": "selfservice",
+  "description": "Cross-origin / downgrade / scheme-hostile redirects are refused before any request is made (preventing cookie/credential leaks), resolve_url matrix, login/mismatch failures, and stopped-account (停机) recognition.",
+  "cases": [
+    {
+      "id": "cross_origin_redirects_blocked",
+      "description": "POST /login/verify answered with a Location that leaves the origin",
+      "strict": true,
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/login/",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=utf-8"
+            },
+            "body_text": "<html><form action=\"/login/verify\" method=\"post\"><input type=\"hidden\" name=\"checkcode\" value=\"cc-20260001\"><div id=\"randomDiv\" class=\"hide\"></div></form></html>"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/login/randomCode",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "image/png"
+            },
+            "body_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+            "body_note": "1x1 PNG captcha image"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/login/verify",
+          "times": 1,
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "http://203.0.113.50:8080/dashboard",
+              "Set-Cookie": "JSESSIONID=demo-session-1; Path=/"
+            }
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/login/verify",
+          "times": 1,
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "//203.0.113.50/dashboard",
+              "Set-Cookie": "JSESSIONID=demo-session-1; Path=/"
+            }
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/login/verify",
+          "times": 1,
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "http://{{HOST}}:9/dashboard",
+              "Set-Cookie": "JSESSIONID=demo-session-1; Path=/"
+            }
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/login/verify",
+          "times": 1,
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "javascript:alert(1)",
+              "Set-Cookie": "JSESSIONID=demo-session-1; Path=/"
+            }
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/login/verify",
+          "times": 1,
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "ftp://203.0.113.50/dashboard",
+              "Set-Cookie": "JSESSIONID=demo-session-1; Path=/"
+            }
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "fetch",
+          "note": "absolute URL on another IP",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123"
+          },
+          "expect": {
+            "ok": false,
+            "needs_captcha": false,
+            "error_message~": "跨源或协议降级，已拒绝"
+          }
+        },
+        {
+          "op": "fetch",
+          "note": "scheme-relative //host",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123"
+          },
+          "expect": {
+            "ok": false,
+            "needs_captcha": false,
+            "error_message~": "跨源或协议降级，已拒绝"
+          }
+        },
+        {
+          "op": "fetch",
+          "note": "same host other port",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123"
+          },
+          "expect": {
+            "ok": false,
+            "needs_captcha": false,
+            "error_message~": "跨源或协议降级，已拒绝"
+          }
+        },
+        {
+          "op": "fetch",
+          "note": "javascript: scheme",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123"
+          },
+          "expect": {
+            "ok": false,
+            "needs_captcha": false,
+            "error_message~": "跨源或协议降级，已拒绝"
+          }
+        },
+        {
+          "op": "fetch",
+          "note": "ftp: scheme",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123"
+          },
+          "expect": {
+            "ok": false,
+            "needs_captcha": false,
+            "error_message~": "跨源或协议降级，已拒绝"
+          }
+        }
+      ],
+      "expect_requests": [
+        {
+          "method": "GET",
+          "path": "/dashboard",
+          "none": true
+        },
+        {
+          "method": "GET",
+          "path": "/dashboard/getOnlineList",
+          "none": true
+        },
+        {
+          "method": "POST",
+          "path": "/login/verify",
+          "count": 5
+        }
+      ]
+    },
+    {
+      "id": "resolve_url_matrix",
+      "description": "same-origin only, no https->http downgrade, no hostile schemes (offline)",
+      "steps": [
+        {
+          "op": "resolve_url",
+          "note": "foreign host",
+          "args": {
+            "base": "http://192.0.2.10:8080/Self",
+            "target": "http://evil.example/x"
+          },
+          "expect": {
+            "error~": "已拒绝"
+          }
+        },
+        {
+          "op": "resolve_url",
+          "note": "scheme-relative",
+          "args": {
+            "base": "http://192.0.2.10:8080/Self",
+            "target": "//203.0.113.9/x"
+          },
+          "expect": {
+            "error~": "已拒绝"
+          }
+        },
+        {
+          "op": "resolve_url",
+          "note": "other port",
+          "args": {
+            "base": "http://192.0.2.10:8080/Self",
+            "target": "http://192.0.2.10:9090/Self/x"
+          },
+          "expect": {
+            "error~": "已拒绝"
+          }
+        },
+        {
+          "op": "resolve_url",
+          "note": "same origin absolute",
+          "args": {
+            "base": "http://192.0.2.10:8080/Self",
+            "target": "http://192.0.2.10:8080/Self/dashboard"
+          },
+          "expect": {
+            "url": "http://192.0.2.10:8080/Self/dashboard"
+          }
+        },
+        {
+          "op": "resolve_url",
+          "note": "rooted path under base",
+          "args": {
+            "base": "http://192.0.2.10:8080/Self",
+            "target": "/Self/dashboard"
+          },
+          "expect": {
+            "url": "http://192.0.2.10:8080/Self/dashboard"
+          }
+        },
+        {
+          "op": "resolve_url",
+          "note": "rooted path outside base",
+          "args": {
+            "base": "http://192.0.2.10:8080/Self",
+            "target": "/dashboard"
+          },
+          "expect": {
+            "url": "http://192.0.2.10:8080/Self/dashboard"
+          }
+        },
+        {
+          "op": "resolve_url",
+          "note": "relative",
+          "args": {
+            "base": "http://192.0.2.10:8080/Self",
+            "target": "dashboard"
+          },
+          "expect": {
+            "url": "http://192.0.2.10:8080/Self/dashboard"
+          }
+        },
+        {
+          "op": "resolve_url",
+          "note": "javascript scheme",
+          "args": {
+            "base": "http://192.0.2.10:8080/Self",
+            "target": "javascript:alert(1)"
+          },
+          "expect": {
+            "error~": "已拒绝"
+          }
+        },
+        {
+          "op": "resolve_url",
+          "note": "https -> http downgrade",
+          "args": {
+            "base": "https://192.0.2.10/Self",
+            "target": "http://192.0.2.10/Self/dashboard"
+          },
+          "expect": {
+            "error~": "已拒绝"
+          }
+        },
+        {
+          "op": "resolve_url",
+          "note": "https default port normalised",
+          "args": {
+            "base": "https://192.0.2.10/Self",
+            "target": "https://192.0.2.10:443/Self/x"
+          },
+          "expect": {
+            "url": "https://192.0.2.10/Self/x"
+          }
+        }
+      ]
+    },
+    {
+      "id": "login_failure_page",
+      "description": "plain failure text extracted from portal page script",
+      "strict": true,
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/login/",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=utf-8"
+            },
+            "body_text": "<html><form action=\"/login/verify\" method=\"post\"><input type=\"hidden\" name=\"checkcode\" value=\"cc-20260001\"><div id=\"randomDiv\" class=\"hide\"></div></form></html>"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/login/randomCode",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "image/png"
+            },
+            "body_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+            "body_note": "1x1 PNG captcha image"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/login/verify",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=utf-8"
+            },
+            "body_text": "<html><script>(function(){})(\"账号或密码错误\");</script><form action=\"/login/verify\" method=\"post\"><input type=\"hidden\" name=\"checkcode\" value=\"cc-retry\"><div id=\"randomDiv\" class=\"hide\"></div></form></html>"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/dashboard",
+          "headers_contain": {
+            "cookie": "JSESSIONID=demo-session-1"
+          },
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=utf-8"
+            },
+            "body_text": "<html><body><script>(function(user){window.user=user||{};})({\"userName\": \"20260001\", \"userRealName\": \"测试用户\", \"leftMoney\": 18.5, \"useFlag\": 1, \"leftFlow\": 10, \"useFlow\": 2.5, \"userGroup\": {\"ipMaxCount\": 2, \"userGroupName\": \"校园宽带套餐|dn=ou=demo\"}});</script></body></html>"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/dashboard",
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "/login/"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/dashboard/getOnlineList",
+          "headers_contain": {
+            "cookie": "JSESSIONID=demo-session-1"
+          },
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/json"
+            },
+            "body_text": "[]"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "fetch",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123"
+          },
+          "expect": {
+            "ok": false,
+            "needs_captcha": false,
+            "error_message": "账号或密码错误",
+            "info": null
+          }
+        }
+      ]
+    },
+    {
+      "id": "account_mismatch_is_rejected",
+      "description": "dashboard userName differs from requested account => reset, retry once, then refuse",
+      "strict": true,
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/login/",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=utf-8"
+            },
+            "body_text": "<html><form action=\"/login/verify\" method=\"post\"><input type=\"hidden\" name=\"checkcode\" value=\"cc-20260001\"><div id=\"randomDiv\" class=\"hide\"></div></form></html>"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/login/randomCode",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "image/png"
+            },
+            "body_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+            "body_note": "1x1 PNG captcha image"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/login/verify",
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "/dashboard",
+              "Set-Cookie": "JSESSIONID=demo-session-1; Path=/"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/dashboard",
+          "headers_contain": {
+            "cookie": "JSESSIONID=demo-session-1"
+          },
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=utf-8"
+            },
+            "body_text": "<html><body><script>(function(user){window.user=user||{};})({\"userName\": \"20260002\", \"userRealName\": \"测试用户\", \"leftMoney\": 18.5, \"useFlag\": 1, \"leftFlow\": 10, \"useFlow\": 2.5, \"userGroup\": {\"ipMaxCount\": 2, \"userGroupName\": \"校园宽带套餐|dn=ou=demo\"}});</script></body></html>"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/dashboard",
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "/login/"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/dashboard/getOnlineList",
+          "headers_contain": {
+            "cookie": "JSESSIONID=demo-session-1"
+          },
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/json"
+            },
+            "body_text": "[]"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "fetch",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123"
+          },
+          "expect": {
+            "ok": false,
+            "error_message~": [
+              "不一致",
+              "20260002"
+            ]
+          },
+          "expect_requests": [
+            {
+              "method": "POST",
+              "path": "/login/verify",
+              "count": 2
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "stopped_account_with_label",
+      "description": "label 停机 + useFlag=0 + stopReason => is_stopped",
+      "strict": true,
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/login/",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=utf-8"
+            },
+            "body_text": "<html><form action=\"/login/verify\" method=\"post\"><input type=\"hidden\" name=\"checkcode\" value=\"cc-20260001\"><div id=\"randomDiv\" class=\"hide\"></div></form></html>"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/login/randomCode",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "image/png"
+            },
+            "body_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+            "body_note": "1x1 PNG captcha image"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/login/verify",
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "/dashboard",
+              "Set-Cookie": "JSESSIONID=demo-session-1; Path=/"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/dashboard",
+          "headers_contain": {
+            "cookie": "JSESSIONID=demo-session-1"
+          },
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=utf-8"
+            },
+            "body_text": "<html><body><script>(function(user){window.user=user||{};})({\"userName\": \"20260001\", \"userRealName\": \"测试用户\", \"leftMoney\": -3.5, \"useFlag\": 0, \"leftFlow\": 10, \"useFlow\": 2.5, \"userGroup\": {\"ipMaxCount\": 2, \"userGroupName\": \"校园宽带套餐|dn=ou=demo\"}, \"stopReason\": \"欠费停机\"});</script><span class=\"label label-danger\">停机</span></body></html>"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/dashboard",
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "/login/"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/dashboard/getOnlineList",
+          "headers_contain": {
+            "cookie": "JSESSIONID=demo-session-1"
+          },
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/json"
+            },
+            "body_text": "[]"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "fetch",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123"
+          },
+          "expect": {
+            "ok": true,
+            "info": {
+              "is_stopped": true,
+              "status_text": "停机",
+              "stop_reason": "欠费停机",
+              "left_money": -3.5
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "stopped_account_without_label",
+      "description": "no status label: useFlag=0 + stopReason still => 停机",
+      "strict": true,
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/login/",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=utf-8"
+            },
+            "body_text": "<html><form action=\"/login/verify\" method=\"post\"><input type=\"hidden\" name=\"checkcode\" value=\"cc-20260001\"><div id=\"randomDiv\" class=\"hide\"></div></form></html>"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/login/randomCode",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "image/png"
+            },
+            "body_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+            "body_note": "1x1 PNG captcha image"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/login/verify",
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "/dashboard",
+              "Set-Cookie": "JSESSIONID=demo-session-1; Path=/"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/dashboard",
+          "headers_contain": {
+            "cookie": "JSESSIONID=demo-session-1"
+          },
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=utf-8"
+            },
+            "body_text": "<html><body><script>(function(user){window.user=user||{};})({\"userName\": \"20260001\", \"userRealName\": \"测试用户\", \"leftMoney\": -3.5, \"useFlag\": 0, \"leftFlow\": 10, \"useFlow\": 2.5, \"userGroup\": {\"ipMaxCount\": 2, \"userGroupName\": \"校园宽带套餐|dn=ou=demo\"}, \"stopReason\": \"欠费停机\"});</script></body></html>"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/dashboard",
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "/login/"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/dashboard/getOnlineList",
+          "headers_contain": {
+            "cookie": "JSESSIONID=demo-session-1"
+          },
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/json"
+            },
+            "body_text": "[]"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "fetch",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123"
+          },
+          "expect": {
+            "ok": true,
+            "info": {
+              "is_stopped": true,
+              "status_text": "停机",
+              "stop_reason": "欠费停机"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "normal_account_without_use_flag",
+      "description": "missing useFlag defaults to normal",
+      "strict": true,
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/login/",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=utf-8"
+            },
+            "body_text": "<html><form action=\"/login/verify\" method=\"post\"><input type=\"hidden\" name=\"checkcode\" value=\"cc-20260001\"><div id=\"randomDiv\" class=\"hide\"></div></form></html>"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/login/randomCode",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "image/png"
+            },
+            "body_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+            "body_note": "1x1 PNG captcha image"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/login/verify",
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "/dashboard",
+              "Set-Cookie": "JSESSIONID=demo-session-1; Path=/"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/dashboard",
+          "headers_contain": {
+            "cookie": "JSESSIONID=demo-session-1"
+          },
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=utf-8"
+            },
+            "body_text": "<html><body><script>(function(user){window.user=user||{};})({\"userName\": \"20260001\", \"userRealName\": \"测试用户\", \"leftMoney\": 18.5, \"leftFlow\": 10, \"useFlow\": 2.5, \"userGroup\": {\"ipMaxCount\": 2, \"userGroupName\": \"校园宽带套餐|dn=ou=demo\"}});</script></body></html>"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/dashboard",
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "/login/"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/dashboard/getOnlineList",
+          "headers_contain": {
+            "cookie": "JSESSIONID=demo-session-1"
+          },
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/json"
+            },
+            "body_text": "[]"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "fetch",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123"
+          },
+          "expect": {
+            "ok": true,
+            "info": {
+              "is_stopped": false,
+              "status_text": "正常",
+              "stop_reason": ""
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "flag_zero_without_reason_is_not_stopped",
+      "description": "useFlag=0 but empty stopReason and no label => not stopped",
+      "strict": true,
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/login/",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=utf-8"
+            },
+            "body_text": "<html><form action=\"/login/verify\" method=\"post\"><input type=\"hidden\" name=\"checkcode\" value=\"cc-20260001\"><div id=\"randomDiv\" class=\"hide\"></div></form></html>"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/login/randomCode",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "image/png"
+            },
+            "body_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+            "body_note": "1x1 PNG captcha image"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/login/verify",
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "/dashboard",
+              "Set-Cookie": "JSESSIONID=demo-session-1; Path=/"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/dashboard",
+          "headers_contain": {
+            "cookie": "JSESSIONID=demo-session-1"
+          },
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=utf-8"
+            },
+            "body_text": "<html><body><script>(function(user){window.user=user||{};})({\"userName\": \"20260001\", \"userRealName\": \"测试用户\", \"leftMoney\": 18.5, \"useFlag\": 0, \"leftFlow\": 10, \"useFlow\": 2.5, \"userGroup\": {\"ipMaxCount\": 2, \"userGroupName\": \"校园宽带套餐|dn=ou=demo\"}, \"stopReason\": \"\"});</script></body></html>"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/dashboard",
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "/login/"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/dashboard/getOnlineList",
+          "headers_contain": {
+            "cookie": "JSESSIONID=demo-session-1"
+          },
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/json"
+            },
+            "body_text": "[]"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "fetch",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123"
+          },
+          "expect": {
+            "ok": true,
+            "info": {
+              "is_stopped": false,
+              "status_text": "正常"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,181 @@
+{
+  "schema": 1,
+  "id": "discovery_drcom_classic",
+  "kind": "discovery",
+  "description": "Classic Dr.COM: /drcom/login form (POST or GET) or /drcom/chkstatus fingerprint; non-Dr.COM chkstatus bodies are rejected.",
+  "cases": [
+    {
+      "id": "login_form_post",
+      "description": "root page posts DDDDD/upass/0MKKey to /drcom/login",
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/generate_204",
+          "response": {
+            "status": 204
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html"
+            },
+            "body_text": "<form name=\"f1\" method=\"post\" action=\"/drcom/login\"><input name=\"DDDDD\"><input name=\"upass\"><input name=\"0MKKey\"></form>"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "discover",
+          "args": {
+            "portal_hint": "{{HOST}}:{{PORT}}"
+          },
+          "expect": {
+            "portal_found": true,
+            "protocol": "drcom",
+            "http_method": "post",
+            "portal_port": "{{PORT}}",
+            "account_prefix": ""
+          }
+        }
+      ]
+    },
+    {
+      "id": "login_form_get",
+      "description": "same form without method=post => GET",
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/generate_204",
+          "response": {
+            "status": 204
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html"
+            },
+            "body_text": "<form method=\"get\" action=\"/drcom/login\"><input name=\"DDDDD\"></form>"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "discover",
+          "args": {
+            "portal_hint": "{{HOST}}:{{PORT}}"
+          },
+          "expect": {
+            "portal_found": true,
+            "protocol": "drcom",
+            "http_method": "get"
+          }
+        }
+      ]
+    },
+    {
+      "id": "chkstatus_fingerprint",
+      "description": "no hints in root page, but /drcom/chkstatus speaks Dr.COM JSONP",
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/generate_204",
+          "response": {
+            "status": 204
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html"
+            },
+            "body_text": "<html>hello</html>"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/drcom/chkstatus",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/javascript; charset=utf-8"
+            },
+            "body_text": "dr1002({\"result\":0,\"uid\":\"\",\"v4ip\":\"192.0.2.45\"})"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "discover",
+          "args": {
+            "portal_hint": "{{HOST}}:{{PORT}}"
+          },
+          "expect": {
+            "portal_found": true,
+            "protocol": "drcom",
+            "http_method": "get",
+            "portal_port": "{{PORT}}",
+            "protocol_warnings~": "chkstatus"
+          },
+          "expect_requests": [
+            {
+              "method": "GET",
+              "path": "/drcom/chkstatus",
+              "count": 1,
+              "query": {
+                "callback": "dr1002"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "chkstatus_without_result_is_not_drcom",
+      "description": "a JSON object without `result` must not be mistaken for Dr.COM",
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/generate_204",
+          "response": {
+            "status": 204
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/drcom/chkstatus",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/javascript; charset=utf-8"
+            },
+            "body_text": "{\"status\":\"ok\"}"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "discover",
+          "args": {
+            "portal_hint": "{{HOST}}:{{PORT}}"
+          },
+          "expect": {
+            "portal_found": false,
+            "unsupported_vendor": "",
+            "notes~": "未探测到 Dr.COM / ePortal 门户"
+          }
+        }
+      ]
+    }
+  ]
+}

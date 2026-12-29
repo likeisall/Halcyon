@@ -1,0 +1,402 @@
+{
+  "schema": 1,
+  "id": "selfservice_dashboard_devices_kick",
+  "kind": "selfservice",
+  "description": "Captcha-free self-service login (Dr.COM Self): checkcode form POST with Referer, session cookie reuse, balance/package/flow parsing, online device list (MAC normalisation, #terminal prefix stripped) and kick-offline flow incl. uid-switch and empty-session guards.",
+  "cases": [
+    {
+      "id": "login_info_devices_and_kick",
+      "description": "full replay: login -> dashboard -> getOnlineList -> second fetch reuses cookie -> kick",
+      "strict": true,
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/login/",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=utf-8"
+            },
+            "body_text": "<html><form action=\"/login/verify\" method=\"post\"><input type=\"hidden\" name=\"checkcode\" value=\"cc-20260001\"><div id=\"randomDiv\" class=\"hide\"></div></form></html>"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/login/randomCode",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "image/png"
+            },
+            "body_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+            "body_note": "1x1 PNG captcha image"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/login/verify",
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "/dashboard",
+              "Set-Cookie": "JSESSIONID=demo-session-1; Path=/"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/dashboard",
+          "headers_contain": {
+            "cookie": "JSESSIONID=demo-session-1"
+          },
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=utf-8"
+            },
+            "body_text": "<html><body><script>(function(user){window.user=user||{};})({\"userName\": \"20260001\", \"userRealName\": \"测试用户\", \"leftMoney\": 18.5, \"useFlag\": 1, \"leftFlow\": 10, \"useFlow\": 2.5, \"userGroup\": {\"ipMaxCount\": 2, \"userGroupName\": \"校园宽带套餐|dn=ou=demo\"}});</script><span class=\"label label-success\">正常</span></body></html>"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/dashboard",
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "/login/"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/dashboard/getOnlineList",
+          "headers_contain": {
+            "cookie": "JSESSIONID=demo-session-1"
+          },
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/json"
+            },
+            "body_text": "[{\"sessionId\": \"sess-0001\", \"loginTime\": \"2026-01-01 08:00:00\", \"ip\": \"192.0.2.45\", \"mac\": \"00005e005301\", \"useTime\": 3600, \"downFlow\": 2048, \"upFlow\": 512, \"hostName\": \"demo-laptop\", \"terminalType\": \"#PC\"}, {\"sessionId\": \"sess-0002\", \"loginTime\": \"2026-01-01 09:30:00\", \"ip\": \"192.0.2.46\", \"mac\": \"00-00-5e-00-53-02\", \"useTime\": 60, \"downFlow\": 10, \"upFlow\": 5, \"hostName\": \"demo-phone\", \"terminalType\": \"#Mobile\"}]"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/dashboard/tooffline",
+          "query_contains": [
+            "sessionid=sess-0002"
+          ],
+          "headers_contain": {
+            "cookie": "JSESSIONID=demo-session-1"
+          },
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/json"
+            },
+            "body_text": "{\"success\":true,\"msg\":\"已强制下线\"}"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "fetch",
+          "note": "carrier suffix is stripped from uid",
+          "args": {
+            "account": "20260001@campus",
+            "password": "demo-pass-123"
+          },
+          "expect": {
+            "ok": true,
+            "needs_captcha": false,
+            "error_message": "",
+            "info": {
+              "user_name": "20260001",
+              "real_name": "测试用户",
+              "left_money": 18.5,
+              "status_text": "正常",
+              "is_stopped": false,
+              "stop_reason": "",
+              "package_name": "校园宽带套餐",
+              "max_devices": 2,
+              "left_flow_kb": 10240,
+              "use_flow_kb": 2560,
+              "online_devices": [
+                {
+                  "session_id": "sess-0001",
+                  "login_time": "2026-01-01 08:00:00",
+                  "ip": "192.0.2.45",
+                  "mac": "00-00-5E-00-53-01",
+                  "use_time_seconds": 3600,
+                  "down_flow_kb": 2048,
+                  "up_flow_kb": 512,
+                  "host_name": "demo-laptop",
+                  "terminal_type": "PC"
+                },
+                {
+                  "session_id": "sess-0002",
+                  "ip": "192.0.2.46",
+                  "mac": "00-00-5E-00-53-02",
+                  "host_name": "demo-phone",
+                  "terminal_type": "Mobile"
+                }
+              ]
+            }
+          },
+          "expect_requests": [
+            {
+              "method": "POST",
+              "path": "/login/verify",
+              "count": 1,
+              "form": {
+                "checkcode": "cc-20260001",
+                "account": "20260001",
+                "password": "demo-pass-123",
+                "code": "",
+                "foo": "",
+                "bar": ""
+              },
+              "headers": {
+                "referer": "{{BASE_URL}}/login/",
+                "content-type": "application/x-www-form-urlencoded"
+              }
+            },
+            {
+              "method": "GET",
+              "path": "/dashboard",
+              "headers": {
+                "cookie": "JSESSIONID=demo-session-1"
+              }
+            },
+            {
+              "method": "GET",
+              "path": "/dashboard/getOnlineList",
+              "headers": {
+                "cookie": "JSESSIONID=demo-session-1"
+              }
+            }
+          ]
+        },
+        {
+          "op": "fetch",
+          "note": "session cookie reuse: no second login",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123"
+          },
+          "expect": {
+            "ok": true,
+            "info": {
+              "user_name": "20260001"
+            }
+          },
+          "expect_requests": [
+            {
+              "method": "POST",
+              "path": "/login/verify",
+              "none": true
+            },
+            {
+              "method": "GET",
+              "path": "/login/",
+              "none": true
+            },
+            {
+              "method": "GET",
+              "path": "/dashboard",
+              "count": 1,
+              "headers": {
+                "cookie": "JSESSIONID=demo-session-1"
+              }
+            }
+          ]
+        },
+        {
+          "op": "kick",
+          "args": {
+            "session_id": "sess-0002",
+            "expected_uid": "20260001@campus"
+          },
+          "expect": {
+            "ok": true,
+            "message": "已强制下线"
+          },
+          "expect_requests": [
+            {
+              "method": "GET",
+              "path": "/dashboard/tooffline",
+              "count": 1,
+              "query": {
+                "sessionid": "sess-0002"
+              },
+              "headers": {
+                "cookie": "JSESSIONID=demo-session-1"
+              }
+            }
+          ]
+        },
+        {
+          "op": "kick",
+          "note": "uid mismatch never reaches server",
+          "args": {
+            "session_id": "sess-0002",
+            "expected_uid": "20269999"
+          },
+          "expect": {
+            "ok": false,
+            "message~": "已切换至其他账号"
+          },
+          "expect_requests": [
+            {
+              "method": "GET",
+              "path": "/dashboard/tooffline",
+              "none": true
+            }
+          ]
+        },
+        {
+          "op": "kick",
+          "args": {
+            "session_id": "  "
+          },
+          "expect": {
+            "ok": false,
+            "message": "会话 ID 不能为空"
+          },
+          "expect_requests": [
+            {
+              "method": "GET",
+              "path": "/dashboard/tooffline",
+              "none": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "kick_reports_expired_session",
+      "description": "tooffline answered by login redirect => session expired message, not success",
+      "strict": true,
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/login/",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=utf-8"
+            },
+            "body_text": "<html><form action=\"/login/verify\" method=\"post\"><input type=\"hidden\" name=\"checkcode\" value=\"cc-20260001\"><div id=\"randomDiv\" class=\"hide\"></div></form></html>"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/login/randomCode",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "image/png"
+            },
+            "body_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+            "body_note": "1x1 PNG captcha image"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/login/verify",
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "/dashboard",
+              "Set-Cookie": "JSESSIONID=demo-session-1; Path=/"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/dashboard",
+          "headers_contain": {
+            "cookie": "JSESSIONID=demo-session-1"
+          },
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=utf-8"
+            },
+            "body_text": "<html><body><script>(function(user){window.user=user||{};})({\"userName\": \"20260001\", \"userRealName\": \"测试用户\", \"leftMoney\": 18.5, \"useFlag\": 1, \"leftFlow\": 10, \"useFlow\": 2.5, \"userGroup\": {\"ipMaxCount\": 2, \"userGroupName\": \"校园宽带套餐|dn=ou=demo\"}});</script><span class=\"label label-success\">正常</span></body></html>"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/dashboard",
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "/login/"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/dashboard/getOnlineList",
+          "headers_contain": {
+            "cookie": "JSESSIONID=demo-session-1"
+          },
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/json"
+            },
+            "body_text": "[{\"sessionId\": \"sess-0001\", \"loginTime\": \"2026-01-01 08:00:00\", \"ip\": \"192.0.2.45\", \"mac\": \"00005e005301\", \"useTime\": 3600, \"downFlow\": 2048, \"upFlow\": 512, \"hostName\": \"demo-laptop\", \"terminalType\": \"#PC\"}, {\"sessionId\": \"sess-0002\", \"loginTime\": \"2026-01-01 09:30:00\", \"ip\": \"192.0.2.46\", \"mac\": \"00-00-5e-00-53-02\", \"useTime\": 60, \"downFlow\": 10, \"upFlow\": 5, \"hostName\": \"demo-phone\", \"terminalType\": \"#Mobile\"}]"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/dashboard/tooffline",
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "/login/"
+            }
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "fetch",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123"
+          },
+          "expect": {
+            "ok": true
+          }
+        },
+        {
+          "op": "kick",
+          "args": {
+            "session_id": "sess-0001",
+            "expected_uid": "20260001"
+          },
+          "expect": {
+            "ok": false,
+            "message~": "会话已过期"
+          }
+        },
+        {
+          "op": "kick",
+          "note": "state cleared => must refresh",
+          "args": {
+            "session_id": "sess-0001",
+            "expected_uid": "20260001"
+          },
+          "expect": {
+            "ok": false,
+            "message~": "尚未登录"
+          }
+        }
+      ]
+    }
+  ]
+}

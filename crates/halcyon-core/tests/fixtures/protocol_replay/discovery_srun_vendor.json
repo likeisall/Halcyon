@@ -1,0 +1,142 @@
+{
+  "schema": 1,
+  "id": "discovery_srun_vendor",
+  "kind": "discovery",
+  "description": "Srun (深澜) detection: from srun_portal captive redirect, from root-page markers behind a custom-port hint, and from /cgi-bin/get_challenge on a custom port.",
+  "cases": [
+    {
+      "id": "captive_redirect_srun_portal",
+      "description": "302 -> /srun_portal_pc => unsupported_vendor=srun, early return, params captured",
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/generate_204",
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "{{BASE_URL}}/srun_portal_pc?ac_id=1&ip=192.0.2.45"
+            }
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "discover",
+          "expect": {
+            "unsupported_vendor": "srun",
+            "portal_found": false,
+            "portal_host": "127.0.0.1",
+            "wlan_user_ip": "192.0.2.45",
+            "notes~": [
+              "深澜",
+              "强制门户探测命中：{{BASE_URL}}/srun_portal_pc"
+            ],
+            "notes!~": "ac_id"
+          },
+          "expect_requests": [
+            {
+              "method": "GET",
+              "path": "/eportal/portal/page/loadConfig",
+              "none": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "root_page_markers_on_custom_port",
+      "description": "manual host:port hint, root HTML mentions srun_portal / 深澜",
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/generate_204",
+          "response": {
+            "status": 204
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=utf-8"
+            },
+            "body_text": "<html><head><title>深澜软件 Srun3000</title><script src=\"/srun_portal_pc.js\"></script></head></html>"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "discover",
+          "args": {
+            "portal_hint": "{{HOST}}:{{PORT}}"
+          },
+          "expect": {
+            "unsupported_vendor": "srun",
+            "portal_found": false,
+            "portal_host": "127.0.0.1",
+            "notes~": "深澜"
+          },
+          "expect_requests": [
+            {
+              "method": "GET",
+              "path": "/eportal/portal/page/loadConfig",
+              "none": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "get_challenge_on_custom_port",
+      "description": "no markers anywhere, but /cgi-bin/get_challenge answers on hinted custom port",
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/generate_204",
+          "response": {
+            "status": 204
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/cgi-bin/get_challenge",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/javascript; charset=utf-8"
+            },
+            "body_text": "j({\"challenge\":\"0123456789abcdef\",\"client_ip\":\"192.0.2.45\",\"ecode\":0,\"error\":\"ok\",\"res\":\"ok\"})"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "discover",
+          "args": {
+            "portal_hint": "{{HOST}}:{{PORT}}"
+          },
+          "expect": {
+            "unsupported_vendor": "srun",
+            "portal_found": false,
+            "portal_host": "127.0.0.1",
+            "notes~": "深澜"
+          },
+          "expect_requests": [
+            {
+              "method": "GET",
+              "path": "/cgi-bin/get_challenge",
+              "count": 1,
+              "query_contains": [
+                "callback=j",
+                "username=test",
+                "ip=0.0.0.0"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

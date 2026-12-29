@@ -1,0 +1,147 @@
+{
+  "schema": 1,
+  "id": "discovery_eportal_legacy_acsetting",
+  "kind": "discovery",
+  "description": "Root-page hints pick the Dr.COM dialect: c=Portal&a=login => eportal_legacy (with or without loadConfig), c=ACSetting => acsetting (POST).",
+  "cases": [
+    {
+      "id": "legacy_c_portal_with_loadconfig",
+      "description": "loadConfig answers + c=Portal&a=login in login page => eportal_legacy",
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/generate_204",
+          "response": {
+            "status": 204
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html"
+            },
+            "body_text": "<html><form method=\"get\" action=\"/eportal/?c=Portal&a=login\"></form></html>"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/eportal/portal/page/loadConfig",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/javascript; charset=utf-8"
+            },
+            "body_text": "{\"login_method\":1,\"en_md5\":0,\"account_prefix\":1,\"program_index\":\"p\",\"page_index\":\"g\"}"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "discover",
+          "args": {
+            "portal_hint": "{{HOST}}:{{PORT}}"
+          },
+          "expect": {
+            "portal_found": true,
+            "protocol": "eportal_legacy",
+            "http_method": "get",
+            "portal_port": "{{PORT}}",
+            "portal_config": {
+              "login_method": 1
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "legacy_c_portal_without_loadconfig",
+      "description": "no loadConfig => hint-only fallback still yields eportal_legacy with auto prefix",
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/generate_204",
+          "response": {
+            "status": 204
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html"
+            },
+            "body_text": "<a href=\"/eportal/?c=Portal&a=login\">login</a>"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "discover",
+          "args": {
+            "portal_hint": "{{HOST}}:{{PORT}}"
+          },
+          "expect": {
+            "portal_found": true,
+            "protocol": "eportal_legacy",
+            "account_prefix": "auto",
+            "portal_port": "{{PORT}}",
+            "portal_config": null
+          }
+        }
+      ]
+    },
+    {
+      "id": "acsetting_c_acsetting",
+      "description": "c=ACSetting + method=post => acsetting/post without account prefix",
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/generate_204",
+          "response": {
+            "status": 204
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html"
+            },
+            "body_text": "<html><form method=\"post\" action=\"/eportal/?c=ACSetting&a=Login\"><input name=\"DDDDD\"></form></html>"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "discover",
+          "args": {
+            "portal_hint": "{{HOST}}:{{PORT}}"
+          },
+          "expect": {
+            "portal_found": true,
+            "protocol": "acsetting",
+            "http_method": "post",
+            "account_prefix": "",
+            "portal_port": "{{PORT}}",
+            "portal_config": null,
+            "notes~": "未探测到自助服务后台"
+          },
+          "expect_requests": [
+            {
+              "method": "GET",
+              "path": "/eportal/portal/page/loadConfig",
+              "count": 1
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

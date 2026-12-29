@@ -1,0 +1,333 @@
+{
+  "schema": 1,
+  "id": "selfservice_captcha_flow",
+  "kind": "selfservice",
+  "description": "Self-service login requiring graphical captcha: PNG captcha as base64 data URL, pending checkcode reuse on submission, wrong-code handling with fresh captcha, refresh_captcha and input guards.",
+  "cases": [
+    {
+      "id": "captcha_then_success",
+      "description": "fetch -> needs_captcha -> fetch with code -> logged in",
+      "strict": true,
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/login/",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=utf-8"
+            },
+            "body_text": "<html><form action=\"/login/verify\" method=\"post\"><input type=\"hidden\" name=\"checkcode\" value=\"cc-captcha-1\"><div id=\"randomDiv\" class=\"row\"><img src=\"/login/randomCode\"></div></form></html>"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/login/randomCode",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "image/png"
+            },
+            "body_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+            "body_note": "1x1 PNG captcha image"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/login/verify",
+          "body_contains": [
+            "code=ab12"
+          ],
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "/dashboard",
+              "Set-Cookie": "JSESSIONID=demo-session-1; Path=/"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/dashboard",
+          "headers_contain": {
+            "cookie": "JSESSIONID=demo-session-1"
+          },
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=utf-8"
+            },
+            "body_text": "<html><body><script>(function(user){window.user=user||{};})({\"userName\": \"20260001\", \"userRealName\": \"测试用户\", \"leftMoney\": 18.5, \"useFlag\": 1, \"leftFlow\": 10, \"useFlow\": 2.5, \"userGroup\": {\"ipMaxCount\": 2, \"userGroupName\": \"校园宽带套餐|dn=ou=demo\"}});</script><span class=\"label label-success\">正常</span></body></html>"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/dashboard",
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "/login/"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/dashboard/getOnlineList",
+          "headers_contain": {
+            "cookie": "JSESSIONID=demo-session-1"
+          },
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/json"
+            },
+            "body_text": "[]"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "fetch",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123"
+          },
+          "expect": {
+            "ok": false,
+            "needs_captcha": true,
+            "captcha_data_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+            "error_message": "需要输入验证码"
+          },
+          "expect_requests": [
+            {
+              "method": "GET",
+              "path": "/login/",
+              "count": 1
+            },
+            {
+              "method": "GET",
+              "path": "/login/randomCode",
+              "count": 1,
+              "query_keys": [
+                "t"
+              ]
+            },
+            {
+              "method": "POST",
+              "path": "/login/verify",
+              "none": true
+            }
+          ]
+        },
+        {
+          "op": "fetch",
+          "note": "reuses pending checkcode instead of reloading login page",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "captcha": "ab12"
+          },
+          "expect": {
+            "ok": true,
+            "needs_captcha": false,
+            "info": {
+              "user_name": "20260001",
+              "online_devices#": 0
+            }
+          },
+          "expect_requests": [
+            {
+              "method": "POST",
+              "path": "/login/verify",
+              "count": 1,
+              "form": {
+                "checkcode": "cc-captcha-1",
+                "code": "ab12",
+                "account": "20260001",
+                "password": "demo-pass-123"
+              }
+            },
+            {
+              "method": "GET",
+              "path": "/login/",
+              "none": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "wrong_captcha_refresh_and_guards",
+      "description": "wrong code => error text + new captcha; refresh_captcha; empty account/password short-circuit",
+      "strict": true,
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/login/",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=utf-8"
+            },
+            "body_text": "<html><form action=\"/login/verify\" method=\"post\"><input type=\"hidden\" name=\"checkcode\" value=\"cc-captcha-2\"><div id=\"randomDiv\" class=\"row\"><img src=\"/login/randomCode\"></div></form></html>"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/login/randomCode",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "image/png"
+            },
+            "body_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+            "body_note": "1x1 PNG captcha image"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/login/verify",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=utf-8"
+            },
+            "body_text": "<html><script>(function(){})(\"验证码错误\");</script><form action=\"/login/verify\" method=\"post\"><input type=\"hidden\" name=\"checkcode\" value=\"cc-retry\"><div id=\"randomDiv\" class=\"row\"></div></form></html>"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/dashboard",
+          "headers_contain": {
+            "cookie": "JSESSIONID=demo-session-1"
+          },
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=utf-8"
+            },
+            "body_text": "<html><body><script>(function(user){window.user=user||{};})({\"userName\": \"20260001\", \"userRealName\": \"测试用户\", \"leftMoney\": 18.5, \"useFlag\": 1, \"leftFlow\": 10, \"useFlow\": 2.5, \"userGroup\": {\"ipMaxCount\": 2, \"userGroupName\": \"校园宽带套餐|dn=ou=demo\"}});</script><span class=\"label label-success\">正常</span></body></html>"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/dashboard",
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "/login/"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/dashboard/getOnlineList",
+          "headers_contain": {
+            "cookie": "JSESSIONID=demo-session-1"
+          },
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/json"
+            },
+            "body_text": "[]"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "fetch",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123"
+          },
+          "expect": {
+            "ok": false,
+            "needs_captcha": true,
+            "error_message": "需要输入验证码"
+          }
+        },
+        {
+          "op": "fetch",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "captcha": "zzzz"
+          },
+          "expect": {
+            "ok": false,
+            "needs_captcha": true,
+            "error_message": "验证码错误",
+            "captcha_data_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+          },
+          "expect_requests": [
+            {
+              "method": "POST",
+              "path": "/login/verify",
+              "count": 1,
+              "form": {
+                "code": "zzzz"
+              }
+            }
+          ]
+        },
+        {
+          "op": "refresh_captcha",
+          "args": {
+            "account": "20260001"
+          },
+          "expect": {
+            "ok": false,
+            "needs_captcha": true,
+            "error_message": "请输入新验证码",
+            "captcha_data_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+          },
+          "expect_requests": [
+            {
+              "method": "GET",
+              "path": "/login/",
+              "count": 1
+            },
+            {
+              "method": "GET",
+              "path": "/login/randomCode",
+              "count": 1
+            }
+          ]
+        },
+        {
+          "op": "fetch",
+          "args": {
+            "account": "20260001",
+            "password": ""
+          },
+          "expect": {
+            "ok": false,
+            "error_message": "密码不能为空"
+          },
+          "expect_requests": [
+            {
+              "none": true
+            }
+          ]
+        },
+        {
+          "op": "fetch",
+          "args": {
+            "account": "  ",
+            "password": "demo-pass-123"
+          },
+          "expect": {
+            "ok": false,
+            "error_message": "账号不能为空"
+          },
+          "expect_requests": [
+            {
+              "none": true
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

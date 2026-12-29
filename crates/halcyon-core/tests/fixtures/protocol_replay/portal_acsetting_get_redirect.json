@@ -1,0 +1,568 @@
+{
+  "schema": 1,
+  "id": "portal_acsetting_get_redirect",
+  "kind": "portal",
+  "description": "acsetting GET login (LCU style): hex ipm, dashed MAC pass-through, 'null' AC placeholders, 302 -> 3.htm success and 2.htm?ErrorMsg= failures with Base64(GBK), Base64(UTF-8), URL-encoded Chinese and short ASCII words.",
+  "cases": [
+    {
+      "id": "get_success_3htm_with_ipm",
+      "description": "302 -> 3.htm is success; request carries DDDDD/upass/0MKKey/ipm=hex(ip)",
+      "strict": true,
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/eportal/",
+          "query_contains": [
+            "c=ACSetting&a=Login"
+          ],
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "{{BASE_URL}}/3.htm"
+            }
+          }
+        }
+      ],
+      "config": {
+        "protocol": "acsetting",
+        "http_method": "get",
+        "send_ipm": true,
+        "account_prefix": "",
+        "wlan_ac_ip": "198.51.100.1",
+        "wlan_ac_name": "ac-test-01"
+      },
+      "steps": [
+        {
+          "op": "login",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": true,
+            "msg~": "门户跳转确认"
+          },
+          "expect_requests": [
+            {
+              "method": "GET",
+              "path": "/eportal/",
+              "count": 1,
+              "query": {
+                "c": "ACSetting",
+                "a": "Login",
+                "DDDDD": "20260001",
+                "upass": "demo-pass-123",
+                "R1": "0",
+                "R2": "0",
+                "R3": "0",
+                "R6": "0",
+                "para": "00",
+                "0MKKey": "123456",
+                "cmd": "Login",
+                "ip": "192.0.2.45",
+                "mac": "00005e005301",
+                "wlanacip": "198.51.100.1",
+                "wlanacname": "ac-test-01",
+                "ipm": "c000022d"
+              },
+              "query_keys": [
+                "buttonClicked",
+                "redirect_url",
+                "err_flag",
+                "username",
+                "password",
+                "user"
+              ]
+            },
+            {
+              "method": "POST",
+              "path": "/eportal/",
+              "none": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "get_dash_mac_passthrough_and_null_ac",
+      "description": "dashed MAC forwarded verbatim in GET mode; empty AC ip/name become 'null'; no ipm when disabled",
+      "strict": true,
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/eportal/",
+          "query_contains": [
+            "c=ACSetting&a=Login"
+          ],
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "{{BASE_URL}}/3.htm"
+            }
+          }
+        }
+      ],
+      "config": {
+        "protocol": "acsetting",
+        "http_method": "get",
+        "send_ipm": false,
+        "account_prefix": "",
+        "wlan_ac_ip": "",
+        "wlan_ac_name": ""
+      },
+      "steps": [
+        {
+          "op": "login",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00-00-5E-00-53-01"
+          },
+          "expect": {
+            "ok": true
+          },
+          "expect_requests": [
+            {
+              "method": "GET",
+              "path": "/eportal/",
+              "count": 1,
+              "query": {
+                "c": "ACSetting",
+                "a": "Login",
+                "DDDDD": "20260001",
+                "upass": "demo-pass-123",
+                "R1": "0",
+                "R2": "0",
+                "R3": "0",
+                "R6": "0",
+                "para": "00",
+                "0MKKey": "123456",
+                "cmd": "Login",
+                "ip": "192.0.2.45",
+                "mac": "00-00-5E-00-53-01",
+                "wlanacip": "null",
+                "wlanacname": "null"
+              },
+              "query_keys_absent": [
+                "ipm",
+                "hostname",
+                "protocol"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ipm_is_lowercase_hex_of_ipv4",
+      "description": "ipm = 8 lowercase hex digits of client IP across RFC 5737 addresses",
+      "strict": true,
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/eportal/",
+          "query_contains": [
+            "c=ACSetting&a=Login"
+          ],
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "{{BASE_URL}}/3.htm"
+            }
+          }
+        }
+      ],
+      "config": {
+        "protocol": "acsetting",
+        "http_method": "get",
+        "send_ipm": true,
+        "account_prefix": "",
+        "wlan_ac_ip": "198.51.100.1",
+        "wlan_ac_name": "ac-test-01"
+      },
+      "steps": [
+        {
+          "op": "login",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": true
+          },
+          "expect_requests": [
+            {
+              "method": "GET",
+              "path": "/eportal/",
+              "count": 1,
+              "query": {
+                "ipm": "c000022d",
+                "ip": "192.0.2.45"
+              }
+            }
+          ]
+        },
+        {
+          "op": "login",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "198.51.100.255",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": true
+          },
+          "expect_requests": [
+            {
+              "method": "GET",
+              "path": "/eportal/",
+              "count": 1,
+              "query": {
+                "ipm": "c63364ff",
+                "ip": "198.51.100.255"
+              }
+            }
+          ]
+        },
+        {
+          "op": "login",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "203.0.113.7",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": true
+          },
+          "expect_requests": [
+            {
+              "method": "GET",
+              "path": "/eportal/",
+              "count": 1,
+              "query": {
+                "ipm": "cb007107",
+                "ip": "203.0.113.7"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "get_redirect_failures",
+      "description": "2.htm?ErrorMsg= decoding and classification",
+      "strict": true,
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/eportal/",
+          "query_contains": [
+            "c=ACSetting&a=Login"
+          ],
+          "times": 1,
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "{{BASE_URL}}/2.htm?ErrorMsg=1cu6xbvyw9zC67TtzvM%3D&RetCode=1"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/eportal/",
+          "query_contains": [
+            "c=ACSetting&a=Login"
+          ],
+          "times": 1,
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "{{BASE_URL}}/2.htm?ErrorMsg=0%2BC27rK71%2BM%3D"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/eportal/",
+          "query_contains": [
+            "c=ACSetting&a=Login"
+          ],
+          "times": 1,
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "{{BASE_URL}}/2.htm?ErrorMsg=%E4%BD%99%E9%A2%9D%E4%B8%8D%E8%B6%B3"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/eportal/",
+          "query_contains": [
+            "c=ACSetting&a=Login"
+          ],
+          "times": 1,
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "{{BASE_URL}}/2.htm?ErrorMsg=6LSm5Y%2B36KKr56aB55So"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/eportal/",
+          "query_contains": [
+            "c=ACSetting&a=Login"
+          ],
+          "times": 1,
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "{{BASE_URL}}/2.htm?ErrorMsg=fail"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/eportal/",
+          "query_contains": [
+            "c=ACSetting&a=Login"
+          ],
+          "times": 1,
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "{{BASE_URL}}/2.htm?ErrorMsg=error"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/eportal/",
+          "query_contains": [
+            "c=ACSetting&a=Login"
+          ],
+          "times": 1,
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "{{BASE_URL}}/2.htm?ErrorMsg=Fail"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/eportal/",
+          "query_contains": [
+            "c=ACSetting&a=Login"
+          ],
+          "times": 1,
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "{{BASE_URL}}/2.htm?ErrorMsg=Auth"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/eportal/",
+          "query_contains": [
+            "c=ACSetting&a=Login"
+          ],
+          "times": 1,
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "{{BASE_URL}}/2.htm?ErrorMsg=busy"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/eportal/",
+          "query_contains": [
+            "c=ACSetting&a=Login"
+          ],
+          "times": 1,
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "{{BASE_URL}}/2.htm?RetCode=4"
+            }
+          }
+        }
+      ],
+      "config": {
+        "protocol": "acsetting",
+        "http_method": "get",
+        "send_ipm": true,
+        "account_prefix": "",
+        "wlan_ac_ip": "198.51.100.1",
+        "wlan_ac_name": "ac-test-01"
+      },
+      "steps": [
+        {
+          "op": "login",
+          "note": "Base64(GBK) + RetCode=1",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": false,
+            "msg": "账号或密码错误",
+            "ret_code": "1",
+            "failure_kind": "Hard"
+          }
+        },
+        {
+          "op": "login",
+          "note": "Base64(GBK), hard pattern",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": false,
+            "msg": "余额不足",
+            "ret_code": "",
+            "failure_kind": "Hard"
+          }
+        },
+        {
+          "op": "login",
+          "note": "URL-encoded UTF-8 Chinese",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": false,
+            "msg": "余额不足",
+            "failure_kind": "Hard"
+          }
+        },
+        {
+          "op": "login",
+          "note": "Base64(UTF-8)",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": false,
+            "msg": "账号被禁用",
+            "failure_kind": "Soft"
+          }
+        },
+        {
+          "op": "login",
+          "note": "4-char ASCII, not Base64",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": false,
+            "msg": "fail",
+            "failure_kind": "Soft"
+          }
+        },
+        {
+          "op": "login",
+          "note": "5-char ASCII",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": false,
+            "msg": "error",
+            "failure_kind": "Soft"
+          }
+        },
+        {
+          "op": "login",
+          "note": "mixed-case 4-char ASCII",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": false,
+            "msg": "Fail",
+            "failure_kind": "Soft"
+          }
+        },
+        {
+          "op": "login",
+          "note": "mixed-case ASCII with control byte",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": false,
+            "msg": "Auth",
+            "failure_kind": "Soft"
+          }
+        },
+        {
+          "op": "login",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": false,
+            "msg": "busy",
+            "failure_kind": "Soft"
+          }
+        },
+        {
+          "op": "login",
+          "note": "RetCode only",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": false,
+            "msg": "门户拒绝登录（RetCode=4）",
+            "ret_code": "4",
+            "failure_kind": "Hard"
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,257 @@
+{
+  "schema": 1,
+  "id": "probe_gbk_js_redirect_hijack",
+  "kind": "probe",
+  "description": "HTTP 200 hijack pages in native GBK: location.href / window.location.replace / top.location / meta refresh redirects and marker-only pages (Dr.COM 认证登录 / 注销页 / 信息页 / eportal form) all report offline.",
+  "cases": [
+    {
+      "id": "js_and_meta_redirects",
+      "description": "extract_html_redirect over GBK bodies",
+      "strict": true,
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/location_href",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=gbk"
+            },
+            "body_base64": "PGh0bWw+PGhlYWQ+PG1ldGEgaHR0cC1lcXVpdj0iQ29udGVudC1UeXBlIiBjb250ZW50PSJ0ZXh0L2h0bWw7IGNoYXJzZXQ9Z2IyMzEyIj48dGl0bGU+yc/N+MjP1qQ8L3RpdGxlPjwvaGVhZD48Ym9keT48c2NyaXB0IGxhbmd1YWdlPSJqYXZhc2NyaXB0Ij5sb2NhdGlvbi5ocmVmPSJodHRwOi8vMTkyLjAuMi4xL2E3OS5odG0/d2xhbnVzZXJpcD0xOTIuMC4yLjQ1Ijs8L3NjcmlwdD48L2JvZHk+PC9odG1sPg==",
+            "body_note": "GBK: <html><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=gb2312\"><title>上网认证</title></head><body><script language=\"javascript\">location.href=\"http://192.0.2.1/a79.htm?wlanuserip=192.0.2.45\";</script></body></html>"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/window_replace",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=gbk"
+            },
+            "body_base64": "PGh0bWw+PGJvZHk+1f3U2sz416q1vcjP1qTSs8PmPHNjcmlwdD53aW5kb3cubG9jYXRpb24ucmVwbGFjZSgnaHR0cDovLzE5Mi4wLjIuMS9hNzkuaHRtJyk7PC9zY3JpcHQ+PC9ib2R5PjwvaHRtbD4=",
+            "body_note": "GBK: <html><body>正在跳转到认证页面<script>window.location.replace('http://192.0.2.1/a79.htm');</script></body></html>"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/top_location",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=gbk"
+            },
+            "body_base64": "PGh0bWw+PGJvZHk+PHNjcmlwdD50b3AubG9jYXRpb24gPSAiaHR0cDovLzE5Mi4wLjIuMS9lcG9ydGFsL2luZGV4LmpzcCI7PC9zY3JpcHQ+PC9ib2R5PjwvaHRtbD4=",
+            "body_note": "GBK: <html><body><script>top.location = \"http://192.0.2.1/eportal/index.jsp\";</script></body></html>"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/meta_refresh",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=gbk"
+            },
+            "body_base64": "PGh0bWw+PGhlYWQ+PG1ldGEgaHR0cC1lcXVpdj0icmVmcmVzaCIgY29udGVudD0iMDt1cmw9aHR0cDovLzE5Mi4wLjIuMS9hNzkuaHRtIj48L2hlYWQ+PGJvZHk+x+vJ1LryPC9ib2R5PjwvaHRtbD4=",
+            "body_note": "GBK: <html><head><meta http-equiv=\"refresh\" content=\"0;url=http://192.0.2.1/a79.htm\"></head><body>请稍候</body></html>"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/self_location_relative",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=gbk"
+            },
+            "body_base64": "PGh0bWw+PGJvZHk+PHNjcmlwdD5zZWxmLmxvY2F0aW9uID0gIi9wb3J0YWwvaW5kZXguaHRtbCI7PC9zY3JpcHQ+u7bTrcq508PQo9Swzfg8L2JvZHk+PC9odG1sPg==",
+            "body_note": "GBK: <html><body><script>self.location = \"/portal/index.html\";</script>欢迎使用校园网</body></html>"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "check",
+          "note": "location_href",
+          "args": {
+            "url": "{{BASE_URL}}/location_href"
+          },
+          "expect": {
+            "online": false,
+            "reason": "HTTP 200 但页面含门户跳转（HTTP 劫持）",
+            "redirect_url": "http://192.0.2.1/a79.htm?wlanuserip=192.0.2.45"
+          }
+        },
+        {
+          "op": "check",
+          "note": "window_replace",
+          "args": {
+            "url": "{{BASE_URL}}/window_replace"
+          },
+          "expect": {
+            "online": false,
+            "reason": "HTTP 200 但页面含门户跳转（HTTP 劫持）",
+            "redirect_url": "http://192.0.2.1/a79.htm"
+          }
+        },
+        {
+          "op": "check",
+          "note": "top_location",
+          "args": {
+            "url": "{{BASE_URL}}/top_location"
+          },
+          "expect": {
+            "online": false,
+            "reason": "HTTP 200 但页面含门户跳转（HTTP 劫持）",
+            "redirect_url": "http://192.0.2.1/eportal/index.jsp"
+          }
+        },
+        {
+          "op": "check",
+          "note": "meta_refresh",
+          "args": {
+            "url": "{{BASE_URL}}/meta_refresh"
+          },
+          "expect": {
+            "online": false,
+            "reason": "HTTP 200 但页面含门户跳转（HTTP 劫持）",
+            "redirect_url": "http://192.0.2.1/a79.htm"
+          }
+        },
+        {
+          "op": "check",
+          "note": "self_location_relative",
+          "args": {
+            "url": "{{BASE_URL}}/self_location_relative"
+          },
+          "expect": {
+            "online": false,
+            "reason": "HTTP 200 但页面含门户跳转（HTTP 劫持）",
+            "redirect_url": "/portal/index.html"
+          }
+        }
+      ]
+    },
+    {
+      "id": "marker_only_pages",
+      "description": "no redirect, but content matches portal hijack markers",
+      "strict": true,
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/drcom-login",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=gbk"
+            },
+            "body_base64": "PGh0bWw+PGhlYWQ+PHRpdGxlPkRyLkNPTSDIz9aktcfCvDwvdGl0bGU+PC9oZWFkPjxib2R5PsfryuTI69XLusXD3MLrPC9ib2R5PjwvaHRtbD4=",
+            "body_note": "GBK: <html><head><title>Dr.COM 认证登录</title></head><body>请输入账号密码</body></html>"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/logout-page",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=gbk"
+            },
+            "body_base64": "PGh0bWw+PGhlYWQ+PHRpdGxlPteiz/rSszwvdGl0bGU+PC9oZWFkPjwvaHRtbD4=",
+            "body_note": "GBK: <html><head><title>注销页</title></head></html>"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/info-page",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=gbk"
+            },
+            "body_base64": "PGh0bWw+PGhlYWQ+PHRpdGxlPtDFz6LSszwvdGl0bGU+PC9oZWFkPjwvaHRtbD4=",
+            "body_note": "GBK: <html><head><title>信息页</title></head></html>"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/eportal-form",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=gbk"
+            },
+            "body_base64": "PGh0bWw+PGZvcm0gYWN0aW9uPSIvZXBvcnRhbC8/Yz1BQ1NldHRpbmcmYT1Mb2dpbiIgbWV0aG9kPSJwb3N0Ij48L2Zvcm0+PC9odG1sPg==",
+            "body_note": "GBK: <html><form action=\"/eportal/?c=ACSetting&a=Login\" method=\"post\"></form></html>"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/utf8-logout-page",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=utf-8"
+            },
+            "body_text": "<html><title>注销页</title></html>"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "check",
+          "args": {
+            "url": "{{BASE_URL}}/drcom-login"
+          },
+          "expect": {
+            "online": false,
+            "reason": "HTTP 200 但内容实为门户页（HTTP 劫持）",
+            "redirect_url": ""
+          }
+        },
+        {
+          "op": "check",
+          "args": {
+            "url": "{{BASE_URL}}/logout-page"
+          },
+          "expect": {
+            "online": false,
+            "reason~": "门户页"
+          }
+        },
+        {
+          "op": "check",
+          "args": {
+            "url": "{{BASE_URL}}/info-page"
+          },
+          "expect": {
+            "online": false,
+            "reason~": "门户页"
+          }
+        },
+        {
+          "op": "check",
+          "args": {
+            "url": "{{BASE_URL}}/eportal-form"
+          },
+          "expect": {
+            "online": false,
+            "reason~": "门户页"
+          }
+        },
+        {
+          "op": "check",
+          "note": "UTF-8 variant",
+          "args": {
+            "url": "{{BASE_URL}}/utf8-logout-page"
+          },
+          "expect": {
+            "online": false,
+            "reason~": "门户页"
+          }
+        }
+      ]
+    }
+  ]
+}

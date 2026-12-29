@@ -96,6 +96,70 @@ jobs:
               if proc.returncode == 0 and proc.stdout.strip():
                   sys.exit(f'Privacy leak detected ({desc}):\n{proc.stdout}')
           print('[OK] Privacy & secret scan passed (0 leaks)')
+
+          # 5. Verify offline protocol replay fixtures (JSON, unique IDs, privacy & schema)
+          import base64
+          replay_dir = pathlib.Path('crates/halcyon-core/tests/fixtures/protocol_replay')
+          replay_files = sorted(replay_dir.glob('*.json'))
+          assert replay_files, f'No protocol replay fixtures found in {replay_dir}'
+          valid_kinds = {'portal', 'probe', 'discovery', 'selfservice'}
+          seen_fixture_ids = set()
+          seen_case_ids = set()
+          ip_re = re.compile(r'\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b')
+          domain_re = re.compile(r'(?i)\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:edu\.cn|edu|com\.cn|cn)\b')
+          path_re = re.compile(r'(?i)\b[a-z]:\\{1,2}(?:users|documents and settings|all_project|windows)|/home/[a-z0-9_.-]+|/Users/[A-Za-z0-9_.-]+')
+          dpapi_re = re.compile(r'(?i)dpapi(?:-lm)?:')
+          id_re = re.compile(r'\b\d{8,12}\b')
+          pwd_re = re.compile(r'(?i)(?:password|upass|user_password)(?:"\s*:\s*"|=)([^&\s"\\]*)')
+          mac_re = re.compile(r'\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b')
+          for fp in replay_files:
+              raw = fp.read_text(encoding='utf-8').lstrip('\ufeff')
+              doc = json.loads(raw)
+              assert doc.get('schema') == 1, f'{fp.name}: unsupported schema {doc.get("schema")!r}'
+              kind = doc.get('kind', '')
+              assert kind in valid_kinds, f'{fp.name}: invalid kind {kind!r}'
+              assert fp.name.startswith(f'{kind}_'), f'{fp.name}: filename must start with {kind}_'
+              fid = doc.get('id', '')
+              assert fid == fp.stem and fid not in seen_fixture_ids, f'{fp.name}: invalid or duplicate fixture id {fid!r}'
+              seen_fixture_ids.add(fid)
+              cases = doc.get('cases')
+              assert isinstance(cases, list) and cases, f'{fp.name}: cases must be a non-empty list'
+              scan_chunks = [raw]
+              for c in cases:
+                  cid = c.get('id', '')
+                  assert cid and cid not in seen_case_ids, f'{fp.name}: invalid or duplicate case id {cid!r}'
+                  seen_case_ids.add(cid)
+                  for rt in c.get('routes', []):
+                      b64 = rt.get('response', {}).get('body_base64')
+                      if b64 is not None:
+                          decoded_bytes = base64.b64decode(b64.strip(), validate=True)
+                          try:
+                              scan_chunks.append(decoded_bytes.decode('utf-8'))
+                          except UnicodeDecodeError:
+                              scan_chunks.append(decoded_bytes.decode('gb18030', errors='replace'))
+              blob = '\n'.join(scan_chunks)
+              for m in ip_re.finditer(blob):
+                  a, b, c_oct, d = (int(m.group(i)) for i in range(1, 5))
+                  allowed = (
+                      (a, b, c_oct, d) in {(127, 0, 0, 1), (0, 0, 0, 0)}
+                      or (a, b, c_oct) in {(192, 0, 2), (198, 51, 100), (203, 0, 113)}
+                  )
+                  assert allowed, f'{fp.name}: non-RFC5737 IPv4 {m.group(0)!r}'
+              m = domain_re.search(blob)
+              assert not m, f'{fp.name}: real-looking domain {m.group(0)!r}'
+              m = path_re.search(blob)
+              assert not m, f'{fp.name}: local path {m.group(0)!r}'
+              assert not dpapi_re.search(blob), f'{fp.name}: DPAPI ciphertext marker found'
+              for m in id_re.finditer(blob):
+                  s = m.group(0)
+                  assert (len(s) == 8 and s.startswith('2026')) or set(s) == {'0'}, f'{fp.name}: suspicious id {s!r}'
+              for m in pwd_re.finditer(blob):
+                  pw = m.group(1)
+                  assert pw in {'', '***', '123'} or pw.startswith('demo-pass-'), f'{fp.name}: non-demo password {pw!r}'
+              for m in mac_re.finditer(blob):
+                  mac = m.group(0).replace(':', '-').lower()
+                  assert mac.startswith('00-00-5e-00-53-') or mac == '00-00-00-00-00-00', f'{fp.name}: non-RFC7042 MAC {m.group(0)!r}'
+          print(f'[OK] Protocol replay fixtures verified ({len(replay_files)} files, {len(seen_case_ids)} cases, 0 leaks)')
           PY
 
   linux:

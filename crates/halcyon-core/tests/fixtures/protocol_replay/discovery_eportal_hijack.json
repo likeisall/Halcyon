@@ -1,0 +1,241 @@
+{
+  "schema": 1,
+  "id": "discovery_eportal_hijack",
+  "kind": "discovery",
+  "description": "302 captive-portal hijack => Dr.COM ePortal discovery: captures wlanuserip / wlanacip / wlanacname / wlanusermac, a41.js port+jsVersion, loadConfig (account_prefix=1 => auto), script-scraped self-service verification, and strips query strings from notes.",
+  "cases": [
+    {
+      "id": "captive_302_to_eportal",
+      "description": "no hint at all: everything comes from the 302 Location",
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/generate_204",
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "{{BASE_URL}}/a79.htm?wlanuserip=192.0.2.45&wlanacip=198.51.100.1&wlanacname=ac-test-01&wlanusermac=00-00-5E-00-53-01"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html"
+            },
+            "body_text": "<html><head><script src=\"/a41.js\"></script></head><body>Dr.COM eportal</body></html>"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/a41.js",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/javascript"
+            },
+            "body_text": "var epHTTPPort = {{PORT}};\nvar jsVersion = \"4.2.1\";"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/eportal/portal/page/loadConfig",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/javascript; charset=utf-8"
+            },
+            "body_text": "{\"data\":{\"login_method\":1,\"en_md5\":0,\"account_prefix\":1,\"program_index\":\"prog01\",\"page_index\":\"page01\"}}"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/eportal/extern/prog01/page01/pc.js",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/javascript"
+            },
+            "body_text": "var selfUrl = \"{{BASE_URL}}/Self/login\";"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/Self/login/",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html"
+            },
+            "body_text": "<html><form action=\"/Self/login/verify\" method=\"post\"><input name=\"checkcode\" value=\"cc-1\"><div id=\"randomDiv\" class=\"hide\"></div></form></html>"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "discover",
+          "expect": {
+            "portal_found": true,
+            "portal_scheme": "http",
+            "portal_host": "127.0.0.1",
+            "portal_port": "{{PORT}}",
+            "insecure_tls": false,
+            "protocol": "eportal",
+            "http_method": "get",
+            "account_prefix": "auto",
+            "js_version": "4.2.1",
+            "wlan_user_ip": "192.0.2.45",
+            "wlan_ac_ip": "198.51.100.1",
+            "wlan_ac_name": "ac-test-01",
+            "wlan_user_mac": "00005e005301",
+            "portal_config": {
+              "login_method": 1,
+              "en_md5": 0,
+              "account_prefix": 1
+            },
+            "unsupported_vendor": "",
+            "already_online": false,
+            "self_service_found": true,
+            "self_service_url": "{{BASE_URL}}/Self",
+            "self_service_source~": "登录页脚本提取",
+            "notes~": [
+              "强制门户探测命中：{{BASE_URL}}/a79.htm",
+              "已确认门户：http://127.0.0.1:{{PORT}}",
+              "已确认自助服务：{{BASE_URL}}/Self"
+            ],
+            "notes!~": [
+              "wlanuserip",
+              "ac-test-01"
+            ]
+          },
+          "expect_requests": [
+            {
+              "method": "GET",
+              "path": "/generate_204",
+              "count": 1
+            },
+            {
+              "method": "GET",
+              "path": "/a41.js",
+              "count": 1
+            },
+            {
+              "method": "GET",
+              "path": "/eportal/portal/page/loadConfig",
+              "count": 1
+            },
+            {
+              "method": "GET",
+              "path": "/eportal/extern/prog01/page01/pc.js",
+              "count": 1
+            },
+            {
+              "method": "GET",
+              "path": "/Self/login/",
+              "count": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "manual_hint_with_direct_internet",
+      "description": "204 probe => already_online; hint host still verified via loadConfig; account_prefix=0 => no prefix",
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/generate_204",
+          "response": {
+            "status": 204
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/eportal/portal/page/loadConfig",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/javascript; charset=utf-8"
+            },
+            "body_text": "{\"login_method\":1,\"en_md5\":0,\"account_prefix\":0,\"program_index\":\"p\",\"page_index\":\"g\"}"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "discover",
+          "args": {
+            "portal_hint": "{{HOST}}:{{PORT}}"
+          },
+          "expect": {
+            "portal_found": true,
+            "portal_host": "127.0.0.1",
+            "portal_port": "{{PORT}}",
+            "protocol": "eportal",
+            "account_prefix": "",
+            "js_version": "4.1.3",
+            "already_online": true,
+            "wlan_ac_ip": "",
+            "portal_config": {
+              "login_method": 1,
+              "account_prefix": 0
+            },
+            "protocol_warnings#": 0,
+            "notes~": [
+              "已可直接访问外网",
+              "来源=手动输入"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "loadconfig_warnings",
+      "description": "login_method != 1 and en_md5 != 0 are recorded as protocol warnings",
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/generate_204",
+          "response": {
+            "status": 204
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/eportal/portal/page/loadConfig",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/javascript; charset=utf-8"
+            },
+            "body_text": "{\"login_method\":2,\"en_md5\":1,\"account_prefix\":1,\"program_index\":\"p\",\"page_index\":\"g\"}"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "discover",
+          "args": {
+            "portal_hint": "{{HOST}}:{{PORT}}"
+          },
+          "expect": {
+            "portal_found": true,
+            "protocol": "eportal",
+            "portal_config": {
+              "login_method": 2,
+              "en_md5": 1
+            },
+            "protocol_warnings~": [
+              "login_method=2",
+              "en_md5=1"
+            ],
+            "protocol_warnings#": 2
+          }
+        }
+      ]
+    }
+  ]
+}

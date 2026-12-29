@@ -1,0 +1,157 @@
+{
+  "schema": 1,
+  "id": "probe_captive_302_portal",
+  "kind": "probe",
+  "description": "302-style captive portals: redirect to configured portal host => '被重定向到认证门户'; to another host => query-free safe reason (no leakage of wlanuserip etc.), relative Location, 303/307 and missing Location.",
+  "cases": [
+    {
+      "id": "redirect_to_configured_portal",
+      "description": "Location host == portal_host => offline, reason names portal, redirect_url keeps full captured URL",
+      "strict": true,
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/captive",
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "http://192.0.2.1/a79.htm?wlanuserip=192.0.2.45&wlanacip=198.51.100.1"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/captive307",
+          "response": {
+            "status": 307,
+            "headers": {
+              "Location": "http://192.0.2.1/a79.htm"
+            }
+          }
+        }
+      ],
+      "options": {
+        "portal_host": "192.0.2.1"
+      },
+      "steps": [
+        {
+          "op": "check",
+          "args": {
+            "url": "{{BASE_URL}}/captive"
+          },
+          "expect": {
+            "online": false,
+            "reason": "被重定向到认证门户",
+            "redirect_url": "http://192.0.2.1/a79.htm?wlanuserip=192.0.2.45&wlanacip=198.51.100.1"
+          }
+        },
+        {
+          "op": "check",
+          "note": "307 behaves the same",
+          "args": {
+            "url": "{{BASE_URL}}/captive307"
+          },
+          "expect": {
+            "online": false,
+            "reason": "被重定向到认证门户"
+          }
+        }
+      ]
+    },
+    {
+      "id": "redirect_to_unknown_host",
+      "description": "Location host != portal_host => offline with query-free reason",
+      "strict": true,
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/captive",
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "http://198.51.100.7/login?wlanuserip=192.0.2.45"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/relative",
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "/portal/auth?token=demo"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/see-other",
+          "response": {
+            "status": 303,
+            "headers": {
+              "Location": "http://198.51.100.7/x"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/no-location",
+          "response": {
+            "status": 302
+          }
+        }
+      ],
+      "options": {
+        "portal_host": "192.0.2.1"
+      },
+      "steps": [
+        {
+          "op": "check",
+          "args": {
+            "url": "{{BASE_URL}}/captive"
+          },
+          "expect": {
+            "online": false,
+            "reason": "HTTP 302 重定向到 http://198.51.100.7/login",
+            "redirect_url": "http://198.51.100.7/login?wlanuserip=192.0.2.45",
+            "reason!~": "wlanuserip"
+          }
+        },
+        {
+          "op": "check",
+          "note": "relative Location resolved against probe URL",
+          "args": {
+            "url": "{{BASE_URL}}/relative"
+          },
+          "expect": {
+            "online": false,
+            "reason": "HTTP 302 重定向到 http://127.0.0.1/portal/auth",
+            "redirect_url": "{{BASE_URL}}/portal/auth?token=demo"
+          }
+        },
+        {
+          "op": "check",
+          "args": {
+            "url": "{{BASE_URL}}/see-other"
+          },
+          "expect": {
+            "online": false,
+            "reason~": "HTTP 303"
+          }
+        },
+        {
+          "op": "check",
+          "note": "302 without Location",
+          "args": {
+            "url": "{{BASE_URL}}/no-location"
+          },
+          "expect": {
+            "online": false,
+            "reason": "HTTP 302",
+            "redirect_url": ""
+          }
+        }
+      ]
+    }
+  ]
+}

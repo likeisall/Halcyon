@@ -1,0 +1,318 @@
+{
+  "schema": 1,
+  "id": "probe_https_upgrade_boundary",
+  "kind": "probe",
+  "description": "Same-host HTTP->HTTPS upgrade is online ONLY for 301/302/307/308, default HTTPS port, non-portal path and non-portal host; every other redirect shape stays offline.",
+  "cases": [
+    {
+      "id": "upgrade_is_online",
+      "description": "same host, https, default port",
+      "strict": true,
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/up302",
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "https://127.0.0.1/ok"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/up301",
+          "response": {
+            "status": 301,
+            "headers": {
+              "Location": "https://127.0.0.1/ok"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/up307",
+          "response": {
+            "status": 307,
+            "headers": {
+              "Location": "https://127.0.0.1/ok"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/up308",
+          "response": {
+            "status": 308,
+            "headers": {
+              "Location": "https://127.0.0.1/ok"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/up-443",
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "https://127.0.0.1:443/ok"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/up-query",
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "https://127.0.0.1/ok?x=1"
+            }
+          }
+        }
+      ],
+      "options": {
+        "portal_host": "192.0.2.1"
+      },
+      "steps": [
+        {
+          "op": "check",
+          "note": "/up302",
+          "args": {
+            "url": "{{BASE_URL}}/up302"
+          },
+          "expect": {
+            "online": true,
+            "reason": "HTTP 302 同主机 HTTPS 升级（在线）",
+            "redirect_url": ""
+          }
+        },
+        {
+          "op": "check",
+          "note": "/up301",
+          "args": {
+            "url": "{{BASE_URL}}/up301"
+          },
+          "expect": {
+            "online": true,
+            "reason": "HTTP 301 同主机 HTTPS 升级（在线）",
+            "redirect_url": ""
+          }
+        },
+        {
+          "op": "check",
+          "note": "/up307",
+          "args": {
+            "url": "{{BASE_URL}}/up307"
+          },
+          "expect": {
+            "online": true,
+            "reason": "HTTP 307 同主机 HTTPS 升级（在线）",
+            "redirect_url": ""
+          }
+        },
+        {
+          "op": "check",
+          "note": "/up308",
+          "args": {
+            "url": "{{BASE_URL}}/up308"
+          },
+          "expect": {
+            "online": true,
+            "reason": "HTTP 308 同主机 HTTPS 升级（在线）",
+            "redirect_url": ""
+          }
+        },
+        {
+          "op": "check",
+          "note": "/up-443",
+          "args": {
+            "url": "{{BASE_URL}}/up-443"
+          },
+          "expect": {
+            "online": true,
+            "reason": "HTTP 302 同主机 HTTPS 升级（在线）",
+            "redirect_url": ""
+          }
+        },
+        {
+          "op": "check",
+          "note": "/up-query",
+          "args": {
+            "url": "{{BASE_URL}}/up-query"
+          },
+          "expect": {
+            "online": true,
+            "reason": "HTTP 302 同主机 HTTPS 升级（在线）",
+            "redirect_url": ""
+          }
+        }
+      ]
+    },
+    {
+      "id": "upgrade_lookalikes_are_offline",
+      "description": "303, explicit port, other host, portal-looking path, http->http relative",
+      "strict": true,
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/up303",
+          "response": {
+            "status": 303,
+            "headers": {
+              "Location": "https://127.0.0.1/ok"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/up-port",
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "https://127.0.0.1:8443/ok"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/up-host",
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "https://198.51.100.9/ok"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/up-eportal",
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "https://127.0.0.1/eportal/index.jsp"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/up-drcom",
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "https://127.0.0.1/drcom/login"
+            }
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/rel",
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "/ok"
+            }
+          }
+        }
+      ],
+      "options": {
+        "portal_host": "192.0.2.1"
+      },
+      "steps": [
+        {
+          "op": "check",
+          "args": {
+            "url": "{{BASE_URL}}/up303"
+          },
+          "expect": {
+            "online": false,
+            "reason": "HTTP 303 重定向到 https://127.0.0.1/ok"
+          }
+        },
+        {
+          "op": "check",
+          "note": ":8443 is not a plain upgrade",
+          "args": {
+            "url": "{{BASE_URL}}/up-port"
+          },
+          "expect": {
+            "online": false,
+            "reason": "HTTP 302 重定向到 https://127.0.0.1/ok"
+          }
+        },
+        {
+          "op": "check",
+          "args": {
+            "url": "{{BASE_URL}}/up-host"
+          },
+          "expect": {
+            "online": false,
+            "reason": "HTTP 302 重定向到 https://198.51.100.9/ok"
+          }
+        },
+        {
+          "op": "check",
+          "args": {
+            "url": "{{BASE_URL}}/up-eportal"
+          },
+          "expect": {
+            "online": false,
+            "reason~": "https://127.0.0.1/eportal/index.jsp"
+          }
+        },
+        {
+          "op": "check",
+          "args": {
+            "url": "{{BASE_URL}}/up-drcom"
+          },
+          "expect": {
+            "online": false,
+            "reason~": "https://127.0.0.1/drcom/login"
+          }
+        },
+        {
+          "op": "check",
+          "note": "relative http redirect is not an upgrade",
+          "args": {
+            "url": "{{BASE_URL}}/rel"
+          },
+          "expect": {
+            "online": false,
+            "reason": "HTTP 302 重定向到 http://127.0.0.1/ok"
+          }
+        }
+      ]
+    },
+    {
+      "id": "upgrade_to_portal_host_is_not_online",
+      "description": "when portal_host IS the probed host, an https redirect means portal",
+      "strict": true,
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/up302",
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "https://127.0.0.1/ok"
+            }
+          }
+        }
+      ],
+      "options": {
+        "portal_host": "127.0.0.1"
+      },
+      "steps": [
+        {
+          "op": "check",
+          "args": {
+            "url": "{{BASE_URL}}/up302"
+          },
+          "expect": {
+            "online": false,
+            "reason": "被重定向到认证门户"
+          }
+        }
+      ]
+    }
+  ]
+}

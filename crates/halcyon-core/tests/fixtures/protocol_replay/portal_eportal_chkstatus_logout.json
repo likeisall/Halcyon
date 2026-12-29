@@ -1,0 +1,249 @@
+{
+  "schema": 1,
+  "id": "portal_eportal_chkstatus_logout",
+  "kind": "portal",
+  "description": "Dr.COM ePortal session status (/drcom/chkstatus billing flow/time/uid/IPs) and logout (/eportal/portal/logout + /drcom/logout fallback).",
+  "cases": [
+    {
+      "id": "chkstatus_session_parsing",
+      "description": "/drcom/chkstatus JSONP: flow/time/actt as numbers or strings, result=1|ok => online, result=0 => offline, garbage => None",
+      "strict": true,
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/drcom/chkstatus",
+          "times": 1,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/javascript; charset=utf-8"
+            },
+            "body_text": "dr1002({\"result\":1,\"uid\":\"20260001\",\"flow\":\"2048\",\"time\":120,\"actt\":3600,\"v4ip\":\"192.0.2.45\",\"v6ip\":\"2001:db8::45\"});"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/drcom/chkstatus",
+          "times": 1,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/javascript; charset=utf-8"
+            },
+            "body_text": "dr1002({\"result\":\"ok\",\"uid\":\"20260001\",\"flow\":0});"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/drcom/chkstatus",
+          "times": 1,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/javascript; charset=utf-8"
+            },
+            "body_text": "dr1002({\"result\":0});"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/drcom/chkstatus",
+          "times": 1,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html"
+            },
+            "body_text": "<html>login</html>"
+          }
+        }
+      ],
+      "config": {
+        "protocol": "eportal",
+        "account_prefix": "",
+        "login_method": 1,
+        "terminal_type": 1,
+        "wlan_ac_ip": "198.51.100.1",
+        "wlan_ac_name": "ac-test-01",
+        "js_version": "4.1.3"
+      },
+      "steps": [
+        {
+          "op": "session_status",
+          "expect": {
+            "session": {
+              "online": true,
+              "uid": "20260001",
+              "used_flow_kb": 2048,
+              "used_time_minutes": 120,
+              "session_duration_sec": 3600,
+              "ipv4": "192.0.2.45",
+              "ipv6": "2001:db8::45"
+            }
+          },
+          "expect_requests": [
+            {
+              "method": "GET",
+              "path": "/drcom/chkstatus",
+              "count": 1,
+              "query": {
+                "callback": "dr1002"
+              }
+            }
+          ]
+        },
+        {
+          "op": "session_status",
+          "note": "result=\"ok\"",
+          "expect": {
+            "session": {
+              "online": true,
+              "uid": "20260001",
+              "used_flow_kb": 0
+            }
+          }
+        },
+        {
+          "op": "session_status",
+          "note": "result=0",
+          "expect": {
+            "session": {
+              "online": false,
+              "uid": ""
+            }
+          }
+        },
+        {
+          "op": "session_status",
+          "note": "non-JSON body => None",
+          "expect": {
+            "session": null
+          }
+        }
+      ]
+    },
+    {
+      "id": "logout_query_shape",
+      "description": "eportal logout hits /eportal/portal/logout with neutral drcom/123 credentials and session ip/mac",
+      "strict": true,
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/eportal/portal/logout",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/javascript; charset=utf-8"
+            },
+            "body_text": "dr1003({\"result\":1,\"msg\":\"Logout success\",\"ret_code\":0});"
+          }
+        }
+      ],
+      "config": {
+        "protocol": "eportal",
+        "account_prefix": "",
+        "login_method": 1,
+        "terminal_type": 1,
+        "wlan_ac_ip": "198.51.100.1",
+        "wlan_ac_name": "ac-test-01",
+        "js_version": "4.1.3"
+      },
+      "steps": [
+        {
+          "op": "logout",
+          "args": {
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": true,
+            "msg": "Logout success"
+          },
+          "expect_requests": [
+            {
+              "method": "GET",
+              "path": "/eportal/portal/logout",
+              "count": 1,
+              "query": {
+                "callback": "dr1003",
+                "login_method": "1",
+                "user_account": "drcom",
+                "user_password": "123",
+                "ac_logout": "0",
+                "register_mode": "1",
+                "wlan_user_ip": "192.0.2.45",
+                "wlan_user_mac": "00005e005301",
+                "wlan_vlan_id": "0",
+                "wlan_ac_ip": "198.51.100.1",
+                "wlan_ac_name": "ac-test-01",
+                "jsVersion": "4.1.3"
+              },
+              "query_keys": [
+                "v"
+              ]
+            },
+            {
+              "method": "GET",
+              "path": "/drcom/logout",
+              "none": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "eportal_logout_falls_back_to_drcom",
+      "description": "when /eportal/portal/logout fails to return usable JSON, adapter falls back to /drcom/logout",
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/drcom/logout",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/javascript; charset=utf-8"
+            },
+            "body_text": "dr1004({\"result\":1,\"msg\":\"注销成功\"})"
+          }
+        }
+      ],
+      "config": {
+        "protocol": "eportal",
+        "account_prefix": "",
+        "login_method": 1,
+        "terminal_type": 1,
+        "wlan_ac_ip": "198.51.100.1",
+        "wlan_ac_name": "ac-test-01",
+        "js_version": "4.1.3"
+      },
+      "steps": [
+        {
+          "op": "logout",
+          "args": {
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": true,
+            "msg": "注销成功"
+          },
+          "expect_requests": [
+            {
+              "method": "GET",
+              "path": "/eportal/portal/logout",
+              "count": 1
+            },
+            {
+              "method": "GET",
+              "path": "/drcom/logout",
+              "count": 1,
+              "query": {
+                "callback": "dr1004"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

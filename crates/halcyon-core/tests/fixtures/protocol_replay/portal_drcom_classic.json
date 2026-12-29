@@ -1,0 +1,391 @@
+{
+  "schema": 1,
+  "id": "portal_drcom_classic",
+  "kind": "portal",
+  "description": "Classic Dr.COM /drcom/login: GET JSONP (callback=dr1003) success/failure, optional ipm and prefix, POST form (DDDDD/upass/0MKKey + Referer), HTML Msg= replies and /drcom/logout.",
+  "cases": [
+    {
+      "id": "get_jsonp_success",
+      "description": "GET /drcom/login with callback=dr1003, DDDDD, upass and 0MKKey=123456",
+      "strict": true,
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/drcom/login",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/javascript; charset=utf-8"
+            },
+            "body_text": "dr1003({\"result\":1,\"msg\":\"ok\"})"
+          }
+        }
+      ],
+      "config": {
+        "protocol": "drcom",
+        "http_method": "get",
+        "send_ipm": false,
+        "account_prefix": "",
+        "wlan_ac_ip": "198.51.100.1",
+        "wlan_ac_name": "ac-test-01",
+        "login_method": 0
+      },
+      "steps": [
+        {
+          "op": "login",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": true,
+            "msg": "ok"
+          },
+          "expect_requests": [
+            {
+              "method": "GET",
+              "path": "/drcom/login",
+              "count": 1,
+              "query": {
+                "DDDDD": "20260001",
+                "upass": "demo-pass-123",
+                "R1": "0",
+                "R2": "0",
+                "R3": "0",
+                "R6": "0",
+                "para": "00",
+                "0MKKey": "123456",
+                "wlanuserip": "192.0.2.45",
+                "wlanacip": "198.51.100.1",
+                "wlanacname": "ac-test-01",
+                "callback": "dr1003"
+              },
+              "query_keys_absent": [
+                "ipm",
+                "mac",
+                "user_account",
+                "c"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "get_with_ipm_and_prefix",
+      "description": "send_ipm=true adds ipm=hex(ip); explicit ,0, prefix applies to DDDDD",
+      "strict": true,
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/drcom/login",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/javascript; charset=utf-8"
+            },
+            "body_text": "dr1003({\"result\":1,\"msg\":\"ok\"})"
+          }
+        }
+      ],
+      "config": {
+        "protocol": "drcom",
+        "http_method": "get",
+        "send_ipm": true,
+        "account_prefix": ",0,",
+        "wlan_ac_ip": "198.51.100.1",
+        "wlan_ac_name": "ac-test-01",
+        "login_method": 0
+      },
+      "steps": [
+        {
+          "op": "login",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": true
+          },
+          "expect_requests": [
+            {
+              "method": "GET",
+              "path": "/drcom/login",
+              "count": 1,
+              "query": {
+                "DDDDD": ",0,20260001",
+                "upass": "demo-pass-123",
+                "R1": "0",
+                "R2": "0",
+                "R3": "0",
+                "R6": "0",
+                "para": "00",
+                "0MKKey": "123456",
+                "wlanuserip": "192.0.2.45",
+                "wlanacip": "198.51.100.1",
+                "wlanacname": "ac-test-01",
+                "callback": "dr1003",
+                "ipm": "c000022d"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "get_failures",
+      "description": "JSONP failure (hard pattern), already-online ret_code, HTML Msg=01 page, 302 -> 3.htm",
+      "strict": true,
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/drcom/login",
+          "times": 1,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/javascript; charset=utf-8"
+            },
+            "body_text": "dr1003({\"result\":0,\"msg\":\"账号或密码错误\"})"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/drcom/login",
+          "times": 1,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/javascript; charset=utf-8"
+            },
+            "body_text": "dr1003({\"result\":0,\"msg\":\"该账号正在使用中\",\"ret_code\":2})"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/drcom/login",
+          "times": 1,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=gbk"
+            },
+            "body_base64": "PGh0bWw+PHNjcmlwdD5Nc2c9MDE7bXNnYT0nJzs8L3NjcmlwdD48L2h0bWw+",
+            "body_note": "GBK: <html><script>Msg=01;msga='';</script></html>"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/drcom/login",
+          "times": 1,
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "{{BASE_URL}}/3.htm"
+            }
+          }
+        }
+      ],
+      "config": {
+        "protocol": "drcom",
+        "http_method": "get",
+        "send_ipm": false,
+        "account_prefix": "",
+        "wlan_ac_ip": "198.51.100.1",
+        "wlan_ac_name": "ac-test-01",
+        "login_method": 0
+      },
+      "steps": [
+        {
+          "op": "login",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": false,
+            "failure_kind": "Hard",
+            "msg~": "密码错误"
+          }
+        },
+        {
+          "op": "login",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": false,
+            "failure_kind": "AlreadyOnline",
+            "ret_code": "2"
+          }
+        },
+        {
+          "op": "login",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": false,
+            "failure_kind": "Hard",
+            "ret_code": "1",
+            "msg": "账号或密码错误（或账号受限）"
+          }
+        },
+        {
+          "op": "login",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": true,
+            "msg~": "门户跳转确认"
+          }
+        }
+      ]
+    },
+    {
+      "id": "post_form_login",
+      "description": "http_method=post: no callback/query, urlencoded form body, Referer = <base>/",
+      "strict": true,
+      "routes": [
+        {
+          "method": "POST",
+          "path": "/drcom/login",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=gbk"
+            },
+            "body_base64": "PGh0bWw+PGJvZHk+xPrS0b6ts8m5prXHwrw8L2JvZHk+PC9odG1sPg==",
+            "body_note": "GBK: <html><body>您已经成功登录</body></html>"
+          }
+        }
+      ],
+      "config": {
+        "protocol": "drcom",
+        "http_method": "post",
+        "send_ipm": false,
+        "account_prefix": "",
+        "wlan_ac_ip": "198.51.100.1",
+        "wlan_ac_name": "ac-test-01",
+        "login_method": 0
+      },
+      "steps": [
+        {
+          "op": "login",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": true,
+            "msg~": "HTML 页确认"
+          },
+          "expect_requests": [
+            {
+              "method": "POST",
+              "path": "/drcom/login",
+              "count": 1,
+              "query_keys_absent": [
+                "callback",
+                "DDDDD"
+              ],
+              "form": {
+                "DDDDD": "20260001",
+                "upass": "demo-pass-123",
+                "R1": "0",
+                "R2": "0",
+                "R3": "0",
+                "R6": "0",
+                "para": "00",
+                "0MKKey": "123456",
+                "wlanuserip": "192.0.2.45",
+                "wlanacip": "198.51.100.1",
+                "wlanacname": "ac-test-01"
+              },
+              "form_keys_absent": [
+                "callback"
+              ],
+              "headers": {
+                "referer": "{{BASE_URL}}/",
+                "content-type": "application/x-www-form-urlencoded"
+              }
+            },
+            {
+              "method": "GET",
+              "path": "/drcom/login",
+              "none": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "logout_classic",
+      "description": "classic logout = GET /drcom/logout?callback=dr1004 on the portal host",
+      "strict": true,
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/drcom/logout",
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/javascript; charset=utf-8"
+            },
+            "body_text": "dr1004({\"result\":1,\"msg\":\"注销成功\"})"
+          }
+        }
+      ],
+      "config": {
+        "protocol": "drcom",
+        "http_method": "get",
+        "send_ipm": false,
+        "account_prefix": "",
+        "wlan_ac_ip": "198.51.100.1",
+        "wlan_ac_name": "ac-test-01",
+        "login_method": 0
+      },
+      "steps": [
+        {
+          "op": "logout",
+          "args": {
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": true,
+            "msg": "注销成功"
+          },
+          "expect_requests": [
+            {
+              "method": "GET",
+              "path": "/drcom/logout",
+              "count": 1,
+              "query": {
+                "callback": "dr1004"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
