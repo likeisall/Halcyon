@@ -162,6 +162,9 @@ jobs:
           print(f'[OK] Protocol replay fixtures verified ({len(replay_files)} files, {len(seen_case_ids)} cases, 0 leaks)')
           PY
 
+      - name: Verify Scoop & Winget manifest generator
+        run: python3 tools/gen_manifests.py --verify
+
   linux:
     name: Linux Headless (clippy + test + release)
     runs-on: ubuntu-latest

@@ -64,19 +64,31 @@ pub fn resolve_data_dir(explicit: Option<&Path>) -> PathBuf {
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
-            #[cfg(windows)]
-            if is_under_program_files(parent) {
-                if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-                    let p = PathBuf::from(local_app_data).join("Halcyon");
-                    if !p.as_os_str().is_empty() {
-                        return p;
-                    }
-                }
-            }
-            return parent.to_path_buf();
+            return resolve_data_dir_from_exe_dir(parent);
         }
     }
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+pub fn resolve_data_dir_from_exe_dir(parent: &Path) -> PathBuf {
+    // Scoop installation (`persist: "data"`) creates a directory junction at `<app>/data`.
+    if parent.join("manifest.json").is_file()
+        && parent.join("data").is_dir()
+        && !parent.join("config.json").is_file()
+        && !parent.join("accounts.txt").is_file()
+    {
+        return parent.join("data");
+    }
+    #[cfg(windows)]
+    if is_under_program_files(parent) {
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+            let p = PathBuf::from(local_app_data).join("Halcyon");
+            if !p.as_os_str().is_empty() {
+                return p;
+            }
+        }
+    }
+    parent.to_path_buf()
 }
 
 #[cfg(windows)]
@@ -638,7 +650,8 @@ struct AppState {
     last_self_service_label: Mutex<Option<String>>,
     last_discovery: Mutex<Option<DiscoveryResult>>,
     last_diag: Mutex<Option<DiagResult>>,
-    last_update: Mutex<Option<UpdateCheckResult>>,
+    last_update: Mutex<Option<(UpdateCheckResult, Instant)>>,
+    update_installing: AtomicBool,
     cfg_lock: Mutex<()>,
 }
 
@@ -735,6 +748,39 @@ fn silent_guard(s: &AppState) -> Option<HttpResponse> {
     None
 }
 
+fn build_update_check_response(s: &AppState, res: &UpdateCheckResult) -> Value {
+    let kind = platform::detect_install_kind(&s.exe_path);
+    let has_verified_setup = res.setup_asset.is_some() && !res.checksums_url.is_empty();
+    let can_install = cfg!(windows)
+        && s.mode != "service"
+        && kind != platform::InstallKind::Scoop
+        && res.ok
+        && res.has_update
+        && has_verified_setup;
+    let install_hint = if !res.ok || !res.has_update {
+        String::new()
+    } else if s.mode == "service" {
+        "Windows 系统服务模式禁止自动执行安装程序，请前往 Releases 页面手动升级".to_string()
+    } else if kind == platform::InstallKind::Scoop {
+        "当前通过 Scoop 安装，请在终端执行 scoop update halcyon 更新".to_string()
+    } else if !cfg!(windows) {
+        "Linux 版本请前往 Releases 或执行 halcyon update --download 下载校验归档包".to_string()
+    } else if !has_verified_setup {
+        "该版本缺少安装程序或 SHA256SUMS.txt，请前往 Releases 页面手动核对下载".to_string()
+    } else if kind == platform::InstallKind::Inno {
+        "将核对 SHA256SUMS.txt 后启动安装器原地覆盖升级（保留配置与账号）".to_string()
+    } else {
+        "当前为便携版：点击可核对 SHA256 后运行安装器，或前往 Releases 手动替换便携包".to_string()
+    };
+    let mut val = serde_json::to_value(res).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("install_kind".into(), json!(kind.as_str()));
+        obj.insert("can_install".into(), json!(can_install));
+        obj.insert("install_hint".into(), json!(install_hint));
+    }
+    val
+}
+
 struct ApiHandler {
     state: Arc<AppState>,
 }
@@ -759,7 +805,12 @@ impl RequestHandler for ApiHandler {
                 let (accounts, accounts_warning) = s.store.load_views();
                 let session = s.last_session.lock().unwrap().clone();
                 let self_service = s.last_self_service.lock().unwrap().clone();
-                let last_update = s.last_update.lock().unwrap().clone();
+                let last_update = s
+                    .last_update
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|(u, _)| build_update_check_response(s, u));
                 let autostart = platform::autostart_is_installed(&s.exe_path);
                 let service = platform::query_service_status();
                 let legacy_dirs = platform::detect_legacy_dirs(&s.data_dir);
@@ -767,6 +818,7 @@ impl RequestHandler for ApiHandler {
                 HttpResponse::ok_json(&json!({
                     "version": VERSION,
                     "mode": s.mode,
+                    "install_kind": platform::detect_install_kind(&s.exe_path).as_str(),
                     "os": std::env::consts::OS,
                     "arch": std::env::consts::ARCH,
                     "is_windows": cfg!(windows),
@@ -1337,8 +1389,151 @@ impl RequestHandler for ApiHandler {
             ("GET" | "POST", "/api/update/check") => {
                 let proxy = platform::system_proxy_url();
                 let res = update::check_latest(VERSION, proxy.as_deref());
-                *s.last_update.lock().unwrap() = Some(res.clone());
-                HttpResponse::ok_json(&res)
+                *s.last_update.lock().unwrap() = Some((res.clone(), Instant::now()));
+                HttpResponse::ok_json(&build_update_check_response(s, &res))
+            }
+
+            ("POST", "/api/update/install") => {
+                if s.mode == "service" || platform::is_local_system() {
+                    return HttpResponse::err_json(
+                        403,
+                        "Windows 系统服务模式下禁止自动下载并执行安装程序，请前往 Releases 页面以普通用户权限手动升级",
+                    );
+                }
+                if !cfg!(windows) {
+                    return HttpResponse::err_json(
+                        400,
+                        "当前平台不支持直接启动 Windows 安装程序，请前往 Releases 或使用 CLI `halcyon update --download` 手动校验下载",
+                    );
+                }
+                #[derive(Deserialize, Default)]
+                struct Body {
+                    #[serde(default)]
+                    force: bool,
+                }
+                let b: Body = req.body_json().unwrap_or_default();
+                let kind = platform::detect_install_kind(&s.exe_path);
+                if kind == platform::InstallKind::Scoop && !b.force {
+                    return HttpResponse::err_json(
+                        400,
+                        "当前实例通过 Scoop 安装，请在终端执行 `scoop update halcyon` 升级以避免双份安装冲突",
+                    );
+                }
+                if s.update_installing
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    return HttpResponse::err_json(409, "正在下载并校验更新，请稍候");
+                }
+                struct ResetFlag<'a>(&'a AtomicBool);
+                impl Drop for ResetFlag<'_> {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::SeqCst);
+                    }
+                }
+                let _guard = ResetFlag(&s.update_installing);
+
+                let proxy = platform::system_proxy_url();
+                let cached = s.last_update.lock().unwrap().clone();
+                let check = match cached {
+                    Some((ref c, checked_at))
+                        if checked_at.elapsed() < Duration::from_secs(15 * 60)
+                            && c.ok
+                            && c.has_update
+                            && c.setup_asset.is_some()
+                            && !c.checksums_url.is_empty() =>
+                    {
+                        c.clone()
+                    }
+                    _ => {
+                        let fresh = update::check_latest(VERSION, proxy.as_deref());
+                        *s.last_update.lock().unwrap() = Some((fresh.clone(), Instant::now()));
+                        fresh
+                    }
+                };
+                if !check.ok {
+                    return HttpResponse::err_json(
+                        502,
+                        if check.error.is_empty() {
+                            "检查更新失败"
+                        } else {
+                            &check.error
+                        },
+                    );
+                }
+                if !check.has_update {
+                    return HttpResponse::err_json(
+                        400,
+                        &format!("当前已是最新版本（v{}）", check.current_version),
+                    );
+                }
+                let Some(ref asset) = check.setup_asset else {
+                    return HttpResponse::err_json(
+                        400,
+                        "该版本未附带 Windows 安装程序（setup.exe），请前往 Releases 页面手动下载",
+                    );
+                };
+                if check.checksums_url.is_empty() {
+                    return HttpResponse::err_json(
+                        400,
+                        "该版本缺少 SHA256SUMS.txt 校验清单，为确保安全已拒绝自动下载，请前往 Releases 核对",
+                    );
+                }
+
+                let staging_dir = s.data_dir.join(".update-staging");
+                update::clean_staging_dir(&staging_dir);
+                let restrict_opt = platform::user_file_restrictor();
+                let verified = match restrict_opt {
+                    Some(ref r) => {
+                        let cb = |p: &Path| r(p);
+                        update::download_and_verify_asset(
+                            asset,
+                            &check.checksums_url,
+                            &staging_dir,
+                            proxy.as_deref(),
+                            Some(&cb),
+                        )
+                    }
+                    None => update::download_and_verify_asset(
+                        asset,
+                        &check.checksums_url,
+                        &staging_dir,
+                        proxy.as_deref(),
+                        None,
+                    ),
+                };
+                let dl = match verified {
+                    Ok(v) => v,
+                    Err(e) => {
+                        s.log.warn(format!("更新包下载/校验失败：{e}"));
+                        return HttpResponse::err_json(502, &e);
+                    }
+                };
+
+                let target_dir = if kind == platform::InstallKind::Inno {
+                    s.exe_path.parent()
+                } else {
+                    None
+                };
+                if let Err(e) = platform::launch_installer(&dl.path, target_dir) {
+                    update::clean_staging_dir(&staging_dir);
+                    s.log.warn(format!("启动更新安装程序失败：{e}"));
+                    return HttpResponse::err_json(500, &e);
+                }
+                s.log.info(format!(
+                    "已校验并启动 v{} 安装程序（SHA256 {}…）",
+                    check.latest_version,
+                    &dl.sha256[..16]
+                ));
+                HttpResponse::ok_json(&json!({
+                    "ok": true,
+                    "version": check.latest_version,
+                    "file_name": dl.file_name,
+                    "sha256": dl.sha256,
+                    "size": dl.size,
+                    "launched": true,
+                    "install_kind": kind.as_str(),
+                }))
             }
 
             ("POST", "/api/hooks/test") => {
@@ -1642,6 +1837,7 @@ pub fn run_daemon(opts: DaemonOptions) -> i32 {
         last_discovery: Mutex::new(None),
         last_diag: Mutex::new(None),
         last_update: Mutex::new(None),
+        update_installing: AtomicBool::new(false),
         cfg_lock: Mutex::new(()),
     });
 
@@ -2094,6 +2290,7 @@ mod tests {
             last_discovery: Mutex::new(None),
             last_diag: Mutex::new(None),
             last_update: Mutex::new(None),
+            update_installing: AtomicBool::new(false),
             cfg_lock: Mutex::new(()),
         });
         (dir, ApiHandler { state })
@@ -2349,5 +2546,38 @@ mod tests {
         assert_eq!(loaded[0].password, "test-secret-pwd!");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn service_mode_blocks_update_install() {
+        let (dir, handler) = make_test_handler("service", Config::default());
+        let resp = handler.handle(&make_req("POST", "/api/update/install", json!({})));
+        assert_eq!(resp.status, 403);
+        let body: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(body.get("ok").and_then(|v| v.as_bool()), Some(false));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn scoop_data_dir_and_install_kind_detection() {
+        let base = std::env::temp_dir().join(format!("cn_scoop_test_{}", random_hex(6)));
+        let app_dir = base.join("scoop").join("apps").join("halcyon").join("3.1.0");
+        let persist_data = app_dir.join("data");
+        fs::create_dir_all(&persist_data).unwrap();
+        fs::write(app_dir.join("manifest.json"), "{}").unwrap();
+
+        assert_eq!(resolve_data_dir_from_exe_dir(&app_dir), persist_data);
+        assert!(platform::is_scoop_dir(&app_dir));
+        #[cfg(windows)]
+        assert_eq!(
+            platform::detect_install_kind(&app_dir.join("Halcyon.exe")),
+            platform::InstallKind::Scoop
+        );
+
+        // If legacy config.json already sits in app root, preserve root dir instead of switching.
+        fs::write(app_dir.join("config.json"), "{}").unwrap();
+        assert_eq!(resolve_data_dir_from_exe_dir(&app_dir), app_dir);
+
+        let _ = fs::remove_dir_all(base);
     }
 }

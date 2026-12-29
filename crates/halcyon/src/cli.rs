@@ -9,9 +9,7 @@ use halcyon_core::config::Config;
 use halcyon_core::diag;
 use halcyon_core::engine::{EngineStatus, LoginEngine, NoopNotifier};
 use halcyon_core::hooks::{run_hook_sync, HookContext, HookEvent};
-use halcyon_core::ipc::IpcClient;
-#[cfg(windows)]
-use halcyon_core::ipc::IpcInfo;
+use halcyon_core::ipc::{IpcClient, IpcInfo};
 use halcyon_core::logging::Logger;
 use halcyon_core::migrate;
 use halcyon_core::netaddr::{NetAddrResolver, NetworkSnapshot};
@@ -51,6 +49,8 @@ struct Flags {
     uid: Option<String>,
     export: Option<String>,
     export_set: bool,
+    download_dir: Option<PathBuf>,
+    download_set: bool,
     anchor: Option<(i32, i32)>,
     theme: Option<String>,
     pipe: Option<String>,
@@ -137,6 +137,15 @@ fn parse_args(raw: &[String]) -> Result<(Vec<String>, Flags), String> {
                     if !peek.starts_with('-') {
                         i += 1;
                         f.export = Some(peek.clone());
+                    }
+                }
+            }
+            "--download" => {
+                f.download_set = true;
+                if let Some(peek) = raw.get(i + 1) {
+                    if !peek.starts_with('-') {
+                        i += 1;
+                        f.download_dir = Some(PathBuf::from(peek));
                     }
                 }
             }
@@ -258,7 +267,8 @@ pub fn run() -> i32 {
         Some("service") => cmd_service(&data_dir, &exe_path, pos.get(1).map(String::as_str), &flags),
         Some("install") => cmd_autostart(&exe_path, true, &flags),
         Some("uninstall") => cmd_autostart(&exe_path, false, &flags),
-        Some("update") => cmd_update(&flags),
+        Some("quit") => cmd_quit(&data_dir, &flags),
+        Some("update") => cmd_update(pos.get(1..).unwrap_or(&[]), &data_dir, &exe_path, &flags),
         Some("version") => {
             if flags.json {
                 print_json(&json!({
@@ -2211,26 +2221,285 @@ fn cmd_autostart(exe_path: &Path, enable: bool, flags: &Flags) -> i32 {
     }
 }
 
-fn cmd_update(flags: &Flags) -> i32 {
+fn cmd_quit(data_dir: &Path, flags: &Flags) -> i32 {
+    let Some(client) = IpcClient::from_dir(data_dir) else {
+        if flags.json {
+            print_json(&json!({ "ok": true, "running": false }));
+        } else {
+            println!("守护进程未运行。");
+        }
+        return 0;
+    };
+    match client.post_json("/api/quit", &json!({})) {
+        Ok(val) => {
+            if val.get("service_running").and_then(|v| v.as_bool()) == Some(true) {
+                if flags.json {
+                    print_json(&val);
+                } else {
+                    println!("当前由 Windows 系统服务运行，已跳过退出用户守护。");
+                }
+                return 0;
+            }
+            // Wait briefly for daemon IPC file removal / clean shutdown.
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && IpcInfo::read(data_dir).is_some() {
+                thread::sleep(Duration::from_millis(60));
+            }
+            if flags.json {
+                print_json(&json!({ "ok": true, "stopped": true }));
+            } else {
+                println!("已通知 Halcyon 守护进程退出。");
+            }
+            0
+        }
+        Err(e) => {
+            print_err(flags.json, &e);
+            1
+        }
+    }
+}
+
+fn cmd_update(args: &[String], data_dir: &Path, exe_path: &Path, flags: &Flags) -> i32 {
+    let sub = args.first().map(|s| s.to_ascii_lowercase());
+    let want_install = matches!(sub.as_deref(), Some("install"));
+    let want_download = flags.download_set || matches!(sub.as_deref(), Some("download"));
+    if want_install && want_download {
+        print_err(flags.json, "--install 与 --download 不能同时使用");
+        return 2;
+    }
+    if let Some(ref s) = sub {
+        if s != "install" && s != "download" && s != "check" {
+            print_err(
+                flags.json,
+                &format!("未知 update 子命令：{s}（支持 check / --install / --download [目录]）"),
+            );
+            return 2;
+        }
+    }
+
+    let kind = platform::detect_install_kind(exe_path);
     let proxy = platform::system_proxy_url();
     let res = update::check_latest(VERSION, proxy.as_deref());
-    if flags.json {
-        print_json(&res);
-        return if res.ok { 0 } else { 1 };
-    }
     if !res.ok {
-        eprintln!("{}", res.error);
+        if flags.json {
+            print_json(&res);
+        } else {
+            eprintln!("{}", res.error);
+        }
         return 1;
     }
-    if res.has_update {
-        println!(
-            "发现新版本：v{}（当前 v{}）\n下载地址：{}",
-            res.latest_version, res.current_version, res.release_url
-        );
-    } else {
-        println!("当前已是最新版本（v{}）。", res.current_version);
+
+    if !want_install && !want_download {
+        if flags.json {
+            let mut v = serde_json::to_value(&res).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("install_kind".into(), json!(kind.as_str()));
+            }
+            print_json(&v);
+            return 0;
+        }
+        if res.has_update {
+            println!(
+                "发现新版本：v{}（当前 v{}）\n发布页面：{}",
+                res.latest_version, res.current_version, res.release_url
+            );
+            match kind {
+                platform::InstallKind::Scoop => {
+                    println!("提示：当前通过 Scoop 安装，建议运行 `scoop update halcyon` 更新。");
+                }
+                platform::InstallKind::Inno if cfg!(windows) => {
+                    if res.setup_asset.is_some() && !res.checksums_url.is_empty() {
+                        println!("原地升级：运行 `Halcyon update --install`（将校验 SHA256 后拉起安装器）");
+                    }
+                }
+                platform::InstallKind::Portable if cfg!(windows) => {
+                    if res.setup_asset.is_some() && !res.checksums_url.is_empty() {
+                        println!(
+                            "可选升级：运行 `Halcyon update --install` 校验并启动安装器，或 `--download` 校验下载便携包"
+                        );
+                    }
+                }
+                _ => {
+                    if res.linux_asset.is_some() && !res.checksums_url.is_empty() {
+                        println!("校验下载：运行 `halcyon update --download` 下载并核对 SHA256SUMS.txt");
+                    }
+                }
+            }
+        } else {
+            println!("当前已是最新版本（v{}）。", res.current_version);
+        }
+        return 0;
     }
-    0
+
+    if !res.has_update && !flags.force {
+        if flags.json {
+            print_json(&json!({
+                "ok": true,
+                "has_update": false,
+                "current_version": res.current_version,
+                "latest_version": res.latest_version,
+            }));
+        } else {
+            println!("当前已是最新版本（v{}），无需更新。", res.current_version);
+        }
+        return 0;
+    }
+
+    if res.checksums_url.is_empty() {
+        print_err(flags.json, "该版本未附带 SHA256SUMS.txt，为确保安全已中止下载");
+        return 1;
+    }
+
+    if want_download {
+        let asset = if cfg!(windows) {
+            if kind == platform::InstallKind::Portable {
+                res.portable_asset.as_ref().or(res.setup_asset.as_ref())
+            } else {
+                res.setup_asset.as_ref().or(res.portable_asset.as_ref())
+            }
+        } else {
+            res.linux_asset.as_ref()
+        };
+        let Some(asset) = asset else {
+            print_err(flags.json, "该版本未提供当前平台对应的发行包");
+            return 1;
+        };
+        let dest_dir = flags
+            .download_dir
+            .clone()
+            .or_else(|| {
+                if sub.as_deref() == Some("download") {
+                    args.get(1).map(PathBuf::from)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| data_dir.to_path_buf()));
+        if !flags.json {
+            println!("正在下载并校验 {} …", asset.name);
+        }
+        match update::download_and_verify_asset(
+            asset,
+            &res.checksums_url,
+            &dest_dir,
+            proxy.as_deref(),
+            None,
+        ) {
+            Ok(dl) => {
+                if flags.json {
+                    print_json(&json!({
+                        "ok": true,
+                        "version": res.latest_version,
+                        "file_name": dl.file_name,
+                        "path": dl.path.display().to_string(),
+                        "sha256": dl.sha256,
+                        "size": dl.size,
+                    }));
+                } else {
+                    println!(
+                        "SHA256 校验通过！\n文件：{}\n大小：{} 字节\nSHA256：{}",
+                        dl.path.display(),
+                        dl.size,
+                        dl.sha256
+                    );
+                }
+                0
+            }
+            Err(e) => {
+                print_err(flags.json, &e);
+                1
+            }
+        }
+    } else {
+        // want_install
+        if !cfg!(windows) {
+            print_err(
+                flags.json,
+                "当前平台不支持直接启动 Windows 安装程序，请使用 `halcyon update --download`",
+            );
+            return 4;
+        }
+        let ipc_is_service = IpcInfo::read(data_dir).is_some_and(|i| i.mode == "service");
+        let svc_running = platform::query_service_status().running;
+        if ipc_is_service || svc_running || platform::is_local_system() {
+            print_err(
+                flags.json,
+                "检测到 Windows 系统服务运行中或处于 LocalSystem 权限，禁止自动下载并执行安装程序，请以普通用户权限手动升级",
+            );
+            return 4;
+        }
+        if kind == platform::InstallKind::Scoop && !flags.force {
+            print_err(
+                flags.json,
+                "当前通过 Scoop 安装，请运行 `scoop update halcyon` 更新（或附加 --force 强制使用安装器）",
+            );
+            return 4;
+        }
+        let Some(ref asset) = res.setup_asset else {
+            print_err(flags.json, "该版本未提供 Windows 安装程序（setup.exe）");
+            return 1;
+        };
+        let staging_dir = data_dir.join(".update-staging");
+        update::clean_staging_dir(&staging_dir);
+        let restrict_opt = platform::user_file_restrictor();
+        if !flags.json {
+            println!("正在下载并核对 SHA256SUMS.txt（{}）…", asset.name);
+        }
+        let verified = match restrict_opt {
+            Some(ref r) => {
+                let cb = |p: &Path| r(p);
+                update::download_and_verify_asset(
+                    asset,
+                    &res.checksums_url,
+                    &staging_dir,
+                    proxy.as_deref(),
+                    Some(&cb),
+                )
+            }
+            None => update::download_and_verify_asset(
+                asset,
+                &res.checksums_url,
+                &staging_dir,
+                proxy.as_deref(),
+                None,
+            ),
+        };
+        let dl = match verified {
+            Ok(v) => v,
+            Err(e) => {
+                print_err(flags.json, &e);
+                return 1;
+            }
+        };
+        let target_dir = if kind == platform::InstallKind::Inno {
+            exe_path.parent()
+        } else {
+            None
+        };
+        if let Err(e) = platform::launch_installer(&dl.path, target_dir) {
+            update::clean_staging_dir(&staging_dir);
+            print_err(flags.json, &e);
+            return 1;
+        }
+        if flags.json {
+            print_json(&json!({
+                "ok": true,
+                "version": res.latest_version,
+                "file_name": dl.file_name,
+                "sha256": dl.sha256,
+                "size": dl.size,
+                "launched": true,
+                "install_kind": kind.as_str(),
+            }));
+        } else {
+            println!(
+                "SHA256 校验通过（{}…），已启动 v{} 安装程序。",
+                &dl.sha256[..16],
+                res.latest_version
+            );
+        }
+        0
+    }
 }
 
 fn print_help() {
@@ -2259,7 +2528,8 @@ fn print_help() {
   migrate <旧版目录>                  从 WinUI 3 / Go v1 目录安全导入（先备份）
   service <status|install|uninstall>  管理 Windows 系统服务（登录前联网）
   install / uninstall                 开启 / 关闭当前用户开机自启
-  update                              手动检查 GitHub Releases 最新版本
+  update [--install|--download [目录]] 手动检查更新 / SHA256 校验后升级或下载
+  quit                                优雅退出当前用户态守护与托盘
   daemon [--headless] [--open-ui]     启动后台守护进程
   ui / panel                          独立打开主窗口 / Mini 悬浮窗
   version / help                      显示版本 / 帮助
@@ -2324,5 +2594,25 @@ mod tests {
         let (code, msg) = extract_ipc_error_detail(raw);
         assert_eq!(code, Some(403));
         assert!(msg.contains("系统服务模式"));
+    }
+
+    #[test]
+    fn parse_args_supports_update_flags() {
+        let raw1: Vec<String> = ["update", "--install", "--json"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let (pos1, flags1) = parse_args(&raw1).unwrap();
+        assert_eq!(pos1, vec!["update", "install"]);
+        assert!(flags1.json);
+
+        let raw2: Vec<String> = ["update", "--download", "out_dir"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let (pos2, flags2) = parse_args(&raw2).unwrap();
+        assert_eq!(pos2, vec!["update"]);
+        assert!(flags2.download_set);
+        assert_eq!(flags2.download_dir.as_deref(), Some(Path::new("out_dir")));
     }
 }

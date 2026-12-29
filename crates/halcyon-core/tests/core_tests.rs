@@ -41,7 +41,11 @@ use halcyon_core::selfservice::{
     is_captcha_visible, resolve_url, SelfServiceAccountInfo, SelfServiceClient,
 };
 use halcyon_core::traffic::{is_virtual_adapter, CounterReader, CounterSample, TrafficMonitor};
-use halcyon_core::update::is_newer;
+use halcyon_core::update::{
+    check_url, check_url_for_test, download_and_verify_asset, download_and_verify_asset_for_test,
+    is_trusted_download_url, is_trusted_release_url, is_newer, parse_sha256sums, sha256_file,
+    sha256_hex, Sha256, UpdateAsset,
+};
 use halcyon_core::util::{format_local_hm, ipv4_to_hex, local_date_time, random_hex};
 
 fn temp_dir(tag: &str) -> PathBuf {
@@ -2745,5 +2749,285 @@ fn engine_hooks_are_edge_triggered_and_respect_hooks_allowed() {
     assert_eq!(final_lines, vec!["offline:paused", "login:online"]);
 
     let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn sha256_fips_180_4_vectors_and_streaming() {
+    // Empty input
+    assert_eq!(
+        sha256_hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    // "abc"
+    assert_eq!(
+        sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    // 56-byte boundary (triggers extra padding block)
+    assert_eq!(
+        sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+    // Multi-block streaming chunks + file hash
+    let payload: Vec<u8> = (0..10_000).map(|i| (i * 31 % 251) as u8).collect();
+    let expected = sha256_hex(&payload);
+    let mut h = Sha256::new();
+    for chunk in payload.chunks(17) {
+        h.update(chunk);
+    }
+    assert_eq!(h.finalize_hex(), expected);
+
+    let dir = temp_dir("sha256_file");
+    let f = dir.join("sample.bin");
+    fs::write(&f, &payload).unwrap();
+    assert_eq!(sha256_file(&f).unwrap(), expected);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn parse_sha256sums_and_trusted_url_policy() {
+    let h1 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let h2 = "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789";
+    let sums = format!(
+        "\u{feff}# comment\n\
+         {h1}  Halcyon-3.1.0-win-x64-setup.exe\n\
+         {h2} *./Halcyon-3.1.0-win-x64-portable.zip\n\
+         notahash  Halcyon-3.1.0-win-x64-setup.exe\n\
+         {h1}  Halcyon/Halcyon.exe\n"
+    );
+    assert_eq!(
+        parse_sha256sums(&sums, "Halcyon-3.1.0-win-x64-setup.exe").as_deref(),
+        Some(h1)
+    );
+    assert_eq!(
+        parse_sha256sums(&sums, "Halcyon-3.1.0-win-x64-portable.zip").as_deref(),
+        Some(h2.to_ascii_lowercase().as_str())
+    );
+    assert_eq!(parse_sha256sums(&sums, "Halcyon.exe"), None);
+    assert_eq!(parse_sha256sums(&sums, "missing.exe"), None);
+
+    // Trusted URL allowlist
+    assert!(is_trusted_release_url(
+        "https://github.com/likeisall/Halcyon/releases/download/v3.1.0/Halcyon-3.1.0-win-x64-setup.exe"
+    ));
+    assert!(is_trusted_release_url(
+        "https://api.github.com/repos/likeisall/Halcyon/releases/latest"
+    ));
+    assert!(is_trusted_download_url(
+        "https://objects.githubusercontent.com/github-production-release-asset-123/file"
+    ));
+    assert!(is_trusted_download_url(
+        "https://release-assets.githubusercontent.com/abc/file"
+    ));
+
+    // Rejected URLs (HTTP downgrade, foreign repo, spoofed host, userinfo)
+    assert!(!is_trusted_release_url(
+        "http://github.com/likeisall/Halcyon/releases/download/v3.1.0/a.exe"
+    ));
+    assert!(!is_trusted_release_url(
+        "https://github.com/attacker/Halcyon/releases/download/v3.1.0/a.exe"
+    ));
+    assert!(!is_trusted_download_url(
+        "https://objects.githubusercontent.com.evil.example/file"
+    ));
+    assert!(!is_trusted_download_url(
+        "https://user:pass@github.com/likeisall/Halcyon/releases/download/v3.1.0/a.exe"
+    ));
+    assert!(!is_trusted_download_url("https://evil.example/payload.exe"));
+    assert!(!is_trusted_release_url(
+        "https://github.com:8443/likeisall/Halcyon/releases/download/v3.1.0/a.exe"
+    ));
+    assert!(!is_trusted_download_url(
+        "https://objects.githubusercontent.com:8443/abc/file"
+    ));
+    // SemVer 2.0 numeric prerelease ordering
+    assert!(is_newer("3.1.0-beta.2", "3.1.0-beta.10"));
+    assert!(!is_newer("3.1.0-beta.10", "3.1.0-beta.2"));
+}
+
+#[test]
+fn update_check_and_verified_download_end_to_end() {
+    let installer_bytes = b"MZ-FAKE-HALCYON-SETUP-PAYLOAD-3.1.0-TEST".to_vec();
+    let installer_sha = sha256_hex(&installer_bytes);
+    let tampered_bytes = b"MZ-TAMPERED-INSTALLER-BYTES".to_vec();
+    let oversized_bytes = vec![0x5Au8; 4096];
+    let oversized_sha = sha256_hex(&oversized_bytes);
+
+    let sums_ok = format!(
+        "{installer_sha}  Halcyon-3.1.0-win-x64-setup.exe\n\
+         {oversized_sha}  Halcyon-3.1.0-big.exe\n"
+    );
+    let sums_missing = format!("{installer_sha}  other-file.zip\n");
+
+    let ib = installer_bytes.clone();
+    let tb = tampered_bytes.clone();
+    let ob = oversized_bytes.clone();
+    let s_ok = sums_ok.clone();
+    let s_miss = sums_missing.clone();
+
+    let port_slot = Arc::new(std::sync::atomic::AtomicU16::new(0));
+    let port_in = port_slot.clone();
+    let srv = MockHttp::start(move |_method, path, _body| {
+        match path {
+            "/latest" => {
+                // Uses loopback URLs so check_url accepts local assets, plus an evil asset that must be ignored.
+                let host = format!("127.0.0.1:{}", port_in.load(Ordering::SeqCst));
+                let body = format!(
+                    r#"{{
+                        "tag_name": "v3.1.0",
+                        "html_url": "https://github.com/likeisall/Halcyon/releases/tag/v3.1.0",
+                        "published_at": "2026-12-29T12:00:00Z",
+                        "body": "Release 3.1.0 notes",
+                        "assets": [
+                            {{"name":"SHA256SUMS.txt","size":128,"browser_download_url":"http://{host}/sums"}},
+                            {{"name":"Halcyon-3.1.0-win-x64-setup.exe","size":{},"browser_download_url":"http://{host}/setup-redir"}},
+                            {{"name":"Halcyon-3.1.0-win-x64-portable.zip","size":1024,"browser_download_url":"https://evil.example/fake.zip"}}
+                        ]
+                    }}"#,
+                    ib.len()
+                );
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+            }
+            "/sums" => format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                s_ok.len(),
+                s_ok
+            ),
+            "/sums-missing" => format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                s_miss.len(),
+                s_miss
+            ),
+            "/setup-redir" => {
+                "HTTP/1.1 302 Found\r\nLocation: /setup-real\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            }
+            "/setup-evil-redir" => {
+                "HTTP/1.1 302 Found\r\nLocation: https://evil.example/bad.exe\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            }
+            "/setup-real" => {
+                let s = String::from_utf8_lossy(&ib);
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    ib.len(),
+                    s
+                )
+            }
+            "/setup-tampered" => {
+                let s = String::from_utf8_lossy(&tb);
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    tb.len(),
+                    s
+                )
+            }
+            "/setup-big" => {
+                let s = String::from_utf8_lossy(&ob);
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    ob.len(),
+                    s
+                )
+            }
+            _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_string(),
+        }
+    });
+    port_slot.store(srv.port, Ordering::SeqCst);
+
+    // 1. Production check_url refuses loopback HTTP; check_url_for_test parses assets and strips untrusted ones
+    let prod_check = check_url(&format!("http://127.0.0.1:{}/latest", srv.port), "3.0.1", None);
+    assert!(!prod_check.ok);
+    let res = check_url_for_test(&format!("http://127.0.0.1:{}/latest", srv.port), "3.0.1", None);
+    assert!(res.ok, "check_url error: {}", res.error);
+    assert!(res.has_update);
+    assert_eq!(res.latest_version, "3.1.0");
+    assert!(res.setup_asset.is_some());
+    assert!(res.portable_asset.is_none(), "untrusted external asset URL must be rejected");
+    assert!(!res.checksums_url.is_empty());
+
+    // 2. Production API must refuse local HTTP URLs
+    let dir = temp_dir("update_dl");
+    let setup = res.setup_asset.clone().unwrap();
+    let prod_err = download_and_verify_asset(&setup, &res.checksums_url, &dir, None, None)
+        .expect_err("production download must refuse non-HTTPS/non-GitHub URLs");
+    assert!(prod_err.contains("不受信任"), "unexpected err: {prod_err}");
+
+    // 3. Verified download with 302 redirect succeeds and matches SHA-256
+    let dl = download_and_verify_asset_for_test(&setup, &res.checksums_url, &dir, 1024 * 1024)
+        .expect("verified download should succeed");
+    assert_eq!(dl.sha256, installer_sha);
+    assert_eq!(dl.size, installer_bytes.len() as u64);
+    assert_eq!(fs::read(&dl.path).unwrap(), installer_bytes);
+
+    // 4. Tampered payload fails SHA-256 and leaves no files behind
+    let dir_bad = temp_dir("update_tampered");
+    let tampered_asset = UpdateAsset {
+        name: "Halcyon-3.1.0-win-x64-setup.exe".into(),
+        url: format!("http://127.0.0.1:{}/setup-tampered", srv.port),
+        size: tampered_bytes.len() as u64,
+    };
+    let err = download_and_verify_asset_for_test(
+        &tampered_asset,
+        &res.checksums_url,
+        &dir_bad,
+        1024 * 1024,
+    )
+    .expect_err("tampered bytes must fail SHA256");
+    assert!(err.contains("SHA256 校验不匹配"), "unexpected err: {err}");
+    assert_eq!(
+        fs::read_dir(&dir_bad).unwrap().count(),
+        0,
+        "temp files must be deleted on checksum mismatch"
+    );
+
+    // 5. Missing entry in SHA256SUMS.txt aborts
+    let err = download_and_verify_asset_for_test(
+        &setup,
+        &format!("http://127.0.0.1:{}/sums-missing", srv.port),
+        &dir_bad,
+        1024 * 1024,
+    )
+    .expect_err("missing checksum entry must fail");
+    assert!(err.contains("未找到"), "unexpected err: {err}");
+
+    // 6. Redirect to untrusted domain is blocked
+    let evil_redir_asset = UpdateAsset {
+        name: "Halcyon-3.1.0-win-x64-setup.exe".into(),
+        url: format!("http://127.0.0.1:{}/setup-evil-redir", srv.port),
+        size: 64,
+    };
+    let err = download_and_verify_asset_for_test(
+        &evil_redir_asset,
+        &res.checksums_url,
+        &dir_bad,
+        1024 * 1024,
+    )
+    .expect_err("redirect to untrusted host must be blocked");
+    assert!(err.contains("不受信任"), "unexpected err: {err}");
+
+    // 7. Oversized stream aborts and removes temp file
+    let big_asset = UpdateAsset {
+        name: "Halcyon-3.1.0-big.exe".into(),
+        url: format!("http://127.0.0.1:{}/setup-big", srv.port),
+        size: 0, // pretend size unknown in metadata, verify streaming limit
+    };
+    let err =
+        download_and_verify_asset_for_test(&big_asset, &res.checksums_url, &dir_bad, 1024)
+            .expect_err("streaming size cap must abort");
+    assert!(err.contains("安全上限"), "unexpected err: {err}");
+    assert_eq!(
+        fs::read_dir(&dir_bad).unwrap().count(),
+        0,
+        "temp files must be deleted on size overflow"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+    let _ = fs::remove_dir_all(dir_bad);
 }
 

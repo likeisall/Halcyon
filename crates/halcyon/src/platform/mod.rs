@@ -37,6 +37,80 @@ pub struct ServiceStatus {
     pub account: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InstallKind {
+    Inno,
+    Scoop,
+    Portable,
+    Linux,
+}
+
+impl InstallKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inno => "inno",
+            Self::Scoop => "scoop",
+            Self::Portable => "portable",
+            Self::Linux => "linux",
+        }
+    }
+}
+
+pub fn is_scoop_dir(dir: &Path) -> bool {
+    if !dir.join("manifest.json").is_file() {
+        return false;
+    }
+    let norm = dir
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    norm.contains("/scoop/apps/halcyon/") || norm.ends_with("/scoop/apps/halcyon")
+}
+
+pub fn detect_install_kind(exe_path: &Path) -> InstallKind {
+    #[cfg(not(windows))]
+    {
+        let _ = exe_path;
+        InstallKind::Linux
+    }
+    #[cfg(windows)]
+    {
+        if let Some(dir) = exe_path.parent() {
+            if is_scoop_dir(dir) {
+                return InstallKind::Scoop;
+            }
+            if security::is_inno_install_dir(dir) {
+                return InstallKind::Inno;
+            }
+        }
+        InstallKind::Portable
+    }
+}
+
+pub fn launch_installer(installer_path: &Path, target_dir: Option<&Path>) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        security::launch_installer(installer_path, target_dir)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (installer_path, target_dir);
+        Err("当前平台不支持直接启动 Windows 安装程序，请使用 --download 下载校验归档包".to_string())
+    }
+}
+
+pub fn is_local_system() -> bool {
+    #[cfg(windows)]
+    {
+        security::is_local_system()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 pub fn init_runtime() {
     #[cfg(windows)]
     {

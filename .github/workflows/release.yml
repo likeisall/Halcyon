@@ -114,12 +114,17 @@ jobs:
           path: dist-linux/halcyon-*-linux-x64.tar.gz
 
   publish:
-    name: Publish GitHub Release
+    name: Publish GitHub Release & Package Manifests
     needs: [build-windows, build-linux]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
 
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
       - name: Download Windows artifacts
         uses: actions/download-artifact@v8
         with:
@@ -144,6 +149,27 @@ jobs:
           rm -f SHA256SUMS.win.txt
           cat SHA256SUMS.txt
 
+      - name: Generate Winget & Scoop manifests
+        run: |
+          VERSION="${{ github.ref_name }}"
+          VERSION="${VERSION#v}"
+          python3 tools/gen_manifests.py \
+            --version "$VERSION" \
+            --sums release-out/SHA256SUMS.txt \
+            --repo "${{ github.repository }}" \
+            --out-winget release-out/winget \
+            --out-scoop release-out/halcyon.scoop.json
+          python3 - "$VERSION" <<'PY'
+          import pathlib, sys, zipfile
+          ver = sys.argv[1]
+          src = pathlib.Path("release-out/winget")
+          dst = pathlib.Path(f"release-out/Halcyon-{ver}-winget-manifests.zip")
+          with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zf:
+              for p in sorted(src.glob("*.yaml")):
+                  zf.write(p, p.name)
+          print(f"Packed {dst}")
+          PY
+
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -153,6 +179,7 @@ jobs:
             release-out/Halcyon-*-win-x64-setup.exe
             release-out/Halcyon-*-win-x64-portable.zip
             release-out/halcyon-*-linux-x64.tar.gz
+            release-out/Halcyon-*-winget-manifests.zip
             release-out/SHA256SUMS.txt
           )
           if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
@@ -163,3 +190,63 @@ jobs:
               --title "Halcyon $TAG" \
               --generate-notes
           fi
+
+      - name: Sync Scoop bucket manifest (bucket/halcyon.json)
+        if: ${{ !contains(github.ref_name, '-') }}
+        run: |
+          TAG="${{ github.ref_name }}"
+          NEW_VER="${TAG#v}"
+          DEFAULT_BRANCH="${{ github.event.repository.default_branch }}"
+          if [ -z "$DEFAULT_BRANCH" ]; then DEFAULT_BRANCH="v3-rust"; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin "$DEFAULT_BRANCH"
+          git checkout -B "$DEFAULT_BRANCH" "origin/$DEFAULT_BRANCH"
+          SHOULD_UPDATE=$(python3 - "$NEW_VER" <<'PY'
+          import json, pathlib, sys
+          def parse(v):
+              core = v.split("-", 1)[0]
+              return tuple(int(x) for x in core.split(".")[:3])
+          new_v = parse(sys.argv[1])
+          p = pathlib.Path("bucket/halcyon.json")
+          if not p.is_file():
+              print("yes")
+          else:
+              cur = json.loads(p.read_text(encoding="utf-8")).get("version", "0.0.0")
+              print("yes" if new_v >= parse(cur) else "no")
+          PY
+          )
+          if [ "$SHOULD_UPDATE" != "yes" ]; then
+            echo "Skipping Scoop manifest sync: ${NEW_VER} is older than current bucket/halcyon.json."
+          else
+            mkdir -p bucket
+            cp release-out/halcyon.scoop.json bucket/halcyon.json
+            python3 tools/gen_manifests.py --verify --repo "${{ github.repository }}"
+            if git diff --quiet -- bucket/halcyon.json; then
+              echo "Scoop manifest already up to date."
+            else
+              git add -- bucket/halcyon.json
+              git commit -m "chore(scoop): update halcyon manifest to ${TAG} [skip ci]"
+              git push origin "HEAD:${DEFAULT_BRANCH}" || echo "::warning::Failed to push bucket/halcyon.json (check branch protection)."
+            fi
+          fi
+
+      - name: Check Winget PAT availability
+        id: winget_cfg
+        env:
+          WINGET_PAT: ${{ secrets.WINGET_PAT }}
+        run: |
+          if [ -n "$WINGET_PAT" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Submit Winget PR (optional, requires WINGET_PAT secret)
+        if: ${{ !contains(github.ref_name, '-') && steps.winget_cfg.outputs.enabled == 'true' }}
+        continue-on-error: true
+        uses: vedantmgoyal9/winget-releaser@v2
+        with:
+          identifier: likeisall.Halcyon
+          installers-regex: 'Halcyon-.*-win-x64-setup\.exe$'
+          token: ${{ secrets.WINGET_PAT }}

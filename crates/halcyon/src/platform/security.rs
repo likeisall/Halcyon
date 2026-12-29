@@ -133,6 +133,77 @@ pub fn open_url(raw_url: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Checks whether `dir` looks like an Inno Setup installation of Halcyon.
+pub fn is_inno_install_dir(dir: &Path) -> bool {
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for ent in rd.flatten() {
+            let name = ent.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.starts_with("unins") && name.ends_with(".exe") && ent.path().is_file() {
+                return true;
+            }
+        }
+    }
+    const UNINST_KEY: &str =
+        r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{B4E7C1A2-8D9F-4E3B-A6C5-1F2E3D4C5B6A}_is1";
+    if let Some(loc) = read_hkcu_string(UNINST_KEY, "InstallLocation") {
+        let a = normalize_win_path(dir);
+        let b = normalize_win_path(Path::new(&loc));
+        if !a.is_empty() && a == b {
+            return true;
+        }
+    }
+    false
+}
+
+fn normalize_win_path(p: &Path) -> String {
+    let raw = std::fs::canonicalize(p)
+        .unwrap_or_else(|_| p.to_path_buf())
+        .to_string_lossy()
+        .to_string();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    stripped
+        .trim()
+        .trim_end_matches(['\\', '/'])
+        .replace('/', "\\")
+        .to_ascii_lowercase()
+}
+
+/// Launches a SHA256-verified Inno Setup installer directly via CreateProcess (never via cmd.exe).
+pub fn launch_installer(installer_path: &Path, target_dir: Option<&Path>) -> Result<(), String> {
+    if !installer_path.is_file() {
+        return Err("已校验的安装程序不存在".to_string());
+    }
+    let is_exe = installer_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+    if !is_exe {
+        return Err("仅允许启动 .exe 安装程序".to_string());
+    }
+    let mut cmd = Command::new(installer_path);
+    if let Some(dir) = target_dir {
+        let raw = dir.to_string_lossy();
+        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        let trimmed = stripped.trim_end_matches(['\\', '/']);
+        let clean = if trimmed.len() == 2 && trimmed.ends_with(':') {
+            format!("{trimmed}\\")
+        } else {
+            trimmed.to_string()
+        };
+        if !clean.is_empty() {
+            cmd.arg(format!("/DIR={clean}"));
+        }
+    }
+    cmd.spawn()
+        .map_err(|e| format!("启动安装程序失败：{e}"))?;
+    Ok(())
+}
+
+/// Returns true when the current process runs as Windows LocalSystem (`S-1-5-18`).
+pub fn is_local_system() -> bool {
+    current_user_sid_string().is_some_and(|sid| sid.eq_ignore_ascii_case("S-1-5-18"))
+}
+
 pub fn is_light_taskbar() -> bool {
     read_hkcu_dword(
         r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",

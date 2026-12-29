@@ -202,7 +202,7 @@
   }
 
   const state = {
-    version: '3.0.1',
+    version: '3.1.0',
     mode: 'user',
     isWindows: true,
     status: null,
@@ -237,7 +237,10 @@
     hooksAllowed: true,
     lowBalanceAlert: null,
     lastDiscovery: null,
+    installKind: 'portable',
+    lastUpdate: null,
     updateUrl: '',
+    updateInstalling: false,
     cfgDirty: false,
     dragIdx: -1,
   };
@@ -2202,7 +2205,7 @@
     tag.textContent = svc.state_text || '未安装';
     tag.className = `tag ${svc.running ? 'ok' : (svc.installed ? 'warn' : '')}`;
     btn.textContent = svc.installed ? '卸载服务' : '安装服务';
-    $('updateSub').textContent = `当前版本 v${state.version} · 仅手动查询 GitHub Releases`;
+    renderUpdateState();
 
     const lc = $('legacyChips');
     if (state.legacyDirs && state.legacyDirs.length) {
@@ -3102,19 +3105,45 @@
       btn.textContent = '检查中…';
       try {
         const r = await api('/api/update/check', { method: 'POST', body: {} });
-        if (!r.ok) {
-          $('updateSub').textContent = r.error || '检查更新失败';
-          $('updateOpenBtn').hidden = true;
-        } else if (r.has_update) {
-          $('updateSub').textContent = `发现新版本 v${r.latest_version}（当前 v${r.current_version}）`;
-          state.updateUrl = r.release_url;
-          $('updateOpenBtn').hidden = false;
-        } else {
-          $('updateSub').textContent = `当前已是最新版本（v${r.current_version}）`;
-          $('updateOpenBtn').hidden = true;
-        }
+        state.lastUpdate = r;
+        if (r.install_kind) state.installKind = r.install_kind;
+        renderUpdateState();
       } catch (e) { toast(e.message); }
       finally { btn.disabled = false; btn.textContent = '检查更新'; }
+    });
+    $('updateInstallBtn').addEventListener('click', async () => {
+      if (state.updateInstalling) return;
+      const r = state.lastUpdate;
+      if (!r || !r.has_update || !r.can_install) return;
+      state.updateInstalling = true;
+      const btn = $('updateInstallBtn');
+      const chkBtn = $('updateCheckBtn');
+      const origText = btn.textContent;
+      btn.disabled = true;
+      chkBtn.disabled = true;
+      btn.textContent = '下载校验中…';
+      $('updateSub').textContent = `正在下载 v${r.latest_version} 并核对 SHA256SUMS.txt…`;
+      const box = $('updateNoteBox');
+      box.hidden = false;
+      box.textContent = '正在从 GitHub Releases 下载安装包并执行 SHA256 校验，通过后将拉起安装向导…';
+      try {
+        const res = await api('/api/update/install', { method: 'POST', body: {} });
+        const shortHash = (res.sha256 || '').slice(0, 16);
+        $('updateSub').textContent = `已校验 v${res.version}（SHA256 ${shortHash}…）并启动安装程序`;
+        box.hidden = false;
+        box.textContent = `SHA256 校验通过（${res.file_name}），已拉起安装向导。请在安装向导中确认完成升级。`;
+        toast('SHA256 校验通过，已启动安装向导', 4000);
+      } catch (e) {
+        box.hidden = false;
+        box.textContent = `更新失败：${e.message || '未知错误'}（仍可点击「前往下载 ↗」手动获取）`;
+        toast(e.message || '下载校验失败', 4000);
+        renderUpdateState(true);
+      } finally {
+        state.updateInstalling = false;
+        btn.disabled = false;
+        chkBtn.disabled = false;
+        btn.textContent = origText;
+      }
     });
     $('updateOpenBtn').addEventListener('click', async () => {
       if (!state.updateUrl) return;
@@ -3150,12 +3179,67 @@
     });
   }
 
+  function renderUpdateState(keepBox) {
+    const sub = $('updateSub');
+    const openBtn = $('updateOpenBtn');
+    const instBtn = $('updateInstallBtn');
+    const box = $('updateNoteBox');
+    if (!sub || !openBtn || !instBtn || !box) return;
+    const r = state.lastUpdate;
+    const kindLabel = state.installKind === 'inno'
+      ? '安装版'
+      : state.installKind === 'scoop'
+        ? 'Scoop 版'
+        : state.installKind === 'linux'
+          ? 'Linux 无头版'
+          : '便携版';
+    if (!r) {
+      sub.textContent = `当前版本 v${state.version}（${kindLabel}）· 仅手动查询 GitHub Releases`;
+      openBtn.hidden = true;
+      instBtn.hidden = true;
+      if (!keepBox) box.hidden = true;
+      return;
+    }
+    if (!r.ok) {
+      sub.textContent = r.error || '检查更新失败';
+      openBtn.hidden = true;
+      instBtn.hidden = true;
+      if (!keepBox) box.hidden = true;
+      return;
+    }
+    if (r.has_update) {
+      sub.textContent = `发现新版本 v${r.latest_version}（当前 v${r.current_version} · ${kindLabel}）`;
+      state.updateUrl = r.release_url || '';
+      openBtn.hidden = !state.updateUrl;
+      instBtn.hidden = !r.can_install;
+      if (r.can_install) {
+        instBtn.textContent = r.install_kind === 'inno' ? '校验并升级' : '下载安装器';
+      }
+      if (!keepBox) {
+        const hint = r.install_hint || '';
+        if (hint) {
+          box.hidden = false;
+          box.textContent = hint;
+        } else {
+          box.hidden = true;
+        }
+      }
+    } else {
+      sub.textContent = `当前已是最新版本（v${r.current_version} · ${kindLabel}）`;
+      openBtn.hidden = true;
+      instBtn.hidden = true;
+      if (!keepBox) box.hidden = true;
+    }
+  }
+
   // ==================== BOOTSTRAP ====================
   async function bootstrap() {
     try {
       const b = await api('/api/bootstrap');
-      state.version = b.version || '3.0.1';
+      state.version = b.version || '3.1.0';
       state.mode = b.mode || 'user';
+      state.installKind = b.install_kind || 'portable';
+      state.lastUpdate = b.last_update || null;
       state.isWindows = !!b.is_windows;
       state.status = b.status;
       state.session = b.session;

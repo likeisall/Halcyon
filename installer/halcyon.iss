@@ -1,9 +1,9 @@
 ﻿; Halcyon Windows Installer Script (Inno Setup 6)
 ; Compiled automatically by build.ps1 and GitHub Actions release workflow:
-;   ISCC.exe /DMyAppVersion=3.0.1 /DStageDir=..\dist\Halcyon /DOutDir=..\dist installer\halcyon.iss
+;   ISCC.exe /DMyAppVersion=3.1.0 /DStageDir=..\dist\Halcyon /DOutDir=..\dist installer\halcyon.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "3.0.1"
+  #define MyAppVersion "3.1.0"
 #endif
 #ifndef StageDir
   #define StageDir "..\dist\Halcyon"
@@ -96,6 +96,11 @@ begin
     else
       Exec(ExpandConstant('{sys}\sc.exe'), 'stop HalcyonService', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Sleep(500);
+  end
+  else if FileExists(ExpandConstant('{app}\Halcyon.com')) then
+  begin
+    Exec(ExpandConstant('{app}\Halcyon.com'), 'quit', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Sleep(400);
   end;
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM Halcyon.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(250);

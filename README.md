@@ -48,10 +48,11 @@
 ## 核心特性
 
 - **极轻常驻**：守护进程与 WebView2 界面彻底分离，解压约 `2.7 MB`、常驻内存约 `3 MB`，关窗即完全退出渲染进程，闲置 CPU 接近零占用。
-- **断网自愈**：监听网卡变动与系统休眠唤醒事件自动重连，辅以可配置兜底检测间隔；多账号按优先级自动故障转移。
+- **断网自愈与情境自适应**：监听网卡变动与系统休眠唤醒事件自动重连，支持多账号按优先级故障转移；按 Wi-Fi SSID / 网关网段 / 网卡自动切换门户与账号情境，离开校园网自动静默退居后台。
+- **贴合校园作息**：支持多时段跨夜/按星期定时免打扰与复网准点重连、按需低余额提醒、在线设备满额策略（提示 / 自动踢旧 / 切号）及登录断网轻量脚本 Hook（服务模式自动锁定防提权）。
 - **双模式运行**：默认随当前用户登录自启（零管理员权限）；可选安装 Windows 系统服务（`HalcyonService`），开机进入桌面即联网。
 - **33+ 所高校兼容**：内置 34 条预设（33 所高校 + 1 项通用预设），覆盖 `eportal`、`eportal_legacy`、`acsetting`、`drcom` 四种协议；支持自动探测门户、识别深澜 Srun / 锐捷等未内置系统并一键导出脱敏诊断包。
-- **安全与隐私**：密码通过 Windows DPAPI 本地加密，接口与命令行永不回显明文；校园网认证与自助查询显式直连不走系统代理；诊断包自动抹除学号、密码、姓名与 IP。
+- **安全与隐私**：密码通过 Windows DPAPI 本地加密，接口与命令行永不回显明文；校园网认证与自助查询显式直连不走系统代理；诊断包自动抹除学号、密码、姓名与 IP；更新坚持手动触发并强制核对 `SHA256SUMS.txt`。
 - **跨平台核心**：核心库 `halcyon-core` 零 Windows 依赖，可在 Linux 或路由器直接编译为无头守护与 CLI。
 
 ---
@@ -64,19 +65,33 @@
 
 | 发行形态 | 文件名 | 说明 |
 | :--- | :--- | :--- |
-| **安装版（推荐）** | `Halcyon-<version>-win-x64-setup.exe` | 安装至 `%LocalAppData%\Programs\Halcyon`（无需管理员权限），自动创建快捷方式并支持系统「设置 → 应用」卸载；后续运行新版安装包即可覆盖升级并保留配置与账号。 |
+| **安装版（推荐）** | `Halcyon-<version>-win-x64-setup.exe` | 安装至 `%LocalAppData%\Programs\Halcyon`（无需管理员权限），自动创建快捷方式并支持系统「设置 → 应用」卸载；可在应用内「检查更新 → 校验并升级」核对 SHA256 后原地覆盖升级并保留配置与账号。 |
+| **Scoop（本仓库 Bucket）** | `bucket/halcyon.json` | 通过包管理器安装与升级，配置与账号自动持久化在 `persist/halcyon/data`，升级无损保留。 |
 | **便携免安装版** | `Halcyon-<version>-win-x64-portable.zip` | 解压到**普通权限的固定目录**（如 `D:\Apps\Halcyon\`，勿放临时或低权限沙箱目录），保持 `Halcyon.exe`、`Halcyon.com`、`WebView2Loader.dll` 同目录，双击 `Halcyon.exe` 运行。 |
 | **Linux 无头版** | `halcyon-<version>-linux-x64.tar.gz` | 解压后直接通过 `./halcyon daemon --headless` 与 CLI 使用。 |
+
+**通过 Scoop 安装与升级（推荐终端用户）**：
+
+```powershell
+scoop bucket add halcyon https://github.com/likeisall/Halcyon
+scoop install halcyon/halcyon
+# 后续升级：
+scoop update halcyon
+```
+
+> **Winget 说明**：每次发版自动生成标准 Winget 清单（`Halcyon-<version>-winget-manifests.zip`，PackageIdentifier `likeisall.Halcyon`），上架 `microsoft/winget-pkgs` 后即可使用 `winget install likeisall.Halcyon` 安装与升级。
 
 > [!TIP]
 > **SmartScreen 放行**：个人开源发行包未购买商业签名证书，首次运行如遇系统拦截，可先核对 Release 附带的 `SHA256SUMS.txt`：
 >
 > ```powershell
-> Get-FileHash .\Halcyon-3.0.1-win-x64-setup.exe -Algorithm SHA256
+> Get-FileHash .\Halcyon-3.1.0-win-x64-setup.exe -Algorithm SHA256
 > Get-Content .\SHA256SUMS.txt
 > ```
 >
 > 确认哈希一致后，点击弹窗中的 **更多信息 → 仍要运行**。
+
+**平滑升级（始终手动触发，绝不静默后台自更）**：进入 **设置 / 迁移与诊断 → 版本与更新** 点击 **检查更新**；发现新版本后，安装版可直接点击 **校验并升级**（自动核对官方 `SHA256SUMS.txt` 通过后再拉起安装向导原地覆盖升级，保留配置与账号），亦可点击 **前往下载 ↗** 或在终端执行 `Halcyon update --install` / `--download`。
 
 ### 2. 配置校园网门户
 
@@ -179,11 +194,15 @@
   kick <session_id> [--uid U]         下线指定在线设备
   accounts [list|add|remove|move]     管理账号列表（永不回显密码）
   presets [关键词]                    搜索内置高校预设
+  profiles [list|snapshot|ignore-current|remove|mode]
+                                      管理多网络情境与自动静默规则
+  schedule [status|quiet|policy|balance|hook]
+                                      管理免打扰时段、低余额预警、设备策略与脚本 Hook
   migrate <旧版目录>                  从旧版目录安全导入（先备份）
   diag [--export [文件]]              网络诊断 / 导出脱敏诊断包
   install / uninstall                 开启 / 关闭当前用户开机自启
   service <status|install|uninstall>  管理 Windows 系统服务
-  update                              手动检查 GitHub Releases 更新
+  update [--install|--download [目录]] 手动检查更新 / SHA256 校验后升级或下载
   daemon [--headless] [--open-ui]     启动后台守护
   ui / panel                          独立打开主窗口 / 托盘轻量面板
 
