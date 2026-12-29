@@ -42,6 +42,32 @@
     "notes": "适用于启用 HTTPS 的深澜 Srun4K 校园网，若高校使用自签名证书可开启「忽略 HTTPS 证书校验」。"
   },
   {
+    "id": "generic-ruijie",
+    "name": "通用锐捷 ePortal（HTTP）",
+    "campus": "自动探测 / 手动填写",
+    "vendor": "Ruijie",
+    "tier": "ruijie",
+    "protocol": "ruijie",
+    "portal_scheme": "http",
+    "portal_host": "",
+    "portal_port": 80,
+    "http_method": "post",
+    "notes": "适用于主流锐捷 ePortal（/eportal/InterFace.do）校园网，自动捕获重定向 queryString 并兼容明文/RSA 加密。"
+  },
+  {
+    "id": "generic-ruijie-https",
+    "name": "通用锐捷 ePortal（HTTPS）",
+    "campus": "自动探测 / 手动填写",
+    "vendor": "Ruijie",
+    "tier": "ruijie",
+    "protocol": "ruijie",
+    "portal_scheme": "https",
+    "portal_host": "",
+    "portal_port": 443,
+    "http_method": "post",
+    "notes": "适用于启用 HTTPS 的锐捷 ePortal 校园网，若高校使用自签名证书可开启「忽略 HTTPS 证书校验」。"
+  },
+  {
     "id": "tust",
     "name": "天津科技大学",
     "campus": "通用",

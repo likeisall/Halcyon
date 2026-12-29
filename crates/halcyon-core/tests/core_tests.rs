@@ -139,7 +139,7 @@ fn http_ok(body: &str) -> String {
 #[test]
 fn presets_cover_all_33_schools_and_tust_host_is_empty() {
     let all = presets::all();
-    assert_eq!(all.len(), 36, "expected 3 generic + 33 school presets");
+    assert_eq!(all.len(), 38, "expected 5 generic + 33 school presets");
     let srun_http = presets::find("generic-srun").unwrap();
     assert_eq!(srun_http.protocol, halcyon_core::config::PROTO_SRUN);
     assert_eq!(srun_http.portal_port, 80);
@@ -148,6 +148,13 @@ fn presets_cover_all_33_schools_and_tust_host_is_empty() {
     assert_eq!(srun_https.protocol, halcyon_core::config::PROTO_SRUN);
     assert_eq!(srun_https.portal_scheme, "https");
     assert_eq!(srun_https.portal_port, 443);
+    let ruijie_http = presets::find("generic-ruijie").unwrap();
+    assert_eq!(ruijie_http.protocol, halcyon_core::config::PROTO_RUIJIE);
+    assert_eq!(ruijie_http.portal_port, 80);
+    let ruijie_https = presets::find("generic-ruijie-https").unwrap();
+    assert_eq!(ruijie_https.protocol, halcyon_core::config::PROTO_RUIJIE);
+    assert_eq!(ruijie_https.portal_scheme, "https");
+    assert_eq!(ruijie_https.portal_port, 443);
     let tust = presets::find("tust").unwrap();
     assert!(tust.portal_host.is_empty(), "TUST portal_host must stay empty");
     let szu = presets::find("szu-dorm").unwrap();
@@ -537,8 +544,17 @@ fn discovery_detects_eportal_srun_and_ruijie() {
     assert_eq!(applied_cfg.ac_id, "7");
     assert_eq!(applied_cfg.account_prefix, "");
 
-    let ruijie_srv = MockHttp::start(|_, _, _| {
-        "HTTP/1.1 302 Found\r\nLocation: http://10.6.6.6/eportal/index.jsp?wlanuserip=10.1.1.2\r\nConnection: close\r\n\r\n".to_string()
+    let ruijie_api = MockHttp::start(|method, target, _| {
+        if method == "POST" && target == "/eportal/InterFace.do?method=pageInfo" {
+            return http_ok(r#"{"passwordEncrypt":"true","publicKeyExponent":"10001","publicKeyModulus":"a3f1c2d4"}"#);
+        }
+        "HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n".to_string()
+    });
+    let ruijie_port = ruijie_api.port;
+    let ruijie_srv = MockHttp::start(move |_, _, _| {
+        format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{ruijie_port}/eportal/index.jsp?wlanuserip=192.0.2.45&nasip=198.51.100.1\r\nConnection: close\r\n\r\n"
+        )
     });
     let ruijie_res = discover(
         &DiscoveryOptions {
@@ -548,7 +564,54 @@ fn discovery_detects_eportal_srun_and_ruijie() {
         },
         &DefaultNetInfo,
     );
-    assert_eq!(ruijie_res.unsupported_vendor, "ruijie");
+    assert!(ruijie_res.portal_found);
+    assert_eq!(ruijie_res.protocol, halcyon_core::config::PROTO_RUIJIE);
+    assert_eq!(ruijie_res.unsupported_vendor, "");
+    assert_eq!(ruijie_res.portal_port, ruijie_port);
+    assert_eq!(ruijie_res.wlan_ac_ip, "198.51.100.1");
+    let mut ruijie_cfg = Config::default();
+    ruijie_res.apply_to_config(&mut ruijie_cfg);
+    assert_eq!(ruijie_cfg.protocol, halcyon_core::config::PROTO_RUIJIE);
+    assert_eq!(ruijie_cfg.http_method, "post");
+    assert_eq!(ruijie_cfg.account_prefix, "");
+}
+
+#[test]
+fn ruijie_config_defaults_presets_and_profile_overrides() {
+    let mut cfg = Config {
+        protocol: "ruijie".into(),
+        portal_scheme: "http".into(),
+        portal_port: 0,
+        ..Config::default()
+    };
+    cfg.normalize();
+    assert_eq!(cfg.protocol, halcyon_core::config::PROTO_RUIJIE);
+    assert_eq!(cfg.portal_port, 80);
+
+    let mut cfg_tls = Config {
+        protocol: "ruijie".into(),
+        portal_scheme: "https".into(),
+        portal_port: 0,
+        ..Config::default()
+    };
+    cfg_tls.normalize();
+    assert_eq!(cfg_tls.portal_port, 443);
+
+    let preset = halcyon_core::presets::find("generic-ruijie").expect("generic-ruijie preset");
+    let mut from_preset = Config::default();
+    from_preset.apply_preset(&preset);
+    assert_eq!(from_preset.protocol, "ruijie");
+    assert_eq!(from_preset.portal_port, 80);
+    assert_eq!(from_preset.http_method, "post");
+
+    let ov = halcyon_core::profiles::PortalOverrides {
+        protocol: Some("ruijie".into()),
+        ruijie_service: Some("internet".into()),
+        ..Default::default()
+    };
+    let merged = ov.apply_to(&Config::default());
+    assert_eq!(merged.protocol, "ruijie");
+    assert_eq!(merged.ruijie_service, "internet");
 }
 
 #[test]

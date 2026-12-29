@@ -1,0 +1,491 @@
+{
+  "schema": 1,
+  "id": "portal_ruijie",
+  "kind": "portal",
+  "description": "Ruijie ePortal (/eportal/InterFace.do) full protocol replay: 302 and JS-redirect queryString capture, pageInfo RSA encryption (with and without MAC), legacy plaintext fallback, error classification matrix, getOnlineUserInfo session status, logout, and self_check.",
+  "cases": [
+    {
+      "id": "ruijie_login_302_rsa_with_mac",
+      "description": "HTTP 302 hijack provides queryString; pageInfo enables RSA with MAC; login sends exact security.js RSA ciphertext and configured service",
+      "strict": true,
+      "config": {
+        "protocol": "ruijie",
+        "ruijie_service": "internet",
+        "probe_urls": ["{{BASE_URL}}/generate_204"]
+      },
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/generate_204",
+          "times": 1,
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "{{BASE_URL}}/eportal/index.jsp?wlanuserip=192.0.2.45&wlanacname=AC-DEMO&nasip=198.51.100.1&mac=00005e005301"
+            }
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/eportal/InterFace.do",
+          "query_contains": ["method=pageInfo"],
+          "times": 1,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/json; charset=utf-8"
+            },
+            "body_text": "{\"passwordEncrypt\":\"true\",\"publicKeyExponent\":\"10001\",\"publicKeyModulus\":\"a3f1c2d4e5b6a7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e5\",\"mac\":\"00005e005301\",\"userIp\":\"192.0.2.45\"}"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/eportal/InterFace.do",
+          "query_contains": ["method=login"],
+          "times": 1,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/json; charset=utf-8"
+            },
+            "body_text": "{\"result\":\"success\",\"message\":\"\",\"userIndex\":\"idx_demo_a1b2c3\",\"validCodeUrl\":\"\"}"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "login",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-ruijie",
+            "ip": "192.0.2.45",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": true,
+            "msg": "登录成功",
+            "ret_code": "0"
+          },
+          "expect_requests": [
+            {
+              "method": "POST",
+              "path": "/eportal/InterFace.do",
+              "count": 2,
+              "query": {
+                "method": "pageInfo"
+              },
+              "form": {
+                "queryString": "wlanuserip=192.0.2.45&wlanacname=AC-DEMO&nasip=198.51.100.1&mac=00005e005301"
+              }
+            },
+            {
+              "method": "POST",
+              "path": "/eportal/InterFace.do",
+              "query": {
+                "method": "login"
+              },
+              "form": {
+                "userId": "20260001",
+                "password": "13560f49485993746cb3ce545fc6c520ff296ef3ec6f3d5017b7360f1e1d03f9252dfa2bef175ceae38368821d61cde221a061ec87823694e8dfd1686e31ff52",
+                "service": "internet",
+                "queryString": "wlanuserip=192.0.2.45&wlanacname=AC-DEMO&nasip=198.51.100.1&mac=00005e005301",
+                "passwordEncrypt": "true",
+                "operatorPwd": "",
+                "operatorUserId": "",
+                "validcode": ""
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ruijie_login_js_redirect_rsa_without_mac",
+      "description": "HTTP 200 JS redirect provides queryString without mac; pageInfo enables RSA without mac; login sends password-only RSA ciphertext",
+      "strict": true,
+      "config": {
+        "protocol": "ruijie",
+        "probe_urls": ["{{BASE_URL}}/generate_204"]
+      },
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/generate_204",
+          "times": 1,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "text/html; charset=utf-8"
+            },
+            "body_text": "<html><script>top.self.location.href='{{BASE_URL}}/eportal/index.jsp?wlanuserip=192.0.2.46&wlanacname=AC-JS'</script></html>"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/eportal/InterFace.do",
+          "query_contains": ["method=pageInfo"],
+          "times": 1,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/json; charset=utf-8"
+            },
+            "body_text": "{\"passwordEncrypt\":true,\"publicKeyExponent\":\"10001\",\"publicKeyModulus\":\"a3f1c2d4e5b6a7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e5\"}"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/eportal/InterFace.do",
+          "query_contains": ["method=login"],
+          "times": 1,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/json; charset=utf-8"
+            },
+            "body_text": "{\"result\":\"success\",\"message\":\"认证成功\",\"userIndex\":\"idx_demo_js01\"}"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "login",
+          "args": {
+            "account": "20260002",
+            "password": "demo-pass-ruijie",
+            "ip": "192.0.2.46",
+            "mac": "00005e005302"
+          },
+          "expect": {
+            "ok": true,
+            "msg": "认证成功",
+            "ret_code": "0"
+          },
+          "expect_requests": [
+            {
+              "method": "POST",
+              "path": "/eportal/InterFace.do",
+              "count": 2,
+              "query": {
+                "method": "login"
+              },
+              "form": {
+                "userId": "20260002",
+                "password": "a11fff980039a710b323836053aa566d3ac9c57557de27a4634ed64e2eb3fa9f1040c45d8177914532318b4ef3a452a574c03253257d246cb49bc59bc643a18d",
+                "service": "",
+                "queryString": "wlanuserip=192.0.2.46&wlanacname=AC-JS",
+                "passwordEncrypt": "true"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ruijie_login_plaintext_fallback_synthesized_qs",
+      "description": "When probe returns 204 and legacy portal lacks pageInfo (404), Ruijie synthesizes queryString and submits plaintext with passwordEncrypt=false",
+      "config": {
+        "protocol": "ruijie",
+        "wlan_ac_name": "AC-FALLBACK",
+        "wlan_ac_ip": "198.51.100.2",
+        "probe_urls": ["{{BASE_URL}}/generate_204"]
+      },
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/generate_204",
+          "response": {
+            "status": 204
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/eportal/InterFace.do",
+          "query_contains": ["method=pageInfo"],
+          "response": {
+            "status": 404
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/eportal/InterFace.do",
+          "query_contains": ["method=login"],
+          "times": 1,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/json; charset=utf-8"
+            },
+            "body_text": "{\"result\":\"success\",\"message\":\"\"}"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "login",
+          "args": {
+            "account": "20260003",
+            "password": "demo-pass-plain",
+            "ip": "192.0.2.47",
+            "mac": "00005e005303"
+          },
+          "expect": {
+            "ok": true,
+            "ret_code": "0"
+          },
+          "expect_requests": [
+            {
+              "method": "POST",
+              "path": "/eportal/InterFace.do",
+              "count": 2,
+              "query": {
+                "method": "login"
+              },
+              "form": {
+                "userId": "20260003",
+                "password": "demo-pass-plain",
+                "passwordEncrypt": "false",
+                "queryString": "wlanuserip=192.0.2.47&wlanacname=AC-FALLBACK&nasip=198.51.100.2&mac=00005e005303"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ruijie_error_classification_matrix",
+      "description": "Maps wrong password (Hard/1), arrears (Hard/4), captcha required (Hard/1), already online (AlreadyOnline/2), and device limit (Soft/3)",
+      "config": {
+        "protocol": "ruijie",
+        "probe_urls": ["{{BASE_URL}}/generate_204"]
+      },
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/generate_204",
+          "response": {
+            "status": 302,
+            "headers": {
+              "Location": "{{BASE_URL}}/eportal/index.jsp?wlanuserip=192.0.2.48"
+            }
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/eportal/InterFace.do",
+          "query_contains": ["method=pageInfo"],
+          "response": {
+            "status": 200,
+            "body_text": "{\"passwordEncrypt\":\"false\"}"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/eportal/InterFace.do",
+          "query_contains": ["method=login"],
+          "times": 1,
+          "response": {
+            "status": 200,
+            "body_text": "{\"result\":\"fail\",\"message\":\"用户不存在或密码错误\"}"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/eportal/InterFace.do",
+          "query_contains": ["method=login"],
+          "times": 1,
+          "response": {
+            "status": 200,
+            "body_text": "{\"result\":\"fail\",\"message\":\"账号已欠费停机，请先充值\"}"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/eportal/InterFace.do",
+          "query_contains": ["method=login"],
+          "times": 1,
+          "response": {
+            "status": 200,
+            "body_text": "{\"result\":\"fail\",\"message\":\"请输入验证码\",\"validCodeUrl\":\"/eportal/validcode?rnd=1\"}"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/eportal/InterFace.do",
+          "query_contains": ["method=login"],
+          "times": 1,
+          "response": {
+            "status": 200,
+            "body_text": "{\"result\":\"fail\",\"message\":\"您已经在线，请勿重复登录\"}"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/eportal/InterFace.do",
+          "query_contains": ["method=login"],
+          "times": 1,
+          "response": {
+            "status": 200,
+            "body_text": "{\"result\":\"fail\",\"message\":\"用户同时在线数量已达上限\"}"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "login",
+          "args": { "account": "20260004", "password": "demo-pass-1", "ip": "192.0.2.48" },
+          "expect": { "ok": false, "ret_code": "1", "failure_kind": "Hard", "msg~": "密码错误" }
+        },
+        {
+          "op": "login",
+          "args": { "account": "20260004", "password": "demo-pass-1", "ip": "192.0.2.48" },
+          "expect": { "ok": false, "ret_code": "4", "failure_kind": "Hard", "msg~": "欠费" }
+        },
+        {
+          "op": "login",
+          "args": { "account": "20260004", "password": "demo-pass-1", "ip": "192.0.2.48" },
+          "expect": { "ok": false, "ret_code": "1", "failure_kind": "Hard", "msg~": "验证码" }
+        },
+        {
+          "op": "login",
+          "args": { "account": "20260004", "password": "demo-pass-1", "ip": "192.0.2.48" },
+          "expect": { "ok": false, "ret_code": "2", "failure_kind": "AlreadyOnline", "msg~": "已经在线" }
+        },
+        {
+          "op": "login",
+          "args": { "account": "20260004", "password": "demo-pass-1", "ip": "192.0.2.48" },
+          "expect": { "ok": false, "ret_code": "3", "failure_kind": "Soft", "msg~": "上限" }
+        }
+      ]
+    },
+    {
+      "id": "ruijie_session_status_and_logout",
+      "description": "getOnlineUserInfo parses online session; logout fetches userIndex then calls method=logout; offline logout returns ok directly",
+      "strict": true,
+      "config": {
+        "protocol": "ruijie"
+      },
+      "routes": [
+        {
+          "method": "POST",
+          "path": "/eportal/InterFace.do",
+          "query_contains": ["method=getOnlineUserInfo"],
+          "times": 2,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/json; charset=utf-8"
+            },
+            "body_text": "{\"result\":\"success\",\"userIndex\":\"idx_active_99\",\"userId\":\"20260005\",\"userIp\":\"192.0.2.49\",\"useFlow\":2048,\"onlineTime\":3600}"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/eportal/InterFace.do",
+          "query_contains": ["method=logout"],
+          "times": 1,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/json; charset=utf-8"
+            },
+            "body_text": "{\"result\":\"success\",\"message\":\"下线成功！\"}"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/eportal/InterFace.do",
+          "query_contains": ["method=getOnlineUserInfo"],
+          "times": 1,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/json; charset=utf-8"
+            },
+            "body_text": "{\"result\":\"fail\",\"message\":\"用户不在线\"}"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "session_status",
+          "expect": {
+            "session": {
+              "online": true,
+              "uid": "20260005",
+              "ipv4": "192.0.2.49",
+              "used_flow_kb": 2048,
+              "used_time_minutes": 60,
+              "session_duration_sec": 3600
+            }
+          }
+        },
+        {
+          "op": "logout",
+          "args": { "ip": "192.0.2.49", "mac": "00005e005305" },
+          "expect": {
+            "ok": true,
+            "msg~": "下线成功"
+          },
+          "expect_requests": [
+            {
+              "method": "POST",
+              "path": "/eportal/InterFace.do",
+              "count": 2,
+              "query": { "method": "logout" },
+              "form": {
+                "userIndex": "idx_active_99"
+              }
+            }
+          ]
+        },
+        {
+          "op": "logout",
+          "args": { "ip": "192.0.2.49", "mac": "00005e005305" },
+          "expect": {
+            "ok": true,
+            "msg~": "未在线"
+          },
+          "expect_requests": [
+            {
+              "method": "POST",
+              "path": "/eportal/InterFace.do",
+              "query": { "method": "logout" },
+              "none": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ruijie_self_check_warnings",
+      "description": "self_check warns about unused Dr.COM account_prefix, Srun ac_id, and portal validCodeUrl",
+      "strict": true,
+      "config": {
+        "protocol": "ruijie",
+        "account_prefix": ",0,",
+        "ac_id": "7"
+      },
+      "routes": [
+        {
+          "method": "POST",
+          "path": "/eportal/InterFace.do",
+          "query_contains": ["method=pageInfo"],
+          "times": 1,
+          "response": {
+            "status": 200,
+            "body_text": "{\"passwordEncrypt\":\"false\",\"validCodeUrl\":\"/eportal/validcode\"}"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "self_check",
+          "expect": {
+            "issues#": 3
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -2,11 +2,11 @@
   "schema": 1,
   "id": "discovery_ruijie_vendor",
   "kind": "discovery",
-  "description": "Ruijie (锐捷) ePortal detection (unsupported_vendor=ruijie + warning note); Dr.COM's /eportal/index.jsp without wlanuserip= must NOT be flagged.",
+  "description": "Ruijie (锐捷) ePortal native detection: 302 to InterFace.do or index.jsp?wlanuserip=.., root HTML form, direct InterFace.do probe; Dr.COM's /eportal/index.jsp without wlanuserip= must NOT be misclassified.",
   "cases": [
     {
       "id": "captive_interface_do",
-      "description": "302 -> /eportal/InterFace.do",
+      "description": "302 -> /eportal/InterFace.do + pageInfo probe => native protocol=ruijie, portal_found=true, nasip & wlanuserip captured, Dr.COM loadConfig skipped",
       "routes": [
         {
           "method": "GET",
@@ -17,19 +17,35 @@
               "Location": "{{BASE_URL}}/eportal/InterFace.do?method=login&wlanuserip=192.0.2.45&nasip=198.51.100.1"
             }
           }
+        },
+        {
+          "method": "POST",
+          "path": "/eportal/InterFace.do",
+          "query_contains": ["method=pageInfo"],
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/json; charset=utf-8"
+            },
+            "body_text": "{\"passwordEncrypt\":\"true\",\"publicKeyExponent\":\"10001\",\"publicKeyModulus\":\"a3f1c2d4e5b6a7c8d9e0f1a2b3c4d5e6\"}"
+          }
         }
       ],
       "steps": [
         {
           "op": "discover",
           "expect": {
-            "unsupported_vendor": "ruijie",
-            "portal_found": false,
+            "unsupported_vendor": "",
+            "portal_found": true,
+            "protocol": "ruijie",
+            "http_method": "post",
             "portal_host": "127.0.0.1",
+            "portal_port": "{{PORT}}",
             "wlan_user_ip": "192.0.2.45",
+            "wlan_ac_ip": "198.51.100.1",
             "notes~": [
               "锐捷",
-              "暂未内置锐捷登录协议"
+              "密码加密=RSA"
             ]
           },
           "expect_requests": [
@@ -37,6 +53,14 @@
               "method": "GET",
               "path": "/eportal/portal/page/loadConfig",
               "none": true
+            },
+            {
+              "method": "POST",
+              "path": "/eportal/InterFace.do",
+              "query": {
+                "method": "pageInfo"
+              },
+              "count": 1
             }
           ]
         }
@@ -44,7 +68,7 @@
     },
     {
       "id": "captive_index_jsp_with_wlanuserip",
-      "description": "302 -> /eportal/index.jsp?wlanuserip=.. is the Ruijie shape",
+      "description": "302 -> /eportal/index.jsp?wlanuserip=.. is the Ruijie shape => native protocol=ruijie even when pageInfo is absent",
       "routes": [
         {
           "method": "GET",
@@ -61,17 +85,26 @@
         {
           "op": "discover",
           "expect": {
-            "unsupported_vendor": "ruijie",
-            "portal_found": false,
+            "unsupported_vendor": "",
+            "portal_found": true,
+            "protocol": "ruijie",
+            "portal_port": "{{PORT}}",
             "wlan_ac_name": "ac-test-01",
             "notes~": "锐捷"
-          }
+          },
+          "expect_requests": [
+            {
+              "method": "GET",
+              "path": "/eportal/portal/page/loadConfig",
+              "none": true
+            }
+          ]
         }
       ]
     },
     {
       "id": "root_form_interface_do",
-      "description": "manual hint whose login page posts to InterFace.do?method=login",
+      "description": "manual hint whose login page posts to InterFace.do?method=login => native protocol=ruijie without touching Dr.COM loadConfig",
       "routes": [
         {
           "method": "GET",
@@ -99,9 +132,11 @@
             "portal_hint": "{{HOST}}:{{PORT}}"
           },
           "expect": {
-            "unsupported_vendor": "ruijie",
-            "portal_found": false,
+            "unsupported_vendor": "",
+            "portal_found": true,
+            "protocol": "ruijie",
             "portal_host": "127.0.0.1",
+            "portal_port": "{{PORT}}",
             "notes~": "锐捷"
           },
           "expect_requests": [
@@ -109,6 +144,61 @@
               "method": "GET",
               "path": "/eportal/portal/page/loadConfig",
               "none": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "direct_interface_do_pageinfo_probe",
+      "description": "manual host:port hint with no root HTML markers, but InterFace.do?method=pageInfo responds => native protocol=ruijie",
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/generate_204",
+          "response": {
+            "status": 204
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/eportal/InterFace.do",
+          "query_contains": ["method=pageInfo"],
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/json; charset=utf-8"
+            },
+            "body_text": "{\"passwordEncrypt\":\"false\",\"userIp\":\"192.0.2.50\"}"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "discover",
+          "args": {
+            "portal_hint": "{{HOST}}:{{PORT}}"
+          },
+          "expect": {
+            "unsupported_vendor": "",
+            "portal_found": true,
+            "protocol": "ruijie",
+            "portal_host": "127.0.0.1",
+            "portal_port": "{{PORT}}",
+            "wlan_user_ip": "192.0.2.50",
+            "notes~": [
+              "锐捷",
+              "密码加密=明文"
+            ]
+          },
+          "expect_requests": [
+            {
+              "method": "POST",
+              "path": "/eportal/InterFace.do",
+              "query": {
+                "method": "pageInfo"
+              },
+              "count": 1
             }
           ]
         }

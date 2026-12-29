@@ -103,6 +103,7 @@ impl Prober {
                     let resolved_port_ok = matches!(resolved.port(), None | Some(443));
                     let resolved_low = resolved.path().to_ascii_lowercase();
                     let looks_like_portal_path = resolved_low.contains("eportal")
+                        || resolved_low.contains("interface.do")
                         || resolved_low.contains("acsetting")
                         || resolved_low.contains("srun_portal")
                         || resolved_low.contains("drcom");

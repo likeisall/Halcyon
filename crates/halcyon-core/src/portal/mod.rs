@@ -1,4 +1,5 @@
 pub mod discovery;
+pub mod ruijie;
 pub mod srun;
 
 use std::sync::OnceLock;
@@ -9,7 +10,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
-use crate::config::{Config, PROTO_ACSETTING, PROTO_DRCOM, PROTO_EPORTAL_LEGACY, PROTO_SRUN};
+use crate::config::{
+    Config, PROTO_ACSETTING, PROTO_DRCOM, PROTO_EPORTAL_LEGACY, PROTO_RUIJIE, PROTO_SRUN,
+};
+pub use ruijie::RuijieAdapter;
 pub use srun::SrunAdapter;
 use crate::util::{
     build_http_agent, build_query, decode_with_charset, extract_charset, format_mac_dash,
@@ -60,8 +64,7 @@ pub struct LoginRequest<'a> {
     pub mac: &'a str,
 }
 
-/// Unified portal protocol adapter abstraction (Dr.COM/Huawei and Srun variants today;
-/// Ruijie adapter can be added without changing engine code).
+/// Unified portal protocol adapter abstraction (Dr.COM/Huawei, Srun, and Ruijie ePortal).
 pub trait Adapter: Send + Sync {
     fn name(&self) -> &'static str;
     fn login(&self, req: &LoginRequest<'_>) -> Result<PortalResult, String>;
@@ -84,6 +87,8 @@ pub fn default_portal_agent(insecure_tls: bool) -> ureq::Agent {
 pub fn create_adapter(cfg: &Config, agent: Option<ureq::Agent>, status_port: u16) -> Box<dyn Adapter> {
     if cfg.protocol.eq_ignore_ascii_case(PROTO_SRUN) {
         Box::new(SrunAdapter::new(cfg.clone(), agent))
+    } else if cfg.protocol.eq_ignore_ascii_case(PROTO_RUIJIE) {
+        Box::new(RuijieAdapter::new(cfg.clone(), agent))
     } else {
         Box::new(DrComAdapter::new(cfg.clone(), agent, status_port))
     }

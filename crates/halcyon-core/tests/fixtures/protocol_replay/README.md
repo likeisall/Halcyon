@@ -8,9 +8,9 @@
 
 | 前缀 / `kind` | 覆盖范围 |
 |---|---|
-| `portal_*.json` | `eportal` / `eportal_legacy` / `acsetting` / `drcom` / `srun` 登录、注销、`loadConfig` 前缀策略、`chkstatus` / `rad_user_info` 账期、失败分类与默认端口省略 |
+| `portal_*.json` | `eportal` / `eportal_legacy` / `acsetting` / `drcom` / `srun` / `ruijie` 登录、注销、`loadConfig` 前缀策略、`chkstatus` / `rad_user_info` / `getOnlineUserInfo` 账期、失败分类与默认端口省略 |
 | `probe_*.json` | 联网探测（HTTP 204、302 门户重定向、GBK HTML/JS 劫持页、正常网页防误报、同主机 HTTPS 升级边界） |
-| `discovery_*.json` | 门户自动发现（302 劫持参数捕获、`eportal` / `eportal_legacy` / `acsetting` / `drcom` / `srun` 识别、锐捷 Ruijie 不支持厂商告警） |
+| `discovery_*.json` | 门户自动发现（302 劫持参数捕获、`eportal` / `eportal_legacy` / `acsetting` / `drcom` / `srun` / `ruijie` 原生识别与 Dr.COM 防误判回归） |
 | `selfservice_*.json` | 自助服务完整流程（免验证码登录、图形验证码 PNG 回放、在线设备与踢下线、跨源/降级重定向安全拦截、停机状态识别） |
 
 ## 样本结构简明说明

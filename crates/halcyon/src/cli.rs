@@ -616,6 +616,8 @@ fn cmd_discover(data_dir: &Path, flags: &Flags) -> i32 {
             let extra = if res.protocol == "srun" {
                 let ac = if res.ac_id.is_empty() { "1" } else { res.ac_id.as_str() };
                 format!("ac_id={ac}")
+            } else if res.protocol == "ruijie" {
+                "接口=InterFace.do".to_string()
             } else {
                 format!("前缀={}", res.account_prefix)
             };
@@ -629,7 +631,7 @@ fn cmd_discover(data_dir: &Path, flags: &Flags) -> i32 {
         } else if !res.unsupported_vendor.is_empty() {
             println!("检测到暂不支持的认证系统：{}", res.unsupported_vendor);
         } else {
-            println!("未发现 Dr.COM / ePortal / 深澜门户。");
+            println!("未发现 Dr.COM / ePortal / 深澜 / 锐捷门户。");
         }
         if res.self_service_found {
             println!("自助服务：{}", res.self_service_url);

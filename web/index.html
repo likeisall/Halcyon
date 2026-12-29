@@ -527,6 +527,7 @@
                 <option value="acsetting">acsetting（c=ACSetting）</option>
                 <option value="drcom">drcom（经典 /drcom/login）</option>
                 <option value="srun">srun（深澜 Srun3K / Srun4K）</option>
+                <option value="ruijie">ruijie（锐捷 ePortal）</option>
               </select>
             </div>
             <div class="row pref">
@@ -718,6 +719,13 @@
                   <div class="sub">仅深澜 Srun 协议使用，留空默认 1</div>
                 </div>
                 <input type="text" id="cfgAcId" class="inp sm mono" placeholder="1">
+              </div>
+              <div class="row pref">
+                <div class="who">
+                  <div class="name">锐捷服务名（service）</div>
+                  <div class="sub">仅锐捷 ePortal 使用，留空表示不指定运营商服务</div>
+                </div>
+                <input type="text" id="cfgRuijieService" class="inp sm" placeholder="留空自动 / 可填服务名">
               </div>
               <div class="row pref">
                 <div class="who"><div class="name">手动 IP / MAC</div></div>

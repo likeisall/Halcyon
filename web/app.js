@@ -335,7 +335,7 @@
     const out = {};
     if (!ov || typeof ov !== 'object') return out;
     const strKeys = ['preset_id', 'protocol', 'portal_scheme', 'portal_host', 'account_prefix',
-      'http_method', 'wlan_ac_ip', 'wlan_ac_name', 'ac_id', 'self_service_url'];
+      'http_method', 'wlan_ac_ip', 'wlan_ac_name', 'ac_id', 'ruijie_service', 'self_service_url'];
     for (const k of strKeys) {
       if (typeof ov[k] === 'string' && ov[k].trim() !== '') out[k] = ov[k].trim();
     }
@@ -1507,6 +1507,7 @@
     $('cfgAcIp').value = c.wlan_ac_ip || '';
     $('cfgAcName').value = c.wlan_ac_name || '';
     if ($('cfgAcId')) $('cfgAcId').value = c.ac_id || '';
+    if ($('cfgRuijieService')) $('cfgRuijieService').value = c.ruijie_service || '';
     $('cfgUserIp').value = c.wlan_user_ip || '';
     $('cfgUserMac').value = c.wlan_user_mac || '';
     $('cfgInterval').value = c.interval_seconds || 60;
@@ -1566,7 +1567,7 @@
     const p = cloneProfile(initial);
     const ov = p.overrides || {};
     const m = p.matcher || {};
-    const hasOv = !!(ov.preset_id || ov.portal_host || ov.portal_port || ov.portal_scheme || ov.protocol || ov.ac_id || ov.self_service_url);
+    const hasOv = !!(ov.preset_id || ov.portal_host || ov.portal_port || ov.portal_scheme || ov.protocol || ov.ac_id || ov.ruijie_service || ov.self_service_url);
 
     const accOpts = ['<option value="">沿用全局默认顺序</option>'];
     let accMatched = !p.preferred_account;
@@ -1669,6 +1670,7 @@
                   <option value="acsetting" ${ov.protocol === 'acsetting' ? 'selected' : ''}>acsetting</option>
                   <option value="drcom" ${ov.protocol === 'drcom' ? 'selected' : ''}>drcom</option>
                   <option value="srun" ${ov.protocol === 'srun' ? 'selected' : ''}>srun</option>
+                  <option value="ruijie" ${ov.protocol === 'ruijie' ? 'selected' : ''}>ruijie</option>
                 </select>
               </div>
             </div>
@@ -1677,6 +1679,12 @@
                 <label>深澜 ac_id</label>
                 <input type="text" class="inp full mono" data-pf="ac_id" value="${esc(ov.ac_id || '')}" placeholder="留空沿用主配置（默认 1）">
               </div>
+              <div class="ed-field">
+                <label>锐捷 service</label>
+                <input type="text" class="inp full" data-pf="ruijie_service" value="${esc(ov.ruijie_service || '')}" placeholder="留空沿用主配置">
+              </div>
+            </div>
+            <div class="ed-grid2">
               <div class="ed-field">
                 <label>自助服务网址</label>
                 <input type="text" class="inp full mono" data-pf="self_service_url" value="${esc(ov.self_service_url || '')}" placeholder="留空沿用主配置">
@@ -1721,6 +1729,7 @@
       if (pr.portal_scheme) container.querySelector('[data-pf="portal_scheme"]').value = pr.portal_scheme;
       if (pr.protocol) container.querySelector('[data-pf="protocol"]').value = pr.protocol;
       if (pr.ac_id && container.querySelector('[data-pf="ac_id"]')) container.querySelector('[data-pf="ac_id"]').value = pr.ac_id;
+      if (pr.ruijie_service && container.querySelector('[data-pf="ruijie_service"]')) container.querySelector('[data-pf="ruijie_service"]').value = pr.ruijie_service;
       if (pr.self_service_url) container.querySelector('[data-pf="self_service_url"]').value = pr.self_service_url;
     });
 
@@ -1785,6 +1794,7 @@
         delete baseOv.portal_scheme;
         delete baseOv.protocol;
         delete baseOv.ac_id;
+        delete baseOv.ruijie_service;
         delete baseOv.self_service_url;
 
         const portRaw = container.querySelector('[data-pf="portal_port"]').value.trim();
@@ -1805,6 +1815,7 @@
           portal_scheme: container.querySelector('[data-pf="portal_scheme"]')?.value || '',
           protocol: container.querySelector('[data-pf="protocol"]')?.value || '',
           ac_id: container.querySelector('[data-pf="ac_id"]')?.value || '',
+          ruijie_service: container.querySelector('[data-pf="ruijie_service"]')?.value || '',
           self_service_url: container.querySelector('[data-pf="self_service_url"]')?.value || '',
         });
       }
@@ -2406,12 +2417,11 @@
   function renderDiscoveryResult(r) {
     const box = $('discResultBox');
     box.hidden = false;
-    let title = '未发现 Dr.COM / ePortal / 深澜门户';
+    let title = '未发现 Dr.COM / ePortal / 深澜 / 锐捷门户';
     let badge = '';
     let action = '';
     if (r.unsupported_vendor) {
-      const vname = r.unsupported_vendor === 'ruijie' ? '锐捷 ePortal' : r.unsupported_vendor;
-      title = `检测到暂不支持的认证系统：${vname}`;
+      title = `检测到暂不支持的认证系统：${r.unsupported_vendor}`;
       badge = '<span class="tag warn">暂未内置</span>';
       action = '<button type="button" class="btn ghost sm" id="discExportBtn">导出脱敏诊断</button>';
     } else if (r.portal_found) {
@@ -3015,6 +3025,7 @@
           wlan_ac_ip: $('cfgAcIp').value.trim(),
           wlan_ac_name: $('cfgAcName').value.trim(),
           ac_id: ($('cfgAcId')?.value || '').trim(),
+          ruijie_service: ($('cfgRuijieService')?.value || '').trim(),
           wlan_user_ip: $('cfgUserIp').value.trim(),
           wlan_user_mac: $('cfgUserMac').value.trim(),
           interval_seconds: Number($('cfgInterval').value) || 60,

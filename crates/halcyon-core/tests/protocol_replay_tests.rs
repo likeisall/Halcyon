@@ -809,7 +809,9 @@ const CONFIG_KEYS: &[&str] = &[
     "wlan_ac_ip",
     "wlan_ac_name",
     "ac_id",
+    "ruijie_service",
     "js_version",
+    "probe_urls",
     "hard_fail_patterns",
     "self_service_url",
 ];
@@ -1269,11 +1271,20 @@ fn privacy_violations(text: &str) -> Vec<String> {
     let pwd_re = Regex::new(r#"(?i)(?:password|upass|user_password)(?:"\s*:\s*"|=)([^&\s"\\]*)"#).unwrap();
     for c in pwd_re.captures_iter(text) {
         let p = &c[1];
-        // Allow demo-pass-*, masked ***, Srun {MD5}<32hex> digest, and Dr.COM's neutral hardcoded logout constant `123`.
+        // Allow demo-pass-*, masked ***, Srun {MD5}<32hex> digest, Ruijie RSA hex ciphertext, and Dr.COM's neutral hardcoded logout constant `123`.
         let is_srun_md5 = p
             .strip_prefix("{MD5}")
             .is_some_and(|h| h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit()));
-        if !(p.is_empty() || p.starts_with("demo-pass-") || p == "***" || p == "123" || is_srun_md5) {
+        let is_ruijie_rsa_hex = p.len() >= 32
+            && p.len().is_multiple_of(4)
+            && p.bytes().all(|b| b.is_ascii_hexdigit());
+        if !(p.is_empty()
+            || p.starts_with("demo-pass-")
+            || p == "***"
+            || p == "123"
+            || is_srun_md5
+            || is_ruijie_rsa_hex)
+        {
             v.push(format!("password-like value `{p}` (only `demo-pass-*` allowed)"));
         }
     }

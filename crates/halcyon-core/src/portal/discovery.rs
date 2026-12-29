@@ -10,7 +10,7 @@ use url::Url;
 
 use crate::config::{
     sanitize_host, Config, PROTO_ACSETTING, PROTO_DRCOM, PROTO_EPORTAL, PROTO_EPORTAL_LEGACY,
-    PROTO_SRUN,
+    PROTO_RUIJIE, PROTO_SRUN,
 };
 use crate::netaddr::NetInfoProvider;
 use crate::portal::PortalConfigInfo;
@@ -64,7 +64,7 @@ pub struct DiscoveryResult {
     pub portal_config: Option<PortalConfigInfo>,
     pub matched_preset_id: String,
     pub matched_preset_name: String,
-    /// Non-empty when an unsupported third-party vendor is detected (currently `"ruijie"`).
+    /// Non-empty when an unsupported third-party vendor is detected.
     pub unsupported_vendor: String,
     pub protocol_warnings: Vec<String>,
     pub self_service_found: bool,
@@ -154,10 +154,11 @@ pub fn discover_with_agents(
         port: Option<u16>,
         source: String,
         hint_srun: bool,
+        hint_ruijie: bool,
     }
     let mut candidates: Vec<HostCandidate> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    let mut add_host = |raw: &str, src: &str, hint_srun: bool| {
+    let mut add_host = |raw: &str, src: &str, hint_srun: bool, hint_ruijie: bool| {
         let (scheme, host, port) = parse_scheme_host_port(raw);
         if host.is_empty() || is_ignored_host(&host, opts.allow_loopback) {
             return;
@@ -170,13 +171,19 @@ pub fn discover_with_agents(
                 port,
                 source: src.to_string(),
                 hint_srun,
+                hint_ruijie,
             });
-        } else if hint_srun {
+        } else if hint_srun || hint_ruijie {
             if let Some(item) = candidates
                 .iter_mut()
                 .find(|c| c.host.eq_ignore_ascii_case(&host))
             {
-                item.hint_srun = true;
+                if hint_srun {
+                    item.hint_srun = true;
+                }
+                if hint_ruijie {
+                    item.hint_ruijie = true;
+                }
                 if item.scheme.is_none() {
                     item.scheme = scheme;
                 }
@@ -190,7 +197,8 @@ pub fn discover_with_agents(
     // 1. User hint first.
     if !opts.portal_hint.trim().is_empty() {
         let hint_is_srun = is_srun_marker(&opts.portal_hint, "");
-        add_host(&opts.portal_hint, "手动输入", hint_is_srun);
+        let hint_is_ruijie = is_ruijie_marker(&opts.portal_hint, "");
+        add_host(&opts.portal_hint, "手动输入", hint_is_srun, hint_is_ruijie);
     }
 
     // 2. Captive portal probe (captures redirect URL + query params like wlanacip/wlanuserip/ac_id).
@@ -214,13 +222,14 @@ pub fn discover_with_agents(
                 res.notes.push(vendor_message(vendor));
             }
             let srun_redirect = is_srun_marker(&r.redirect_url, "");
+            let ruijie_redirect = is_ruijie_marker(&r.redirect_url, "");
             capture_redirect_params(&r.redirect_url, &mut res);
             let (_, rh, _) = parse_scheme_host_port(&r.redirect_url);
             if !rh.is_empty() && !is_ignored_host(&rh, opts.allow_loopback) {
                 let safe = strip_query(&r.redirect_url);
                 res.notes.push(format!("强制门户探测命中：{safe}"));
                 if res.unsupported_vendor.is_empty() {
-                    add_host(&r.redirect_url, "强制门户跳转", srun_redirect);
+                    add_host(&r.redirect_url, "强制门户跳转", srun_redirect, ruijie_redirect);
                 } else {
                     res.portal_host = rh;
                 }
@@ -259,13 +268,13 @@ pub fn discover_with_agents(
         } else {
             opts.existing_portal_host.clone()
         };
-        add_host(&existing_raw, "当前配置", false);
+        add_host(&existing_raw, "当前配置", false, false);
     }
     for gw in net.default_gateways() {
-        add_host(&gw, "本机默认网关", false);
+        add_host(&gw, "本机默认网关", false, false);
     }
 
-    // 4. Probe candidate hosts for Dr.COM (ePortal / c=Portal / ACSetting / drcom), Srun, or unsupported vendors.
+    // 4. Probe candidate hosts for Dr.COM (ePortal / c=Portal / ACSetting / drcom), Srun, Ruijie, or unsupported vendors.
     let mut scraped_urls: Vec<(String, String)> = Vec::new();
     for cand in &candidates {
         let host = &cand.host;
@@ -275,6 +284,7 @@ pub fn discover_with_agents(
             cand.scheme.as_deref(),
             cand.port,
             cand.hint_srun,
+            cand.hint_ruijie,
             opts.existing_portal_port,
             opts.allow_loopback,
             agent,
@@ -328,6 +338,20 @@ pub fn discover_with_agents(
                     source,
                     ver_part
                 ));
+            } else if res.protocol == PROTO_RUIJIE {
+                let enc_part = match hit.ruijie_password_encrypt {
+                    Some(true) => "，密码加密=RSA",
+                    Some(false) => "，密码加密=明文",
+                    None => "",
+                };
+                res.notes.push(format!(
+                    "已确认锐捷（Ruijie ePortal）门户：{}://{}:{}（协议=ruijie，来源={}{}）",
+                    res.portal_scheme,
+                    res.portal_host,
+                    res.portal_port,
+                    source,
+                    enc_part
+                ));
             } else {
                 res.notes.push(format!(
                     "已确认门户：{}://{}:{}（协议={}，来源={}，jsVersion={}）",
@@ -345,7 +369,7 @@ pub fn discover_with_agents(
 
     if !res.portal_found && res.unsupported_vendor.is_empty() {
         res.notes.push(
-            "未探测到 Dr.COM / ePortal / 深澜门户；若当前已在线，请先在网页注销后重试，或手动填写已知门户 IP。"
+            "未探测到 Dr.COM / ePortal / 深澜 / 锐捷门户；若当前已在线，请先在网页注销后重试，或手动填写已知门户 IP。"
                 .to_string(),
         );
     }
@@ -379,7 +403,7 @@ pub fn discover_with_agents(
     if !opts.existing_self_service_url.trim().is_empty() {
         add_self(&opts.existing_self_service_url, "当前配置");
     }
-    if res.portal_found && res.protocol != PROTO_SRUN {
+    if res.portal_found && res.protocol != PROTO_SRUN && res.protocol != PROTO_RUIJIE {
         let h = if res.portal_host.contains(':') && !res.portal_host.starts_with('[') {
             format!("[{}]", res.portal_host)
         } else {
@@ -433,6 +457,7 @@ struct HostHit {
     js_version: String,
     ac_id: String,
     srun_ver: String,
+    ruijie_password_encrypt: Option<bool>,
     client_ip: String,
     config: Option<PortalConfigInfo>,
     warnings: Vec<String>,
@@ -446,6 +471,15 @@ struct SrunProbeHit {
     insecure_tls: bool,
     srun_ver: String,
     client_ip: String,
+}
+
+struct RuijieProbeHit {
+    scheme: String,
+    port: u16,
+    insecure_tls: bool,
+    password_encrypt: Option<bool>,
+    client_ip: String,
+    valid_code_url: String,
 }
 
 impl HostHit {
@@ -465,6 +499,37 @@ impl HostHit {
             js_version: String::new(),
             ac_id,
             srun_ver: probe.srun_ver,
+            ruijie_password_encrypt: None,
+            client_ip: probe.client_ip,
+            config: None,
+            warnings,
+            extracted_urls,
+            unsupported_vendor: String::new(),
+        }
+    }
+
+    fn from_ruijie(
+        probe: RuijieProbeHit,
+        mut warnings: Vec<String>,
+        extracted_urls: Vec<String>,
+    ) -> Self {
+        if !probe.valid_code_url.is_empty() {
+            warnings.push(
+                "门户 pageInfo 返回了图形验证码地址（validCodeUrl），该高校可能启用了登录验证码"
+                    .to_string(),
+            );
+        }
+        Self {
+            scheme: probe.scheme,
+            port: probe.port,
+            insecure_tls: probe.insecure_tls,
+            protocol: PROTO_RUIJIE.into(),
+            http_method: "post".into(),
+            account_prefix: String::new(),
+            js_version: String::new(),
+            ac_id: String::new(),
+            srun_ver: String::new(),
+            ruijie_password_encrypt: probe.password_encrypt,
             client_ip: probe.client_ip,
             config: None,
             warnings,
@@ -535,12 +600,116 @@ fn probe_srun_challenge(
     None
 }
 
+fn probe_ruijie_endpoint(
+    host: &str,
+    hint_scheme: Option<&str>,
+    hint_port: Option<u16>,
+    agent: &ureq::Agent,
+    agent_insecure: &ureq::Agent,
+) -> Option<RuijieProbeHit> {
+    let mut eps: Vec<(&str, u16)> = Vec::new();
+    let mut add_ep = |sc: &'static str, p: u16| {
+        if p > 0 && !eps.contains(&(sc, p)) {
+            eps.push((sc, p));
+        }
+    };
+    if let Some(p) = hint_port {
+        if hint_scheme == Some("https") || p == 443 {
+            add_ep("https", p);
+            add_ep("http", p);
+        } else {
+            add_ep("http", p);
+            add_ep("https", p);
+        }
+    } else if hint_scheme == Some("https") {
+        add_ep("https", 443);
+        add_ep("http", 80);
+        add_ep("http", 8080);
+    } else {
+        add_ep("http", 80);
+        add_ep("http", 8080);
+        add_ep("https", 443);
+    }
+
+    let fh = fmt_url_host(host);
+    for (sc, port) in eps {
+        let authority = if (sc == "http" && port == 80) || (sc == "https" && port == 443) {
+            fh.clone()
+        } else {
+            format!("{fh}:{port}")
+        };
+        let page_url = format!("{sc}://{authority}/eportal/InterFace.do?method=pageInfo");
+        if let Some((body, used_insecure)) =
+            try_post_form_text(agent, agent_insecure, &page_url, "queryString=")
+        {
+            if let Ok(v) = serde_json::from_str::<Value>(body.trim()) {
+                if v.is_object()
+                    && (v.get("passwordEncrypt").is_some()
+                        || v.get("publicKeyExponent").is_some()
+                        || v.get("publicKeyModulus").is_some()
+                        || v.get("validCodeUrl").is_some()
+                        || v.get("service").is_some()
+                        || v.get("userIp").is_some())
+                {
+                    let password_encrypt = v.get("passwordEncrypt").map(|pv| match pv {
+                        Value::Bool(b) => *b,
+                        Value::String(s) => {
+                            let l = s.trim().to_ascii_lowercase();
+                            l == "true" || l == "1"
+                        }
+                        Value::Number(n) => n.as_i64() == Some(1),
+                        _ => false,
+                    });
+                    let client_ip = loose_string(&v, "userIp").trim().to_string();
+                    let valid_code_url = loose_string(&v, "validCodeUrl").trim().to_string();
+                    return Some(RuijieProbeHit {
+                        scheme: sc.to_string(),
+                        port,
+                        insecure_tls: used_insecure,
+                        password_encrypt,
+                        client_ip,
+                        valid_code_url,
+                    });
+                }
+            }
+        }
+
+        let online_url = format!("{sc}://{authority}/eportal/InterFace.do?method=getOnlineUserInfo");
+        if let Some((body, used_insecure)) =
+            try_post_form_text(agent, agent_insecure, &online_url, "userIndex=")
+        {
+            if let Ok(v) = serde_json::from_str::<Value>(body.trim()) {
+                if v.is_object() {
+                    let rs = loose_string(&v, "result").trim().to_ascii_lowercase();
+                    if v.get("userIndex").is_some()
+                        || rs == "success"
+                        || rs == "fail"
+                        || rs == "wait"
+                    {
+                        let client_ip = loose_string(&v, "userIp").trim().to_string();
+                        return Some(RuijieProbeHit {
+                            scheme: sc.to_string(),
+                            port,
+                            insecure_tls: used_insecure,
+                            password_encrypt: None,
+                            client_ip,
+                            valid_code_url: String::new(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn probe_host(
     host: &str,
     hint_scheme: Option<&str>,
     hint_port: Option<u16>,
     hint_srun: bool,
+    hint_ruijie: bool,
     existing_port: u16,
     allow_loopback: bool,
     agent: &ureq::Agent,
@@ -553,6 +722,32 @@ fn probe_host(
     let mut hint_acsetting = false;
     let mut hint_drcom = false;
     let mut hint_post = false;
+
+    if hint_ruijie {
+        if let Some(probe) =
+            probe_ruijie_endpoint(host, hint_scheme, hint_port, agent, agent_insecure)
+        {
+            let mut warnings = Vec::new();
+            if probe.insecure_tls {
+                warnings.push("门户 HTTPS 使用自签名证书，已自动标记跳过证书校验（insecure_tls）".to_string());
+            }
+            return Some(HostHit::from_ruijie(probe, warnings, extracted_urls));
+        }
+        let sc = hint_scheme.unwrap_or("http").to_string();
+        let port = hint_port.unwrap_or(if sc == "https" { 443 } else { 80 });
+        return Some(HostHit::from_ruijie(
+            RuijieProbeHit {
+                scheme: sc,
+                port,
+                insecure_tls: false,
+                password_encrypt: None,
+                client_ip: String::new(),
+                valid_code_url: String::new(),
+            },
+            Vec::new(),
+            extracted_urls,
+        ));
+    }
 
     if hint_srun {
         if let Some(probe) =
@@ -606,12 +801,42 @@ fn probe_host(
                 js_version,
                 ac_id: String::new(),
                 srun_ver: String::new(),
+                ruijie_password_encrypt: None,
                 client_ip: String::new(),
                 config: None,
                 warnings: Vec::new(),
                 extracted_urls,
                 unsupported_vendor: v.to_string(),
             });
+        }
+        if is_ruijie_marker("", &root_html) {
+            if let Some(probe) =
+                probe_ruijie_endpoint(host, hint_scheme, hint_port, agent, agent_insecure)
+            {
+                let mut warnings = Vec::new();
+                if probe.insecure_tls {
+                    warnings.push("门户 HTTPS 使用自签名证书，已自动标记跳过证书校验（insecure_tls）".to_string());
+                }
+                return Some(HostHit::from_ruijie(probe, warnings, extracted_urls));
+            }
+            let sc = hint_scheme.unwrap_or("http").to_string();
+            let port = hint_port.unwrap_or(if sc == "https" { 443 } else { 80 });
+            let mut warnings = Vec::new();
+            if root_insecure {
+                warnings.push("门户 HTTPS 使用自签名证书，已自动标记跳过证书校验（insecure_tls）".to_string());
+            }
+            return Some(HostHit::from_ruijie(
+                RuijieProbeHit {
+                    scheme: sc,
+                    port,
+                    insecure_tls: root_insecure,
+                    password_encrypt: None,
+                    client_ip: String::new(),
+                    valid_code_url: String::new(),
+                },
+                warnings,
+                extracted_urls,
+            ));
         }
         if is_srun_marker("", &root_html) {
             let page_ac_id = extract_srun_ac_id(&root_html).unwrap_or_default();
@@ -777,6 +1002,7 @@ fn probe_host(
             js_version,
             ac_id: String::new(),
             srun_ver: String::new(),
+            ruijie_password_encrypt: None,
             client_ip: String::new(),
             config: Some(info),
             warnings,
@@ -797,6 +1023,7 @@ fn probe_host(
             js_version,
             ac_id: String::new(),
             srun_ver: String::new(),
+            ruijie_password_encrypt: None,
             client_ip: String::new(),
             config: None,
             warnings: Vec::new(),
@@ -815,6 +1042,7 @@ fn probe_host(
             js_version,
             ac_id: String::new(),
             srun_ver: String::new(),
+            ruijie_password_encrypt: None,
             client_ip: String::new(),
             config: None,
             warnings: Vec::new(),
@@ -834,6 +1062,7 @@ fn probe_host(
             js_version,
             ac_id: String::new(),
             srun_ver: String::new(),
+            ruijie_password_encrypt: None,
             client_ip: String::new(),
             config: None,
             warnings: Vec::new(),
@@ -855,6 +1084,7 @@ fn probe_host(
                     js_version,
                     ac_id: String::new(),
                     srun_ver: String::new(),
+                    ruijie_password_encrypt: None,
                     client_ip: String::new(),
                     config: None,
                     warnings: vec!["通过 /drcom/chkstatus 识别为经典 Dr.COM，若登录失败可切换 GET/POST 或 ACSetting".into()],
@@ -877,6 +1107,16 @@ fn probe_host(
             warnings,
             extracted_urls,
         ));
+    }
+
+    // 4. Check Ruijie ePortal InterFace.do directly when host was manually provided without HTML hints.
+    if let Some(probe) = probe_ruijie_endpoint(host, hint_scheme, hint_port, agent, agent_insecure)
+    {
+        let mut warnings = Vec::new();
+        if probe.insecure_tls {
+            warnings.push("门户 HTTPS 使用自签名证书，已自动标记跳过证书校验（insecure_tls）".to_string());
+        }
+        return Some(HostHit::from_ruijie(probe, warnings, extracted_urls));
     }
 
     None
@@ -926,25 +1166,23 @@ fn extract_srun_ac_id(html: &str) -> Option<String> {
     .map(|m| m.as_str().to_string())
 }
 
-pub fn detect_unsupported_vendor(url_str: &str, html: &str) -> Option<&'static str> {
+pub fn is_ruijie_marker(url_str: &str, html: &str) -> bool {
     let low_u = url_str.to_lowercase();
     let low_h = html.to_lowercase();
-    if low_u.contains("interface.do")
+    low_u.contains("interface.do")
         || (low_u.contains("eportal/index.jsp") && low_u.contains("wlanuserip="))
         || low_h.contains("interface.do?method=login")
+        || low_h.contains("eportal/interface.do")
         || low_h.contains("ruijie")
         || low_h.contains("锐捷")
-    {
-        return Some("ruijie");
-    }
+}
+
+pub fn detect_unsupported_vendor(_url_str: &str, _html: &str) -> Option<&'static str> {
     None
 }
 
-fn vendor_message(vendor: &str) -> String {
-    match vendor {
-        "ruijie" => "检测到该校园网为「锐捷 ePortal」认证系统（当前版本暂未内置锐捷登录协议）。可点击「导出脱敏诊断」反馈以便后续适配。".to_string(),
-        _ => "检测到暂不支持的认证系统，请导出脱敏诊断信息以便定位。".to_string(),
-    }
+fn vendor_message(_vendor: &str) -> String {
+    "检测到暂不支持的认证系统，请导出脱敏诊断信息以便定位。".to_string()
 }
 
 fn capture_redirect_params(redir: &str, res: &mut DiscoveryResult) {
@@ -956,7 +1194,11 @@ fn capture_redirect_params(redir: &str, res: &mut DiscoveryResult) {
         }
         if (k.eq_ignore_ascii_case("wlanuserip") || k.eq_ignore_ascii_case("ip")) && res.wlan_user_ip.is_empty() {
             res.wlan_user_ip = val.to_string();
-        } else if (k.eq_ignore_ascii_case("wlanacip") || k.eq_ignore_ascii_case("acip")) && res.wlan_ac_ip.is_empty() {
+        } else if (k.eq_ignore_ascii_case("wlanacip")
+            || k.eq_ignore_ascii_case("acip")
+            || k.eq_ignore_ascii_case("nasip"))
+            && res.wlan_ac_ip.is_empty()
+        {
             res.wlan_ac_ip = val.to_string();
         } else if (k.eq_ignore_ascii_case("wlanacname") || k.eq_ignore_ascii_case("nasid")) && res.wlan_ac_name.is_empty() {
             res.wlan_ac_name = val.to_string();
@@ -968,6 +1210,45 @@ fn capture_redirect_params(redir: &str, res: &mut DiscoveryResult) {
                 res.wlan_user_mac = m;
             }
         }
+    }
+}
+
+fn try_post_form_text(
+    agent: &ureq::Agent,
+    agent_insecure: &ureq::Agent,
+    url: &str,
+    form_body: &str,
+) -> Option<(String, bool)> {
+    match agent
+        .post(url)
+        .set(
+            "Content-Type",
+            "application/x-www-form-urlencoded; charset=UTF-8",
+        )
+        .send_string(form_body)
+    {
+        Ok(resp) if resp.status() == 200 => {
+            let cs = extract_charset(resp.header("Content-Type"));
+            let bytes = read_limited_bytes(resp.into_reader(), MAX_RESPONSE_BYTES).ok()?;
+            Some((decode_with_charset(&bytes, cs.as_deref()), false))
+        }
+        Err(ureq::Error::Transport(_)) if url.starts_with("https://") => {
+            let resp = agent_insecure
+                .post(url)
+                .set(
+                    "Content-Type",
+                    "application/x-www-form-urlencoded; charset=UTF-8",
+                )
+                .send_string(form_body)
+                .ok()?;
+            if resp.status() != 200 {
+                return None;
+            }
+            let cs = extract_charset(resp.header("Content-Type"));
+            let bytes = read_limited_bytes(resp.into_reader(), MAX_RESPONSE_BYTES).ok()?;
+            Some((decode_with_charset(&bytes, cs.as_deref()), true))
+        }
+        _ => None,
     }
 }
 

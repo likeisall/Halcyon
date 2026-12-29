@@ -25,6 +25,8 @@ pub struct RedactedConfig {
     pub has_wlan_ac_name: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ac_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ruijie_service: String,
     pub js_version: String,
     pub interval_seconds: i32,
     pub login_retry_count: i32,
@@ -229,7 +231,7 @@ pub fn build_bundle(
         static PARAM_RE: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
         let re = PARAM_RE.get_or_init(|| {
             regex_lite::Regex::new(
-                r#"(?i)([?&](?:wlan_?user_?ip|wlan_?user_?mac|wlan_?ac_?ip|wlan_?ac_?name|user_?ip|usermac|mac|ip|user_?account|account|uid)=)[^&\s"'<>]*"#,
+                r#"(?i)([?&](?:wlan_?user_?ip|wlan_?user_?mac|wlan_?ac_?ip|wlan_?ac_?name|nasip|user_?ip|usermac|mac|ip|user_?account|account|userId|userIndex|uid)=)[^&\s"'<>]*"#,
             )
             .unwrap()
         });
@@ -343,6 +345,7 @@ pub fn build_bundle(
             has_wlan_ac_ip: !cfg.wlan_ac_ip.is_empty(),
             has_wlan_ac_name: !cfg.wlan_ac_name.is_empty(),
             ac_id: cfg.ac_id.clone(),
+            ruijie_service: cfg.ruijie_service.clone(),
             js_version: cfg.js_version.clone(),
             interval_seconds: cfg.interval_seconds,
             login_retry_count: cfg.login_retry_count,

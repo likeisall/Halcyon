@@ -20,6 +20,7 @@ pub const PROTO_EPORTAL_LEGACY: &str = "eportal_legacy";
 pub const PROTO_ACSETTING: &str = "acsetting";
 pub const PROTO_DRCOM: &str = "drcom";
 pub const PROTO_SRUN: &str = "srun";
+pub const PROTO_RUIJIE: &str = "ruijie";
 
 fn is_false(v: &bool) -> bool {
     !*v
@@ -53,6 +54,8 @@ pub struct Config {
     pub wlan_ac_name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ac_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ruijie_service: String,
     pub js_version: String,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub carriers: BTreeMap<String, String>,
@@ -135,6 +138,7 @@ impl Default for Config {
             wlan_ac_ip: String::new(),
             wlan_ac_name: String::new(),
             ac_id: String::new(),
+            ruijie_service: String::new(),
             js_version: "4.1.3".to_string(),
             carriers: BTreeMap::new(),
             probe_urls: default_probe_urls(),
@@ -228,6 +232,7 @@ pub struct ConfigPatch {
     pub wlan_ac_ip: Option<String>,
     pub wlan_ac_name: Option<String>,
     pub ac_id: Option<String>,
+    pub ruijie_service: Option<String>,
     pub js_version: Option<String>,
     pub carriers: Option<BTreeMap<String, String>>,
     pub probe_urls: Option<Vec<String>>,
@@ -284,6 +289,7 @@ impl ConfigPatch {
         set_if!(wlan_ac_ip);
         set_if!(wlan_ac_name);
         set_if!(ac_id);
+        set_if!(ruijie_service);
         set_if!(js_version);
         set_if!(carriers);
         set_if!(probe_urls);
@@ -343,12 +349,16 @@ impl Config {
                 PROTO_ACSETTING,
                 PROTO_DRCOM,
                 PROTO_SRUN,
+                PROTO_RUIJIE,
             ],
             PROTO_EPORTAL,
         );
 
         if self.portal_port == 0 {
-            self.portal_port = if self.protocol == PROTO_DRCOM || self.protocol == PROTO_SRUN {
+            self.portal_port = if self.protocol == PROTO_DRCOM
+                || self.protocol == PROTO_SRUN
+                || self.protocol == PROTO_RUIJIE
+            {
                 if self.portal_scheme == "https" {
                     443
                 } else {
@@ -430,6 +440,7 @@ impl Config {
         self.wlan_ac_ip = self.wlan_ac_ip.trim().to_string();
         self.wlan_ac_name = self.wlan_ac_name.trim().to_string();
         self.ac_id = self.ac_id.trim().to_string();
+        self.ruijie_service = self.ruijie_service.trim().to_string();
         self.self_service_url = normalize_self_service_url(&self.self_service_url);
         normalize_profiles(&mut self.profiles);
         normalize_quiet_windows(&mut self.quiet_windows);
@@ -508,6 +519,7 @@ impl Config {
         }
         self.send_ipm = p.send_ipm;
         self.ac_id = p.ac_id.clone();
+        self.ruijie_service = p.ruijie_service.clone();
         if !p.js_version.is_empty() {
             self.js_version = p.js_version.clone();
         }
