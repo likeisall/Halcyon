@@ -195,7 +195,7 @@
   }
 
   const state = {
-    version: '3.0.0',
+    version: '3.0.1',
     mode: 'user',
     isWindows: true,
     status: null,
@@ -1854,7 +1854,7 @@
   async function bootstrap() {
     try {
       const b = await api('/api/bootstrap');
-      state.version = b.version || '3.0.0';
+      state.version = b.version || '3.0.1';
       state.mode = b.mode || 'user';
       state.isWindows = !!b.is_windows;
       state.status = b.status;

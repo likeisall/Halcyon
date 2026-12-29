@@ -1,9 +1,9 @@
 ﻿; Halcyon Windows Installer Script (Inno Setup 6)
 ; Compiled automatically by build.ps1 and GitHub Actions release workflow:
-;   ISCC.exe /DMyAppVersion=3.0.0 /DStageDir=..\dist\Halcyon /DOutDir=..\dist installer\halcyon.iss
+;   ISCC.exe /DMyAppVersion=3.0.1 /DStageDir=..\dist\Halcyon /DOutDir=..\dist installer\halcyon.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "3.0.0"
+  #define MyAppVersion "3.0.1"
 #endif
 #ifndef StageDir
   #define StageDir "..\dist\Halcyon"

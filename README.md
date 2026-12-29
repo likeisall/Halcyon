@@ -36,7 +36,8 @@
   <a href="#使用教程">使用教程</a> ·
   <a href="#兼容高校">兼容高校</a> ·
   <a href="#命令行-cli">命令行</a> ·
-  <a href="#从源码构建">源码构建</a>
+  <a href="#从源码构建">源码构建</a> ·
+  <a href="ROADMAP.md">路线图</a>
 </p>
 
 </div>
@@ -71,7 +72,7 @@
 > **SmartScreen 放行**：个人开源发行包未购买商业签名证书，首次运行如遇系统拦截，可先核对 Release 附带的 `SHA256SUMS.txt`：
 >
 > ```powershell
-> Get-FileHash .\Halcyon-3.0.0-win-x64-setup.exe -Algorithm SHA256
+> Get-FileHash .\Halcyon-3.0.1-win-x64-setup.exe -Algorithm SHA256
 > Get-Content .\SHA256SUMS.txt
 > ```
 >
