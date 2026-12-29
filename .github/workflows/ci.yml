@@ -48,7 +48,14 @@ jobs:
               | set(re.findall(r'getElementById\("([A-Za-z0-9_-]+)"\)', js))
               | set(re.findall(r"getElementById\('([A-Za-z0-9_-]+)'\)", js))
           )
-          dynamic_allowed = {'discApplyBtn', 'discExportBtn'}
+          dynamic_allowed = {
+              'discApplyBtn', 'discExportBtn',
+              'expCopyBtn', 'expDownloadBtn', 'expGenBtn', 'expIncludeHost',
+              'expPresetId', 'expPresetName', 'expPresetOut', 'expPresetStatus',
+              'presetCloseBoxBtn', 'presetCloseExpBtn', 'presetDoImportBtn',
+              'presetFileInp', 'presetImportJson', 'presetImportStatus',
+              'presetPickFileBtn', 'presetValidateBtn',
+          }
           missing = sorted((js_ids - html_ids) - dynamic_allowed)
           if missing:
               sys.exit(f'Missing static DOM IDs in web/index.html: {missing}')
@@ -57,7 +64,7 @@ jobs:
           # 2. Verify schools.json schema, unique IDs, and tust keeps portal_host empty
           schools = json.loads(pathlib.Path('assets/presets/schools.json').read_text(encoding='utf-8'))
           seen = set()
-          valid_protos = {'eportal', 'eportal_legacy', 'acsetting', 'drcom'}
+          valid_protos = {'eportal', 'eportal_legacy', 'acsetting', 'drcom', 'srun', 'ruijie', 'custom'}
           for s in schools:
               sid = s.get('id', '')
               assert sid and sid not in seen, f'Invalid or duplicate preset id: {sid!r}'
@@ -155,7 +162,16 @@ jobs:
                   assert (len(s) == 8 and s.startswith('2026')) or set(s) == {'0'}, f'{fp.name}: suspicious id {s!r}'
               for m in pwd_re.finditer(blob):
                   pw = m.group(1)
-                  assert pw in {'', '***', '123'} or pw.startswith('demo-pass-'), f'{fp.name}: non-demo password {pw!r}'
+                  is_srun_md5 = pw.startswith('{MD5}') and len(pw) == 37 and all(c in '0123456789abcdefABCDEF' for c in pw[5:])
+                  is_ruijie_rsa = len(pw) >= 32 and len(pw) % 4 == 0 and all(c in '0123456789abcdefABCDEF' for c in pw)
+                  is_tpl = pw in {'{{password}}', '{{password_b64}}', '{{password_md5}}', '{{password_sha1}}'}
+                  assert (
+                      pw in {'', '***', '123'}
+                      or pw.startswith('demo-pass-')
+                      or is_srun_md5
+                      or is_ruijie_rsa
+                      or is_tpl
+                  ), f'{fp.name}: non-demo password {pw!r}'
               for m in mac_re.finditer(blob):
                   mac = m.group(0).replace(':', '-').lower()
                   assert mac.startswith('00-00-5e-00-53-') or mac == '00-00-00-00-00-00', f'{fp.name}: non-RFC7042 MAC {m.group(0)!r}'
