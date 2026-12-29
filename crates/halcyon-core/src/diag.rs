@@ -225,6 +225,10 @@ pub fn build_bundle(
         }
     }
     if let Some(ref d) = discovery {
+        if !d.portal_host.is_empty() {
+            secrets.push(d.portal_host.clone());
+        }
+        push_url_and_host(&mut secrets, &d.self_service_url);
         if !d.wlan_ac_ip.is_empty() {
             secrets.push(d.wlan_ac_ip.clone());
         }
@@ -238,6 +242,20 @@ pub fn build_bundle(
             secrets.push(d.wlan_user_mac.clone());
         }
     }
+    // Redact identifiers, filenames, and hosts of external/override presets so private campus info never leaks.
+    for ep in presets::all().into_iter().filter(|p| p.is_external()) {
+        for s in [
+            ep.id.trim(),
+            ep.name.trim(),
+            ep.display_name().trim(),
+            ep.source_file.trim(),
+            ep.portal_host.trim(),
+        ] {
+            if s.chars().count() >= 2 {
+                secrets.push(s.to_string());
+            }
+        }
+    }
     // Longest first so shorter substrings don't break replacement of longer IDs/passwords.
     secrets.sort_by_key(|a| std::cmp::Reverse(a.len()));
     secrets.dedup();
@@ -246,7 +264,7 @@ pub fn build_bundle(
         static PARAM_RE: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
         let re = PARAM_RE.get_or_init(|| {
             regex_lite::Regex::new(
-                r#"(?i)([?&](?:wlan_?user_?ip|wlan_?user_?mac|wlan_?ac_?ip|wlan_?ac_?name|nasip|user_?ip|usermac|mac|ip|user_?account|account|userId|userIndex|uid)=)[^&\s"'<>]*"#,
+                r#"(?i)([?&](?:wlan_?user_?ip|wlan_?user_?mac|wlan_?ac_?ip|wlan_?ac_?name|nasip|user_?ip|usermac|mac|ip|user_?account|account|username|userId|userIndex|uid|chksum|info)=)[^&\s"'<>]*"#,
             )
             .unwrap()
         });
@@ -259,8 +277,25 @@ pub fn build_bundle(
         });
         re.replace_all(s, "${1}***").into_owned()
     };
+    let redact_user_paths = |s: &str| -> String {
+        static USER_PATH_RE: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
+        let re = USER_PATH_RE.get_or_init(|| {
+            regex_lite::Regex::new(r#"(?i)((?:[A-Za-z]:\\Users\\|/Users/|/home/))[^\\/\s"'<>）)]+"#)
+                .unwrap()
+        });
+        re.replace_all(s, "${1}***").into_owned()
+    };
+    let redact_dns_suffix = |s: &str| -> String {
+        static DNS_RE: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
+        let re = DNS_RE.get_or_init(|| {
+            regex_lite::Regex::new(r"(DNS 后缀\s*[（(])[^）)\s]+([）)])").unwrap()
+        });
+        re.replace_all(s, "${1}***${2}").into_owned()
+    };
     let redact = |s: &str| -> String {
-        let mut out = redact_hook_lines(&redact_query_params(&sanitize_secrets(s)));
+        let mut out = redact_dns_suffix(&redact_user_paths(&redact_hook_lines(
+            &redact_query_params(&sanitize_secrets(s)),
+        )));
         for sec in &secrets {
             if !sec.is_empty() {
                 out = replace_ci(&out, sec.as_str(), "***");
@@ -316,6 +351,17 @@ pub fn build_bundle(
         } else {
             "(configured)".to_string()
         };
+        if !d.self_service_source.is_empty() {
+            d.self_service_source = redact(&d.self_service_source);
+        }
+        if !d.matched_preset_id.is_empty()
+            && presets::find(&d.matched_preset_id).is_none_or(|p| p.is_external())
+        {
+            d.matched_preset_id = "(external)".to_string();
+            if !d.matched_preset_name.is_empty() {
+                d.matched_preset_name = "***".to_string();
+            }
+        }
         for n in &mut d.notes {
             *n = redact(n);
         }
@@ -345,6 +391,13 @@ pub fn build_bundle(
             .map(|p| p.origin)
             .unwrap_or_default()
     };
+    let redacted_preset_id = if cfg.preset_id.trim().is_empty() {
+        String::new()
+    } else if preset_origin == presets::ORIGIN_BUILTIN {
+        cfg.preset_id.clone()
+    } else {
+        "(external)".to_string()
+    };
 
     DiagBundle {
         version: version.to_string(),
@@ -353,7 +406,7 @@ pub fn build_bundle(
         daemon_mode: daemon_mode.to_string(),
         generated_at: format_local_datetime(now_unix_secs()),
         config: RedactedConfig {
-            preset_id: cfg.preset_id.clone(),
+            preset_id: redacted_preset_id,
             preset_origin,
             protocol: cfg.protocol.clone(),
             has_custom_rule: cfg.custom_rule.is_some(),

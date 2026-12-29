@@ -991,6 +991,11 @@ impl RequestHandler for ApiHandler {
                     cfg.hook_on_offline = prev_hook_on_offline;
                     cfg.hook_timeout_sec = prev_hook_timeout_sec;
                 }
+                if let Some(ref rule) = cfg.custom_rule {
+                    if let Err(e) = rule.validate() {
+                        return HttpResponse::err_json(400, &format!("自定义规则无效: {e}"));
+                    }
+                }
                 if let Err(e) = cfg.save(&s.cfg_path) {
                     return HttpResponse::err_json(500, &format!("保存配置失败: {e}"));
                 }
@@ -1075,9 +1080,12 @@ impl RequestHandler for ApiHandler {
             }
 
             ("POST", "/api/presets/reload") => {
+                let _cfg_guard = s.cfg_lock.lock().unwrap();
+                let old_carriers = s.engine.effective_config().carriers;
                 let dir = s.data_dir.join("presets");
                 let report = presets::configure_external_dir(&dir);
                 let all = presets::all();
+                sync_engine_after_presets_change(s, &old_carriers);
                 s.log.info(format!(
                     "已重新扫描外部预设：共 {} 条（内置 {}，外部 {}，覆盖 {}）",
                     report.total_count, report.builtin_count, report.external_count, report.override_count
@@ -1121,11 +1129,16 @@ impl RequestHandler for ApiHandler {
                     Ok(v) => v,
                     Err(e) => return HttpResponse::err_json(400, &format!("请求 JSON 无效: {e}")),
                 };
+                let _cfg_guard = s.cfg_lock.lock().unwrap();
+                let old_carriers = s.engine.effective_config().carriers;
                 let dir = s.data_dir.join("presets");
                 match presets::import_presets_json(&dir, &b.json, b.filename.as_deref()) {
                     Ok(mut res) => {
-                        res.report = presets::configure_external_dir(&dir);
+                        if presets::load_report().external_dir != dir.display().to_string() {
+                            res.report = presets::configure_external_dir(&dir);
+                        }
                         let all = presets::all();
+                        sync_engine_after_presets_change(s, &old_carriers);
                         s.log.info(format!(
                             "已导入外部预设 {} 条（{} -> {}）",
                             res.imported_ids.len(),
@@ -1156,11 +1169,16 @@ impl RequestHandler for ApiHandler {
                     Ok(v) => v,
                     Err(e) => return HttpResponse::err_json(400, &format!("请求 JSON 无效: {e}")),
                 };
+                let _cfg_guard = s.cfg_lock.lock().unwrap();
+                let old_carriers = s.engine.effective_config().carriers;
                 let dir = s.data_dir.join("presets");
                 match presets::remove_external_preset(&dir, &b.id) {
-                    Ok((true, _)) => {
-                        let report = presets::configure_external_dir(&dir);
+                    Ok((true, mut report)) => {
+                        if presets::load_report().external_dir != dir.display().to_string() {
+                            report = presets::configure_external_dir(&dir);
+                        }
                         let all = presets::all();
+                        sync_engine_after_presets_change(s, &old_carriers);
                         s.log.info(format!("已移除外部预设：{}", b.id.trim()));
                         s.bus.publish_json("presets", &json!({ "presets": &all, "meta": &report }));
                         HttpResponse::ok_json(&json!({
@@ -1230,18 +1248,58 @@ impl RequestHandler for ApiHandler {
                 *s.last_discovery.lock().unwrap() = Some(res.clone());
                 if b.apply && (res.portal_found || res.self_service_found) {
                     let _cfg_guard = s.cfg_lock.lock().unwrap();
+                    let old_carriers = s.engine.effective_config().carriers;
                     let mut next = s.engine.config();
                     res.apply_to_config(&mut next);
                     if let Err(e) = next.save(&s.cfg_path) {
                         s.log.warn(format!("应用探测结果保存失败：{e}"));
                     } else {
                         s.engine.reload(next.clone());
-                        let eff = s.engine.effective_config();
-                        s.self_service.update_base_url(&eff.self_service_url);
+                        sync_engine_after_presets_change(s, &old_carriers);
                         s.bus.publish_json("config", &next);
                     }
                 }
                 HttpResponse::ok_json(&res)
+            }
+
+            ("POST", "/api/discover/apply") => {
+                let disc_opt = s.last_discovery.lock().unwrap().clone();
+                let Some(disc) = disc_opt else {
+                    return HttpResponse::err_json(404, "暂无可应用的探测结果，请先运行自动探测");
+                };
+                if !disc.portal_found && !disc.self_service_found {
+                    return HttpResponse::err_json(400, "上次探测未发现可用门户或自助服务");
+                }
+                let _cfg_guard = s.cfg_lock.lock().unwrap();
+                let old_carriers = s.engine.effective_config().carriers;
+                let mut next = s.engine.config();
+                disc.apply_to_config(&mut next);
+                if let Err(e) = next.save(&s.cfg_path) {
+                    return HttpResponse::err_json(500, &format!("保存配置失败: {e}"));
+                }
+                s.engine.reload(next.clone());
+                let eff = s.engine.effective_config();
+                s.self_service.update_base_url(&eff.self_service_url);
+                s.store.set_carriers(eff.carriers.clone());
+                s.bus.publish_json("config", &next);
+                let (accounts, warning) = s.store.load_views();
+                let carrier_options = default_carrier_options(&eff.carriers);
+                if old_carriers != eff.carriers {
+                    s.bus.publish_json(
+                        "accounts",
+                        &json!({
+                            "accounts": accounts,
+                            "warning": warning,
+                            "carrier_options": carrier_options,
+                        }),
+                    );
+                }
+                HttpResponse::ok_json(&json!({
+                    "ok": true,
+                    "config": next,
+                    "accounts": accounts,
+                    "carrier_options": carrier_options,
+                }))
             }
 
             ("GET", "/api/diag") => {
@@ -1837,6 +1895,28 @@ impl RequestHandler for ApiHandler {
 
             _ => HttpResponse::err_json(404, "not found"),
         }
+    }
+}
+
+fn sync_engine_after_presets_change(
+    s: &AppState,
+    old_carriers: &std::collections::BTreeMap<String, String>,
+) {
+    s.engine.reload(s.engine.config());
+    let eff = s.engine.effective_config();
+    s.self_service.update_base_url(&eff.self_service_url);
+    s.store.set_carriers(eff.carriers.clone());
+    if *old_carriers != eff.carriers {
+        let (accounts, warning) = s.store.load_views();
+        let carrier_options = default_carrier_options(&eff.carriers);
+        s.bus.publish_json(
+            "accounts",
+            &json!({
+                "accounts": accounts,
+                "warning": warning,
+                "carrier_options": carrier_options,
+            }),
+        );
     }
 }
 

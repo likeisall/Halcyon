@@ -136,8 +136,10 @@ pub fn sanitize_secrets(input: &str) -> String {
     static BEARER_RE: OnceLock<Regex> = OnceLock::new();
     static DPAPI_RE: OnceLock<Regex> = OnceLock::new();
     let param_re = PARAM_RE.get_or_init(|| {
-        Regex::new(r#"(?i)((?:user_|old_|new_)?password|upass|passwd|pwd|token)=[^&\s"'<>]*"#)
-            .unwrap()
+        Regex::new(
+            r#"(?i)((?:user_|old_|new_)?password|upass|passwd|pwd|token|username|chksum|info)=[^&\s"'<>]*"#,
+        )
+        .unwrap()
     });
     let json_pwd_re = JSON_PWD_RE.get_or_init(|| {
         Regex::new(r#"(?i)("(?:user_|old_|new_)?(?:password|upass|passwd|pwd|token)"\s*:\s*")[^"]*(")"#)

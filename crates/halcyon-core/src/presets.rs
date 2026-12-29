@@ -15,7 +15,7 @@ use crate::util::{atomic_write, decode_text_bytes};
 
 const PRESETS_JSON: &str = include_str!("../../../assets/presets/schools.json");
 const MAX_EXTERNAL_FILES: usize = 64;
-const MAX_EXTERNAL_FILE_BYTES: u64 = 512 * 1024;
+pub const MAX_EXTERNAL_FILE_BYTES: u64 = 512 * 1024;
 const MAX_PRESETS_PER_FILE: usize = 256;
 const MAX_CARRIERS: usize = 32;
 
@@ -366,6 +366,12 @@ pub fn custom_detect_presets() -> Vec<Preset> {
 }
 
 pub fn parse_presets_json(text: &str) -> Result<Vec<Preset>, String> {
+    if text.len() > MAX_EXTERNAL_FILE_BYTES as usize {
+        return Err(format!(
+            "预设 JSON 体积超过上限（最大 {} KB）",
+            MAX_EXTERNAL_FILE_BYTES / 1024
+        ));
+    }
     let trimmed = text.trim().trim_start_matches('\u{feff}');
     if trimmed.is_empty() {
         return Err("预设 JSON 内容为空".to_string());
@@ -497,9 +503,43 @@ pub fn validate_preset(p: &Preset) -> Result<(), String> {
     Ok(())
 }
 
+pub fn is_reparse_or_symlink(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn ensure_safe_presets_dir(dir: &Path) -> Result<(), String> {
+    if dir.exists() {
+        if is_reparse_or_symlink(dir) {
+            return Err("安全限制：拒绝访问符号链接或目录联接（Junction）形式的外部预设目录".to_string());
+        }
+        if !dir.is_dir() {
+            return Err("外部预设路径不是有效目录".to_string());
+        }
+    }
+    Ok(())
+}
+
 pub fn load_external_from_dir(dir: &Path) -> (Vec<Preset>, Vec<String>) {
     let mut loaded = Vec::new();
     let mut warnings = Vec::new();
+    if let Err(e) = ensure_safe_presets_dir(dir) {
+        warnings.push(e);
+        return (loaded, warnings);
+    }
     let entries = match fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (loaded, warnings),
@@ -512,7 +552,16 @@ pub fn load_external_from_dir(dir: &Path) -> (Vec<Preset>, Vec<String>) {
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     for ent in entries.flatten() {
         let path = ent.path();
-        if !path.is_file() {
+        if is_reparse_or_symlink(&path) {
+            if let Some(n) = path.file_name().and_then(|s| s.to_str()) {
+                warnings.push(format!("跳过外部预设 {n}：禁止加载符号链接或重解析点"));
+            }
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
             continue;
         }
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -533,7 +582,7 @@ pub fn load_external_from_dir(dir: &Path) -> (Vec<Preset>, Vec<String>) {
     }
 
     for (fname, path) in files {
-        let meta = match fs::metadata(&path) {
+        let meta = match fs::symlink_metadata(&path) {
             Ok(m) => m,
             Err(e) => {
                 warnings.push(format!("跳过外部预设 {fname}：无法读取元信息（{e}）"));
@@ -577,7 +626,9 @@ pub fn import_presets_json(
     filename_hint: Option<&str>,
 ) -> Result<PresetImportResult, String> {
     let presets = parse_presets_json(json_text)?;
+    ensure_safe_presets_dir(dir)?;
     fs::create_dir_all(dir).map_err(|e| format!("创建外部预设目录失败：{e}"))?;
+    ensure_safe_presets_dir(dir)?;
 
     let imported_ids: Vec<String> = presets.iter().map(|p| p.id.clone()).collect();
     let builtins = builtin_static();
@@ -587,14 +638,23 @@ pub fn import_presets_json(
         .cloned()
         .collect();
 
-    let saved_file = choose_safe_filename(&presets, filename_hint);
+    let saved_file = choose_non_colliding_filename(dir, &presets, filename_hint, &imported_ids)?;
     let dst = dir.join(&saved_file);
+    if dst.exists() && is_reparse_or_symlink(&dst) {
+        return Err("安全限制：目标外部预设文件为符号链接或重解析点，拒绝覆写".to_string());
+    }
 
-    // Clean any stale duplicates of the imported IDs from OTHER files in `dir`.
+    // Clean any stale duplicates of the imported IDs from OTHER safe regular files in `dir`.
     if let Ok(rd) = fs::read_dir(dir) {
         for ent in rd.flatten() {
             let p = ent.path();
-            if !p.is_file() {
+            if is_reparse_or_symlink(&p) {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() > MAX_EXTERNAL_FILE_BYTES {
                 continue;
             }
             let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
@@ -640,11 +700,18 @@ pub fn remove_external_preset(dir: &Path, id: &str) -> Result<(bool, PresetLoadR
     if target.is_empty() {
         return Err("预设 ID 不能为空".to_string());
     }
+    ensure_safe_presets_dir(dir)?;
     let mut removed = false;
     if let Ok(rd) = fs::read_dir(dir) {
         for ent in rd.flatten() {
             let p = ent.path();
-            if !p.is_file() {
+            if is_reparse_or_symlink(&p) {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() > MAX_EXTERNAL_FILE_BYTES {
                 continue;
             }
             let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
@@ -757,11 +824,45 @@ fn write_presets_file(path: &Path, presets: &[Preset]) -> Result<(), String> {
     }
     .map_err(|e| format!("序列化预设失败：{e}"))?;
     bytes.push(b'\n');
+    if bytes.len() > MAX_EXTERNAL_FILE_BYTES as usize {
+        return Err(format!(
+            "序列化后的预设文件体积超过上限（最大 {} KB）",
+            MAX_EXTERNAL_FILE_BYTES / 1024
+        ));
+    }
     atomic_write(path, &bytes, None).map_err(|e| format!("写入外部预设失败：{e}"))
 }
 
-fn choose_safe_filename(presets: &[Preset], hint: Option<&str>) -> String {
-    let stem = hint
+fn is_windows_reserved_stem(stem: &str) -> bool {
+    matches!(
+        stem.to_ascii_lowercase().as_str(),
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    )
+}
+
+fn choose_safe_stem(presets: &[Preset], hint: Option<&str>) -> String {
+    let mut stem = hint
         .and_then(|h| Path::new(h).file_stem().and_then(|s| s.to_str()))
         .map(sanitize_preset_id)
         .filter(|s| !s.is_empty() && s != "custom-campus")
@@ -772,7 +873,51 @@ fn choose_safe_filename(presets: &[Preset], hint: Option<&str>) -> String {
                 format!("pack-{}", sanitize_preset_id(&presets[0].id))
             }
         });
-    format!("{stem}.json")
+    if is_windows_reserved_stem(&stem) {
+        stem = format!("preset-{stem}");
+    }
+    stem
+}
+
+fn choose_non_colliding_filename(
+    dir: &Path,
+    presets: &[Preset],
+    hint: Option<&str>,
+    imported_ids: &[String],
+) -> Result<String, String> {
+    let base_stem = choose_safe_stem(presets, hint);
+    for attempt in 0..=64usize {
+        let candidate = if attempt == 0 {
+            format!("{base_stem}.json")
+        } else {
+            format!("{base_stem}-{}.json", attempt + 1)
+        };
+        let path = dir.join(&candidate);
+        if !path.exists() {
+            return Ok(candidate);
+        }
+        if is_reparse_or_symlink(&path) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_EXTERNAL_FILE_BYTES {
+            continue;
+        }
+        // Reuse in-place ONLY when all existing presets in `path` are being replaced by `imported_ids`.
+        if let Ok(raw) = fs::read(&path) {
+            if let Ok(existing) = parse_presets_json(&decode_text_bytes(&raw)) {
+                let all_replaced = existing
+                    .iter()
+                    .all(|item| imported_ids.iter().any(|id| id.eq_ignore_ascii_case(&item.id)));
+                if all_replaced {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+    Err("无法为外部预设分配不冲突的文件名，请先清理 presets/ 目录".to_string())
 }
 
 fn sanitize_preset_id(raw: &str) -> String {
@@ -798,9 +943,22 @@ fn sanitize_preset_id(raw: &str) -> String {
     }
 }
 
+fn paths_refer_to_same_dir(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
 fn reload_if_active_dir(dir: &Path) -> PresetLoadReport {
     let mut guard = global_registry().write().unwrap_or_else(|e| e.into_inner());
-    if guard.external_dir() == Some(dir) {
+    if guard
+        .external_dir()
+        .is_some_and(|active| paths_refer_to_same_dir(active, dir))
+    {
         guard.reload()
     } else {
         PresetRegistry::with_external_dir(dir).report()

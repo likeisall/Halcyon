@@ -51,7 +51,8 @@
           "response": {
             "status": 200,
             "headers": {
-              "Content-Type": "text/html; charset=utf-8"
+              "Content-Type": "text/html; charset=utf-8",
+              "Set-Cookie": "PORTAL_SID=sess_demo_42; Path=/; HttpOnly"
             },
             "body_text": "<html><input type=\"hidden\" name=\"csrf_token\" value=\"tok_9f8e7d\"></html>"
           }
@@ -92,7 +93,8 @@
               "method": "POST",
               "path": "/portal/api/login",
               "headers": {
-                "x-requested-with": "XMLHttpRequest"
+                "x-requested-with": "XMLHttpRequest",
+                "cookie": "PORTAL_SID=sess_demo_42"
               },
               "body_contains": [
                 "\"user\":\",0,20260001@unicom\"",
@@ -263,7 +265,7 @@
         {
           "op": "self_check",
           "expect": {
-            "issues#": 2
+            "issues#": 0
           }
         }
       ]

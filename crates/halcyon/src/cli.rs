@@ -934,6 +934,18 @@ fn cmd_presets(data_dir: &Path, rest: &[String], flags: &Flags) -> i32 {
                 print_err(flags.json, "用法：halcyon presets validate <预设文件.json>");
                 return 2;
             };
+            if let Ok(meta) = fs::metadata(file) {
+                if meta.len() > presets::MAX_EXTERNAL_FILE_BYTES {
+                    print_err(
+                        flags.json,
+                        &format!(
+                            "预设文件体积超过上限（最大 {} KB）",
+                            presets::MAX_EXTERNAL_FILE_BYTES / 1024
+                        ),
+                    );
+                    return 1;
+                }
+            }
             let raw = match fs::read(file) {
                 Ok(b) => b,
                 Err(e) => {
@@ -968,6 +980,18 @@ fn cmd_presets(data_dir: &Path, rest: &[String], flags: &Flags) -> i32 {
                 print_err(flags.json, "用法：halcyon presets import <预设文件.json>");
                 return 2;
             };
+            if let Ok(meta) = fs::metadata(file) {
+                if meta.len() > presets::MAX_EXTERNAL_FILE_BYTES {
+                    print_err(
+                        flags.json,
+                        &format!(
+                            "预设文件体积超过上限（最大 {} KB）",
+                            presets::MAX_EXTERNAL_FILE_BYTES / 1024
+                        ),
+                    );
+                    return 1;
+                }
+            }
             let raw = match fs::read(file) {
                 Ok(b) => b,
                 Err(e) => {
@@ -1156,10 +1180,37 @@ fn cmd_presets(data_dir: &Path, rest: &[String], flags: &Flags) -> i32 {
                 rest
             };
             let q = query_slice.join(" ");
-            let mut list = presets::search(&q);
-            if flags.external_only {
-                list.retain(|p| p.is_external());
-            }
+            let list: Vec<presets::Preset> = if let Some(client) = IpcClient::from_dir(data_dir) {
+                let mut url = format!(
+                    "/api/presets?q={}",
+                    halcyon_core::util::percent_encode(&q)
+                );
+                if flags.external_only {
+                    url.push_str("&origin=external");
+                }
+                match client.get_json(&url) {
+                    Ok(v) => serde_json::from_value::<Vec<presets::Preset>>(v).unwrap_or_else(|_| {
+                        let mut fb = presets::search(&q);
+                        if flags.external_only {
+                            fb.retain(|p| p.is_external());
+                        }
+                        fb
+                    }),
+                    Err(_) => {
+                        let mut fb = presets::search(&q);
+                        if flags.external_only {
+                            fb.retain(|p| p.is_external());
+                        }
+                        fb
+                    }
+                }
+            } else {
+                let mut fb = presets::search(&q);
+                if flags.external_only {
+                    fb.retain(|p| p.is_external());
+                }
+                fb
+            };
             if flags.json {
                 print_json(&list);
                 return 0;

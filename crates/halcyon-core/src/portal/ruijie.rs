@@ -1,8 +1,23 @@
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use regex_lite::Regex;
 use serde_json::Value;
+
+const MAX_RSA_HEX_LEN: usize = 1024;
+const MAX_RSA_BITS: usize = 4096;
+
+fn user_index_cache() -> &'static Mutex<HashMap<String, String>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+enum PageInfoFetch {
+    Found(PageInfo),
+    Unsupported,
+    Failed(String),
+}
 
 use crate::config::Config;
 use crate::portal::{
@@ -96,8 +111,12 @@ impl RuijieAdapter {
                 continue;
             }
             if let Ok((status, location, body)) = self.http_get(trimmed) {
-                if let Some(qs) = extract_redirect_query(status, location.as_deref(), &body) {
-                    return qs;
+                if let Some((target_url, qs)) =
+                    extract_redirect_url_and_query(status, location.as_deref(), &body)
+                {
+                    if is_portal_redirect_url(&target_url, &self.cfg.portal_host) {
+                        return qs;
+                    }
                 }
             }
         }
@@ -136,18 +155,69 @@ impl RuijieAdapter {
         build_query(&pairs)
     }
 
-    pub fn fetch_page_info(&self, query_string: &str) -> Result<PageInfo, String> {
+    fn fetch_page_info_classified(&self, query_string: &str) -> PageInfoFetch {
         let base = self.base_url();
         if base.is_empty() {
-            return Err("门户地址未配置".to_string());
+            return PageInfoFetch::Failed("门户地址未配置".to_string());
         }
         let url = format!("{base}/eportal/InterFace.do?method=pageInfo");
         let form = build_query(&[("queryString", query_string)]);
-        let (status, _, body) = self.http_post_form(&url, &form)?;
-        if status != 200 {
-            return Err(format!("pageInfo 返回 HTTP {status}"));
+        let (status, _, body) = match self.http_post_form(&url, &form) {
+            Ok(v) => v,
+            Err(e) => return PageInfoFetch::Failed(format!("请求 pageInfo 失败：{e}")),
+        };
+        if matches!(status, 404 | 405 | 501) {
+            return PageInfoFetch::Unsupported;
         }
-        parse_page_info(&body)
+        if status != 200 {
+            return PageInfoFetch::Failed(format!("pageInfo 返回 HTTP {status}"));
+        }
+        match parse_page_info(&body) {
+            Ok(pi) => PageInfoFetch::Found(pi),
+            Err(e) => PageInfoFetch::Failed(e),
+        }
+    }
+
+    pub fn fetch_page_info(&self, query_string: &str) -> Result<PageInfo, String> {
+        match self.fetch_page_info_classified(query_string) {
+            PageInfoFetch::Found(pi) => Ok(pi),
+            PageInfoFetch::Unsupported => Err("pageInfo 接口不存在（HTTP 404/405/501）".to_string()),
+            PageInfoFetch::Failed(e) => Err(e),
+        }
+    }
+
+    fn get_cached_user_index(&self, base: &str) -> String {
+        if let Ok(g) = self.last_user_index.lock() {
+            if let Some(ref v) = *g {
+                if !v.is_empty() {
+                    return v.clone();
+                }
+            }
+        }
+        user_index_cache()
+            .lock()
+            .ok()
+            .and_then(|m| m.get(base).cloned())
+            .unwrap_or_default()
+    }
+
+    fn set_cached_user_index(&self, base: &str, idx: Option<String>) {
+        if let Ok(mut g) = self.last_user_index.lock() {
+            *g = idx.clone();
+        }
+        if let Ok(mut m) = user_index_cache().lock() {
+            match idx {
+                Some(v) if !v.is_empty() => {
+                    if m.len() >= 64 && !m.contains_key(base) {
+                        m.clear();
+                    }
+                    m.insert(base.to_string(), v);
+                }
+                _ => {
+                    m.remove(base);
+                }
+            }
+        }
     }
 
     pub fn fetch_online_user_info(&self) -> Option<RuijieOnlineInfo> {
@@ -156,17 +226,16 @@ impl RuijieAdapter {
             return None;
         }
         let url = format!("{base}/eportal/InterFace.do?method=getOnlineUserInfo");
-        let cached_idx = self
-            .last_user_index
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
-            .unwrap_or_default();
+        let cached_idx = self.get_cached_user_index(&base);
         let form = build_query(&[("userIndex", cached_idx.as_str())]);
         let (200, _, body) = self.http_post_form(&url, &form).ok()? else {
             return None;
         };
-        parse_online_user_info(&body)
+        let info = parse_online_user_info(&body)?;
+        if info.online && !info.user_index.is_empty() {
+            self.set_cached_user_index(&base, Some(info.user_index.clone()));
+        }
+        Some(info)
     }
 }
 
@@ -182,33 +251,38 @@ impl Adapter for RuijieAdapter {
         }
 
         let query_string = self.resolve_query_string(req);
-        let qs_mac = extract_query_param(&query_string, "mac");
+        let qs_mac = extract_query_param(&query_string, "mac")
+            .or_else(|| extract_query_param(&query_string, "wlanusermac"))
+            .or_else(|| extract_query_param(&query_string, "usermac"));
 
-        // Probe `pageInfo` for RSA encryption settings. Legacy portals without `pageInfo`
-        // smoothly fall back to plaintext (`passwordEncrypt=false`).
-        let page_info = self.fetch_page_info(&query_string).ok();
-
-        let (password_field, password_encrypt_flag) = match page_info.as_ref() {
-            Some(pi)
-                if pi.password_encrypt
-                    && !pi.public_key_exponent.is_empty()
-                    && !pi.public_key_modulus.is_empty() =>
-            {
-                let portal_mac = if !pi.mac.is_empty() {
-                    Some(pi.mac.as_str())
-                } else {
-                    qs_mac.as_deref()
-                };
-                let encrypted = encrypt_ruijie_password(
-                    req.password,
-                    portal_mac,
-                    &pi.public_key_exponent,
-                    &pi.public_key_modulus,
-                )?;
-                (encrypted, "true")
-            }
-            _ => (req.password.to_string(), "false"),
-        };
+        // Probe `pageInfo` for RSA encryption settings. Only legacy portals lacking `pageInfo`
+        // (HTTP 404/405/501) or explicitly declaring `passwordEncrypt=false` fall back to plaintext.
+        let (password_field, password_encrypt_flag) =
+            match self.fetch_page_info_classified(&query_string) {
+                PageInfoFetch::Found(pi) if pi.password_encrypt => {
+                    if pi.public_key_exponent.is_empty() || pi.public_key_modulus.is_empty() {
+                        return Err("锐捷门户要求 RSA 加密但未返回完整公钥参数，已中止明文降级".to_string());
+                    }
+                    let portal_mac = if !pi.mac.is_empty() {
+                        Some(pi.mac.as_str())
+                    } else {
+                        qs_mac.as_deref()
+                    };
+                    let encrypted = encrypt_ruijie_password(
+                        req.password,
+                        portal_mac,
+                        &pi.public_key_exponent,
+                        &pi.public_key_modulus,
+                    )?;
+                    (encrypted, "true")
+                }
+                PageInfoFetch::Found(_) | PageInfoFetch::Unsupported => {
+                    (req.password.to_string(), "false")
+                }
+                PageInfoFetch::Failed(e) => {
+                    return Err(format!("锐捷 pageInfo 协商失败（拒绝降级明文）：{e}"));
+                }
+            };
 
         let service = self.cfg.ruijie_service.trim();
         let form = build_query(&[
@@ -229,9 +303,7 @@ impl Adapter for RuijieAdapter {
 
         let (res, user_index) = parse_ruijie_login_result(&body)?;
         if res.ok && !user_index.is_empty() {
-            if let Ok(mut g) = self.last_user_index.lock() {
-                *g = Some(user_index);
-            }
+            self.set_cached_user_index(&base, Some(user_index));
         }
         Ok(res)
     }
@@ -251,6 +323,7 @@ impl Adapter for RuijieAdapter {
             if !info.user_index.is_empty() {
                 user_index = info.user_index;
             } else if !info.online && info.result_raw.eq_ignore_ascii_case("fail") {
+                self.set_cached_user_index(&base, None);
                 return Ok(PortalResult {
                     ok: true,
                     msg: "当前未在线（无需注销）".to_string(),
@@ -259,11 +332,7 @@ impl Adapter for RuijieAdapter {
             }
         }
         if user_index.is_empty() {
-            if let Ok(g) = self.last_user_index.lock() {
-                if let Some(ref cached) = *g {
-                    user_index = cached.clone();
-                }
-            }
+            user_index = self.get_cached_user_index(&base);
         }
 
         let form = build_query(&[("userIndex", user_index.as_str())]);
@@ -274,9 +343,7 @@ impl Adapter for RuijieAdapter {
         }
         let res = parse_ruijie_logout_result(&body)?;
         if res.ok {
-            if let Ok(mut g) = self.last_user_index.lock() {
-                *g = None;
-            }
+            self.set_cached_user_index(&base, None);
         }
         Ok(res)
     }
@@ -345,21 +412,49 @@ impl Adapter for RuijieAdapter {
 // ---------------------------------------------------------------------------------------------
 
 pub fn extract_redirect_query(status: u16, location: Option<&str>, body: &str) -> Option<String> {
+    extract_redirect_url_and_query(status, location, body).map(|(_, qs)| qs)
+}
+
+fn extract_redirect_url_and_query(
+    status: u16,
+    location: Option<&str>,
+    body: &str,
+) -> Option<(String, String)> {
     if (300..400).contains(&status) {
         if let Some(loc) = location {
             if let Some(qs) = extract_query_from_url_str(loc) {
-                return Some(qs);
+                return Some((loc.trim().to_string(), qs));
             }
         }
     }
     if status == 200 && !body.is_empty() {
         if let Some(url) = extract_js_or_meta_redirect_url(body) {
             if let Some(qs) = extract_query_from_url_str(&url) {
-                return Some(qs);
+                return Some((url, qs));
             }
         }
     }
     None
+}
+
+fn is_portal_redirect_url(raw_url: &str, portal_host: &str) -> bool {
+    let low = raw_url.to_ascii_lowercase();
+    if low.contains("eportal")
+        || low.contains("wlanuserip=")
+        || low.contains("nasip=")
+        || low.contains("wlanacname=")
+    {
+        return true;
+    }
+    let host_want = portal_host.trim();
+    if !host_want.is_empty() {
+        if let Ok(u) = url::Url::parse(raw_url) {
+            if let Some(h) = u.host_str() {
+                return h.eq_ignore_ascii_case(host_want);
+            }
+        }
+    }
+    false
 }
 
 fn extract_query_from_url_str(raw: &str) -> Option<String> {
@@ -758,10 +853,18 @@ pub fn encrypt_ruijie_password(
 /// modular exponentiation `block^e mod m`, formatted via `biToHex` as space-joined 4-hex-char
 /// 16-bit limbs).
 pub fn rsa_encrypted_string_raw(s: &str, exp_hex: &str, mod_hex: &str) -> Result<String, String> {
-    let e = BigUint::from_hex(exp_hex)?;
-    let m = BigUint::from_hex(mod_hex)?;
+    let exp_clean = exp_hex.trim().trim_start_matches("0x").trim_start_matches("0X");
+    let mod_clean = mod_hex.trim().trim_start_matches("0x").trim_start_matches("0X");
+    if exp_clean.len() > MAX_RSA_HEX_LEN || mod_clean.len() > MAX_RSA_HEX_LEN {
+        return Err(format!("RSA 公钥参数超过安全长度上限（最大 {MAX_RSA_BITS} bit）"));
+    }
+    let e = BigUint::from_hex(exp_clean)?;
+    let m = BigUint::from_hex(mod_clean)?;
     if e.is_zero() {
         return Err("RSA 公钥指数不能为 0".to_string());
+    }
+    if m.bit_len() > MAX_RSA_BITS || e.bit_len() > MAX_RSA_BITS {
+        return Err(format!("RSA 公钥位长超过上限（{MAX_RSA_BITS} bit）"));
     }
     let m_u16_len = m.u16_limb_len();
     if m_u16_len < 2 {

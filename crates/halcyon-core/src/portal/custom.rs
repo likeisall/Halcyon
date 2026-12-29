@@ -21,6 +21,9 @@ const MAX_REGEX_LEN: usize = 256;
 const MAX_HEADERS: usize = 16;
 const MAX_EXTRACTS: usize = 16;
 const MAX_TEMPLATE_LEN: usize = 8192;
+const MAX_EXTRACT_VALUE_BYTES: usize = 4096;
+const MAX_RENDERED_BYTES: usize = 65_536;
+const MAX_MSG_CHARS: usize = 240;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -188,11 +191,11 @@ fn validate_rel_path(path: &str, field: &str) -> Result<(), String> {
     if !p.starts_with('/') || p.starts_with("//") {
         return Err(format!("{field} 必须是以单个 '/' 开头的站内相对路径"));
     }
-    if p.contains("://") || p.contains("..") {
-        return Err(format!("{field} 不能包含协议头或路径穿越（..）"));
+    if p.contains("://") || p.contains("..") || p.contains('#') {
+        return Err(format!("{field} 不能包含协议头、锚点（#）或路径穿越（..）"));
     }
-    if p.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Err(format!("{field} 不能包含控制字符或换行符"));
+    if p.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+        return Err(format!("{field} 不能包含空白、控制或非 ASCII 字符"));
     }
     Ok(())
 }
@@ -218,11 +221,14 @@ fn validate_headers(headers: &BTreeMap<String, String>, field: &str) -> Result<(
         {
             return Err(format!("{field} 包含非法请求头名称：{k}"));
         }
-        if kn.eq_ignore_ascii_case("host") || kn.eq_ignore_ascii_case("content-length") {
+        if matches!(
+            kn.to_ascii_lowercase().as_str(),
+            "host" | "content-length" | "transfer-encoding" | "connection" | "te" | "upgrade"
+        ) {
             return Err(format!("{field} 禁止覆写 {kn} 请求头"));
         }
-        if v.bytes().any(|b| b < 0x20 || b == 0x7f) {
-            return Err(format!("{field}.{kn} 包含非法控制字符"));
+        if v.bytes().any(|b| !(0x20..0x7f).contains(&b)) {
+            return Err(format!("{field}.{kn} 包含非法控制或非 ASCII 字符"));
         }
     }
     Ok(())
@@ -377,9 +383,10 @@ impl CustomRuleAdapter {
         query: &BTreeMap<String, String>,
         params: &BTreeMap<String, String>,
         body_template: &str,
+        cookie_header: Option<&str>,
         vars: &BTreeMap<String, String>,
         secrets: &[String],
-    ) -> Result<(u16, Option<String>, String), String> {
+    ) -> Result<(u16, Option<String>, Vec<String>, String), String> {
         let base = self.cfg.portal_base_url();
         if base.is_empty() {
             return Err("门户地址未配置".to_string());
@@ -391,14 +398,41 @@ impl CustomRuleAdapter {
         }
         .to_ascii_lowercase();
 
-        let rendered_path = render_template(path.trim(), vars, false);
-        let mut q_pairs: Vec<(String, String)> = query
-            .iter()
-            .map(|(k, v)| (k.clone(), render_template(v, vars, false)))
-            .collect();
+        let rendered_path = render_template(path.trim(), vars, false)?;
+        validate_rel_path(&rendered_path, "custom_rule rendered path")?;
+
+        let mut rendered_headers: Vec<(String, String)> = Vec::with_capacity(headers.len() + 1);
+        let mut has_cookie = false;
+        let mut has_ct = false;
+        for (k, v) in headers {
+            let kn = k.trim();
+            if kn.eq_ignore_ascii_case("cookie") {
+                has_cookie = true;
+            }
+            if kn.eq_ignore_ascii_case("content-type") {
+                has_ct = true;
+            }
+            let rv = render_template(v, vars, false)?;
+            if rv.bytes().any(|b| !(0x20..0x7f).contains(&b)) {
+                return Err(format!("自定义规则请求头 {kn} 渲染结果包含非法字符"));
+            }
+            rendered_headers.push((kn.to_string(), rv));
+        }
+        if !has_cookie {
+            if let Some(ck) = cookie_header {
+                if !ck.is_empty() && !ck.bytes().any(|b| !(0x20..0x7f).contains(&b)) {
+                    rendered_headers.push(("Cookie".to_string(), ck.to_string()));
+                }
+            }
+        }
+
+        let mut q_pairs: Vec<(String, String)> = Vec::with_capacity(query.len() + params.len());
+        for (k, v) in query {
+            q_pairs.push((k.clone(), render_template(v, vars, false)?));
+        }
         if m == "get" {
             for (k, v) in params {
-                q_pairs.push((k.clone(), render_template(v, vars, false)));
+                q_pairs.push((k.clone(), render_template(v, vars, false)?));
             }
         }
         let mut url = format!("{base}{rendered_path}");
@@ -414,27 +448,23 @@ impl CustomRuleAdapter {
 
         let resp_res = if m == "get" {
             let mut req = self.agent.get(&url);
-            for (k, v) in headers {
-                req = req.set(k.trim(), &render_template(v, vars, false));
+            for (k, v) in &rendered_headers {
+                req = req.set(k, v);
             }
             req.call()
         } else if m == "post_json" {
             let body = if !body_template.trim().is_empty() {
-                render_template(body_template, vars, true)
+                render_template(body_template, vars, true)?
             } else {
                 let mut map = serde_json::Map::new();
                 for (k, v) in params {
-                    map.insert(k.clone(), Value::String(render_template(v, vars, false)));
+                    map.insert(k.clone(), Value::String(render_template(v, vars, false)?));
                 }
                 serde_json::to_string(&Value::Object(map)).unwrap_or_else(|_| "{}".to_string())
             };
             let mut req = self.agent.post(&url);
-            let mut has_ct = false;
-            for (k, v) in headers {
-                if k.trim().eq_ignore_ascii_case("content-type") {
-                    has_ct = true;
-                }
-                req = req.set(k.trim(), &render_template(v, vars, false));
+            for (k, v) in &rendered_headers {
+                req = req.set(k, v);
             }
             if !has_ct {
                 req = req.set("Content-Type", "application/json; charset=utf-8");
@@ -442,12 +472,12 @@ impl CustomRuleAdapter {
             req.send_string(&body)
         } else {
             let body = if !body_template.trim().is_empty() {
-                render_template(body_template, vars, false)
+                render_template(body_template, vars, false)?
             } else {
-                let rendered: Vec<(String, String)> = params
-                    .iter()
-                    .map(|(k, v)| (k.clone(), render_template(v, vars, false)))
-                    .collect();
+                let mut rendered: Vec<(String, String)> = Vec::with_capacity(params.len());
+                for (k, v) in params {
+                    rendered.push((k.clone(), render_template(v, vars, false)?));
+                }
                 let refs: Vec<(&str, &str)> = rendered
                     .iter()
                     .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -455,12 +485,8 @@ impl CustomRuleAdapter {
                 build_query(&refs)
             };
             let mut req = self.agent.post(&url);
-            let mut has_ct = false;
-            for (k, v) in headers {
-                if k.trim().eq_ignore_ascii_case("content-type") {
-                    has_ct = true;
-                }
-                req = req.set(k.trim(), &render_template(v, vars, false));
+            for (k, v) in &rendered_headers {
+                req = req.set(k, v);
             }
             if !has_ct {
                 req = req.set("Content-Type", "application/x-www-form-urlencoded");
@@ -473,7 +499,15 @@ impl CustomRuleAdapter {
             Err(ureq::Error::Status(_, r)) => r,
             Err(e) => return Err(scrub_secrets(&sanitize_secrets(&e.to_string()), secrets)),
         };
-        read_response(resp).map_err(|e| scrub_secrets(&sanitize_secrets(&e), secrets))
+        let set_cookies: Vec<String> = resp
+            .all("Set-Cookie")
+            .into_iter()
+            .filter_map(|raw| raw.split(';').next().map(|pair| pair.trim().to_string()))
+            .filter(|pair| pair.contains('=') && !pair.bytes().any(|b| !(0x20..0x7f).contains(&b)))
+            .collect();
+        let (status, loc, text) =
+            read_response(resp).map_err(|e| scrub_secrets(&sanitize_secrets(&e), secrets))?;
+        Ok((status, loc, set_cookies, text))
     }
 
     fn run_pre_login(
@@ -481,23 +515,27 @@ impl CustomRuleAdapter {
         step: &CustomPreLoginStep,
         vars: &mut BTreeMap<String, String>,
         secrets: &[String],
-    ) -> Result<(), String> {
+    ) -> Result<Option<String>, String> {
         let method = if step.method.trim().is_empty() {
             "get"
         } else {
             step.method.trim()
         };
         let empty = BTreeMap::new();
-        let (_status, loc, body) = self.execute_http(
+        let (status, loc, set_cookies, body) = self.execute_http(
             method,
             &step.path,
             &step.headers,
             &step.query,
             &empty,
             "",
+            None,
             vars,
             secrets,
         )?;
+        if status >= 400 {
+            return Err(format!("自定义规则前置请求（pre_login）返回 HTTP {status}"));
+        }
         let combined = match loc {
             Some(ref l) if !l.is_empty() => format!("{l}\n{body}"),
             _ => body,
@@ -505,16 +543,21 @@ impl CustomRuleAdapter {
         for (var_name, pat) in &step.extract {
             if let Ok(re) = Regex::new(pat.trim()) {
                 if let Some(caps) = re.captures(&combined) {
-                    let val = caps
+                    let raw_val = caps
                         .get(1)
                         .or_else(|| caps.get(0))
-                        .map(|m| m.as_str().to_string())
-                        .unwrap_or_default();
-                    vars.insert(var_name.trim().to_string(), val);
+                        .map(|m| m.as_str())
+                        .unwrap_or("");
+                    let capped = truncate_utf8_bytes(raw_val, MAX_EXTRACT_VALUE_BYTES);
+                    vars.insert(var_name.trim().to_string(), capped);
                 }
             }
         }
-        Ok(())
+        if set_cookies.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(set_cookies.join("; ")))
+        }
     }
 }
 
@@ -526,16 +569,19 @@ impl Adapter for CustomRuleAdapter {
     fn login(&self, req: &LoginRequest<'_>) -> Result<PortalResult, String> {
         let rule = self.require_rule()?;
         let (mut vars, secrets) = self.build_vars(req.account_full, req.password, req.ip, req.mac);
-        if let Some(ref pre) = rule.pre_login {
-            self.run_pre_login(pre, &mut vars, &secrets)?;
-        }
-        let (status, loc, body) = self.execute_http(
+        let pre_cookie = if let Some(ref pre) = rule.pre_login {
+            self.run_pre_login(pre, &mut vars, &secrets)?
+        } else {
+            None
+        };
+        let (status, loc, _, body) = self.execute_http(
             &rule.login.method,
             &rule.login.path,
             &rule.login.headers,
             &rule.login.query,
             &rule.login.params,
             &rule.login.body_template,
+            pre_cookie.as_deref(),
             &vars,
             &secrets,
         )?;
@@ -544,6 +590,7 @@ impl Adapter for CustomRuleAdapter {
             status,
             loc.as_deref(),
             &body,
+            &secrets,
             "认证成功",
             "认证未通过",
         ))
@@ -560,13 +607,14 @@ impl Adapter for CustomRuleAdapter {
         } else {
             lo.method.trim()
         };
-        let (status, loc, body) = self.execute_http(
+        let (status, loc, _, body) = self.execute_http(
             method,
             &lo.path,
             &lo.headers,
             &lo.query,
             &lo.params,
             &lo.body_template,
+            None,
             &vars,
             &secrets,
         )?;
@@ -583,6 +631,7 @@ impl Adapter for CustomRuleAdapter {
             status,
             loc.as_deref(),
             &body,
+            &secrets,
             "已注销",
             "注销失败",
         ))
@@ -601,7 +650,7 @@ impl Adapter for CustomRuleAdapter {
         let st_rule = rule.status.as_ref()?;
         let (vars, secrets) = self.build_vars("", "", &self.cfg.wlan_user_ip, &self.cfg.wlan_user_mac);
         let empty = BTreeMap::new();
-        let (status, loc, body) = self
+        let (status, loc, _, body) = self
             .execute_http(
                 "get",
                 &st_rule.path,
@@ -609,6 +658,7 @@ impl Adapter for CustomRuleAdapter {
                 &st_rule.query,
                 &empty,
                 "",
+                None,
                 &vars,
                 &secrets,
             )
@@ -653,47 +703,32 @@ impl Adapter for CustomRuleAdapter {
     }
 
     fn self_check(&self) -> Vec<String> {
-        let mut lines = Vec::new();
+        let mut issues = Vec::new();
         let base = self.cfg.portal_base_url();
         if base.is_empty() {
-            lines.push("门户地址未配置".to_string());
-            return lines;
+            issues.push("门户地址未配置".to_string());
+            return issues;
         }
         let rule = match self.require_rule() {
             Ok(r) => r,
             Err(e) => {
-                lines.push(format!("自定义规则校验失败：{e}"));
-                return lines;
+                issues.push(format!("自定义规则校验失败：{e}"));
+                return issues;
             }
         };
-        lines.push(format!(
-            "自定义规则校验通过：login {} {}（pre_login={}，logout={}，status={}）",
-            if rule.login.method.trim().is_empty() {
-                "POST"
-            } else {
-                rule.login.method.trim()
-            }
-            .to_ascii_uppercase(),
-            rule.login.path,
-            if rule.pre_login.is_some() { "有" } else { "无" },
-            if rule.logout.is_some() { "有" } else { "无" },
-            if rule.status.is_some() { "有" } else { "无" },
-        ));
-        let probe_path = rule
+        let raw_probe = rule
             .status
             .as_ref()
             .map(|s| s.path.as_str())
             .or_else(|| rule.pre_login.as_ref().map(|p| p.path.as_str()))
             .unwrap_or("/");
+        let probe_path = if raw_probe.contains("{{") { "/" } else { raw_probe };
         let probe_url = format!("{base}{probe_path}");
         match self.agent.get(&probe_url).call() {
-            Ok(r) => lines.push(format!("门户连通正常（GET {probe_path} -> HTTP {}）", r.status())),
-            Err(ureq::Error::Status(code, _)) => {
-                lines.push(format!("门户可达（GET {probe_path} -> HTTP {code}）"));
-            }
-            Err(e) => lines.push(format!("门户访问失败：{}", sanitize_secrets(&e.to_string()))),
+            Ok(_) | Err(ureq::Error::Status(_, _)) => {}
+            Err(e) => issues.push(format!("门户访问失败：{}", sanitize_secrets(&e.to_string()))),
         }
-        lines
+        issues
     }
 }
 
@@ -702,6 +737,7 @@ fn evaluate_request_response(
     status: u16,
     location: Option<&str>,
     body: &str,
+    secrets: &[String],
     default_ok_msg: &str,
     default_fail_msg: &str,
 ) -> PortalResult {
@@ -712,7 +748,11 @@ fn evaluate_request_response(
         &haystack,
         &rule.msg_json_path,
         &rule.msg_regex,
-    );
+    )
+    .map(|m| {
+        let clipped: String = m.chars().take(MAX_MSG_CHARS).collect();
+        scrub_secrets(&sanitize_secrets(&clipped), secrets)
+    });
 
     if !rule.already_online_contains.is_empty()
         && contains_any_ci(&haystack, &rule.already_online_contains)
@@ -767,7 +807,10 @@ fn evaluate_request_response(
         if snippet.is_empty() {
             format!("{default_fail_msg}（HTTP {status}）")
         } else {
-            format!("{default_fail_msg}（HTTP {status}）：{}", sanitize_secrets(&snippet))
+            format!(
+                "{default_fail_msg}（HTTP {status}）：{}",
+                scrub_secrets(&sanitize_secrets(&snippet), secrets)
+            )
         }
     });
     PortalResult {
@@ -777,29 +820,61 @@ fn evaluate_request_response(
     }
 }
 
-pub fn render_template(template: &str, vars: &BTreeMap<String, String>, json_escape: bool) -> String {
-    let mut out = String::with_capacity(template.len());
+pub fn render_template(
+    template: &str,
+    vars: &BTreeMap<String, String>,
+    json_escape: bool,
+) -> Result<String, String> {
+    let mut out = String::with_capacity(template.len().min(MAX_RENDERED_BYTES));
     let mut rest = template;
     while let Some(start) = rest.find("{{") {
-        out.push_str(&rest[..start]);
+        let prefix = &rest[..start];
+        if out.len() + prefix.len() > MAX_RENDERED_BYTES {
+            return Err(format!("自定义规则模板展开后超过上限（{} KB）", MAX_RENDERED_BYTES / 1024));
+        }
+        out.push_str(prefix);
         let after = &rest[start + 2..];
         if let Some(end) = after.find("}}") {
             let key = after[..end].trim();
             if let Some(val) = vars.get(key) {
-                if json_escape {
-                    out.push_str(&escape_json_inner(val));
+                let piece = if json_escape {
+                    escape_json_inner(val)
                 } else {
-                    out.push_str(val);
+                    val.clone()
+                };
+                if out.len() + piece.len() > MAX_RENDERED_BYTES {
+                    return Err(format!(
+                        "自定义规则模板展开后超过上限（{} KB）",
+                        MAX_RENDERED_BYTES / 1024
+                    ));
                 }
+                out.push_str(&piece);
             }
             rest = &after[end + 2..];
         } else {
+            if out.len() + 2 > MAX_RENDERED_BYTES {
+                return Err(format!("自定义规则模板展开后超过上限（{} KB）", MAX_RENDERED_BYTES / 1024));
+            }
             out.push_str("{{");
             rest = after;
         }
     }
+    if out.len() + rest.len() > MAX_RENDERED_BYTES {
+        return Err(format!("自定义规则模板展开后超过上限（{} KB）", MAX_RENDERED_BYTES / 1024));
+    }
     out.push_str(rest);
-    out
+    Ok(out)
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
 }
 
 fn escape_json_inner(s: &str) -> String {

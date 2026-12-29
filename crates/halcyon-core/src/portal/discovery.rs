@@ -81,6 +81,17 @@ impl DiscoveryResult {
                 if let Some(p) = presets::find(&self.matched_preset_id) {
                     cfg.apply_preset(&p);
                 }
+            } else {
+                cfg.preset_id.clear();
+                if self.protocol != PROTO_CUSTOM {
+                    cfg.custom_rule = None;
+                }
+                if self.protocol != PROTO_SRUN {
+                    cfg.ac_id.clear();
+                }
+                if self.protocol != PROTO_RUIJIE {
+                    cfg.ruijie_service.clear();
+                }
             }
             if !self.portal_scheme.is_empty() {
                 cfg.portal_scheme = self.portal_scheme.clone();
@@ -96,7 +107,11 @@ impl DiscoveryResult {
             if !self.http_method.is_empty() {
                 cfg.http_method = self.http_method.clone();
             }
-            if !self.account_prefix.is_empty() || cfg.account_prefix == "auto" {
+            if !self.account_prefix.is_empty()
+                || cfg.account_prefix == "auto"
+                || (self.matched_preset_id.is_empty()
+                    && (self.protocol == PROTO_SRUN || self.protocol == PROTO_RUIJIE))
+            {
                 cfg.account_prefix = self.account_prefix.clone();
             }
             if !self.js_version.is_empty() {
@@ -639,13 +654,12 @@ fn probe_srun_challenge(
         let Some((body, used_insecure)) = try_get_text(agent, agent_insecure, &url) else {
             continue;
         };
-        if body.contains("\"challenge\"") || body.contains("\"srun_ver\"") {
-            let mut srun_ver = String::new();
-            let mut client_ip = String::new();
-            if let Ok(v) = serde_json::from_str::<Value>(unwrap_jsonp(&body)) {
-                srun_ver = loose_string(&v, "srun_ver").trim().to_string();
-                client_ip = loose_string(&v, "client_ip").trim().to_string();
-            }
+        let Ok(v) = serde_json::from_str::<Value>(unwrap_jsonp(&body)) else {
+            continue;
+        };
+        if v.is_object() && (v.get("challenge").is_some() || v.get("srun_ver").is_some()) {
+            let srun_ver = loose_string(&v, "srun_ver").trim().to_string();
+            let client_ip = loose_string(&v, "client_ip").trim().to_string();
             return Some(SrunProbeHit {
                 scheme: sc.to_string(),
                 port,
@@ -737,23 +751,21 @@ fn probe_ruijie_endpoint(
             try_post_form_text(agent, agent_insecure, &online_url, "userIndex=")
         {
             if let Ok(v) = serde_json::from_str::<Value>(body.trim()) {
-                if v.is_object() {
-                    let rs = loose_string(&v, "result").trim().to_ascii_lowercase();
-                    if v.get("userIndex").is_some()
-                        || rs == "success"
-                        || rs == "fail"
-                        || rs == "wait"
-                    {
-                        let client_ip = loose_string(&v, "userIp").trim().to_string();
-                        return Some(RuijieProbeHit {
-                            scheme: sc.to_string(),
-                            port,
-                            insecure_tls: used_insecure,
-                            password_encrypt: None,
-                            client_ip,
-                            valid_code_url: String::new(),
-                        });
-                    }
+                if v.is_object()
+                    && (v.get("userIndex").is_some()
+                        || v.get("userIp").is_some()
+                        || v.get("useFlow").is_some()
+                        || v.get("onlineState").is_some())
+                {
+                    let client_ip = loose_string(&v, "userIp").trim().to_string();
+                    return Some(RuijieProbeHit {
+                        scheme: sc.to_string(),
+                        port,
+                        insecure_tls: used_insecure,
+                        password_encrypt: None,
+                        client_ip,
+                        valid_code_url: String::new(),
+                    });
                 }
             }
         }
@@ -848,6 +860,7 @@ fn probe_host(
         }
         _ => format!("{}://{}/", hint_scheme.unwrap_or("http"), fmt_url_host(host)),
     };
+    let mut root_html_saved: Option<(String, bool)> = None;
     if let Some((root_html, root_insecure)) = try_get_text(agent, agent_insecure, &root_url) {
         if let Some(v) = detect_unsupported_vendor("", &root_html) {
             return Some(HostHit {
@@ -858,28 +871,6 @@ fn probe_host(
                 unsupported_vendor: v.to_string(),
                 ..Default::default()
             });
-        }
-        if let Some(preset) = match_custom_preset_by_html(&root_html, hint_redirect_url) {
-            let sc = hint_scheme
-                .map(str::to_string)
-                .filter(|s| !s.is_empty())
-                .or_else(|| (!preset.portal_scheme.is_empty()).then(|| preset.portal_scheme.clone()))
-                .unwrap_or_else(|| "http".to_string());
-            let port = hint_port
-                .or_else(|| (preset.portal_port > 0).then_some(preset.portal_port))
-                .unwrap_or(if sc == "https" { 443 } else { 80 });
-            let mut warnings = Vec::new();
-            if root_insecure {
-                warnings.push("门户 HTTPS 使用自签名证书，已自动标记跳过证书校验（insecure_tls）".to_string());
-            }
-            return Some(HostHit::from_custom(
-                &preset,
-                sc,
-                port,
-                root_insecure || preset.insecure_tls,
-                warnings,
-                extracted_urls,
-            ));
         }
         if is_ruijie_marker("", &root_html) {
             if let Some(probe) =
@@ -961,6 +952,7 @@ fn probe_host(
                 inspect_html_hints(&a41, &mut hint_cportal, &mut hint_acsetting, &mut hint_drcom, &mut hint_post);
             }
         }
+        root_html_saved = Some((root_html, root_insecure));
     }
 
     // Build (scheme, port) candidate list in priority order.
@@ -1001,8 +993,9 @@ fn probe_host(
     }
 
     // 1. Try ePortal `loadConfig`.
+    let url_host = fmt_url_host(host);
     for (sc, port) in &endpoints {
-        let url = format!("{sc}://{host}:{port}/eportal/portal/page/loadConfig?program_index=&wlan_vlan_id=0");
+        let url = format!("{sc}://{url_host}:{port}/eportal/portal/page/loadConfig?program_index=&wlan_vlan_id=0");
         let Some((body, used_insecure)) = try_get_text(agent, agent_insecure, &url) else {
             continue;
         };
@@ -1050,7 +1043,7 @@ fn probe_host(
         if !prog.trim().is_empty() && !page.trim().is_empty() {
             for js in EXTERN_JS_FILES {
                 let ext = format!(
-                    "{sc}://{host}:{port}/eportal/extern/{}/{}/{js}",
+                    "{sc}://{url_host}:{port}/eportal/extern/{}/{}/{js}",
                     url::form_urlencoded::byte_serialize(prog.trim().as_bytes()).collect::<String>(),
                     url::form_urlencoded::byte_serialize(page.trim().as_bytes()).collect::<String>(),
                 );
@@ -1119,7 +1112,7 @@ fn probe_host(
             ..Default::default()
         });
     }
-    let chk_url = format!("http://{host}:{chk_port}/drcom/chkstatus?callback=dr1002");
+    let chk_url = format!("http://{url_host}:{chk_port}/drcom/chkstatus?callback=dr1002");
     if let Some((body, _)) = try_get_text(agent, agent_insecure, &chk_url) {
         if let Ok(v) = serde_json::from_str::<Value>(unwrap_jsonp(&body)) {
             if v.get("result").is_some() {
@@ -1161,7 +1154,32 @@ fn probe_host(
         return Some(HostHit::from_ruijie(probe, warnings, extracted_urls));
     }
 
-    // 5. Check community external presets that declare custom `detect` fingerprints.
+    // 5. Check community external presets that declare custom `detect` fingerprints
+    // (evaluated after verified native protocols so broad custom patterns never hijack built-in detection).
+    if let Some((ref html, root_insecure)) = root_html_saved {
+        if let Some(preset) = match_custom_preset_by_html(html, hint_redirect_url) {
+            let sc = hint_scheme
+                .map(str::to_string)
+                .filter(|s| !s.is_empty())
+                .or_else(|| (!preset.portal_scheme.is_empty()).then(|| preset.portal_scheme.clone()))
+                .unwrap_or_else(|| "http".to_string());
+            let port = hint_port
+                .or_else(|| (preset.portal_port > 0).then_some(preset.portal_port))
+                .unwrap_or(if sc == "https" { 443 } else { 80 });
+            let mut warnings = Vec::new();
+            if root_insecure {
+                warnings.push("门户 HTTPS 使用自签名证书，已自动标记跳过证书校验（insecure_tls）".to_string());
+            }
+            return Some(HostHit::from_custom(
+                &preset,
+                sc,
+                port,
+                root_insecure || preset.insecure_tls,
+                warnings,
+                extracted_urls,
+            ));
+        }
+    }
     if let Some(hit) = probe_custom_presets(
         host,
         hint_scheme,
@@ -1316,7 +1334,8 @@ pub fn is_srun_marker(url_str: &str, html: &str) -> bool {
         || low_h.contains("srun_portal")
         || low_h.contains("srun_bx1")
         || low_h.contains("srun3000")
-        || low_h.contains("深澜")
+        || low_h.contains("srun4000")
+        || low_h.contains("深澜软件")
 }
 
 fn extract_srun_ac_id(html: &str) -> Option<String> {
@@ -1337,8 +1356,8 @@ pub fn is_ruijie_marker(url_str: &str, html: &str) -> bool {
         || (low_u.contains("eportal/index.jsp") && low_u.contains("wlanuserip="))
         || low_h.contains("interface.do?method=login")
         || low_h.contains("eportal/interface.do")
-        || low_h.contains("ruijie")
-        || low_h.contains("锐捷")
+        || ((low_h.contains("ruijie") || low_h.contains("锐捷"))
+            && (low_h.contains("eportal") || low_h.contains("interface.do") || low_h.contains("wlanuserip")))
 }
 
 pub fn detect_unsupported_vendor(_url_str: &str, _html: &str) -> Option<&'static str> {

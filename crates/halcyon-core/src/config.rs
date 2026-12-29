@@ -395,12 +395,21 @@ impl Config {
         } else {
             pref
         };
-        let default_method = if self.protocol == PROTO_ACSETTING {
+        let default_method = if matches!(
+            self.protocol.as_str(),
+            PROTO_ACSETTING | PROTO_RUIJIE | PROTO_CUSTOM
+        ) {
             "post"
         } else {
             "get"
         };
-        self.http_method = normalize_choice(&self.http_method, &["get", "post"], default_method);
+        if self.protocol == PROTO_CUSTOM {
+            self.http_method =
+                normalize_choice(&self.http_method, &["get", "post", "post_json"], default_method);
+        } else {
+            self.http_method = normalize_choice(&self.http_method, &["get", "post"], default_method);
+            self.custom_rule = None;
+        }
 
         if self.interval_seconds < 10 {
             self.interval_seconds = 60;
@@ -519,15 +528,11 @@ impl Config {
         if !p.portal_host.is_empty() {
             self.portal_host = p.portal_host.clone();
         }
-        if p.portal_port > 0 {
-            self.portal_port = p.portal_port;
-        }
+        self.portal_port = p.portal_port;
         self.insecure_tls = p.insecure_tls;
         self.login_method = p.login_method;
         self.account_prefix = p.account_prefix.clone();
-        if !p.http_method.is_empty() {
-            self.http_method = p.http_method.clone();
-        }
+        self.http_method = p.http_method.clone();
         self.send_ipm = p.send_ipm;
         self.ac_id = p.ac_id.clone();
         self.ruijie_service = p.ruijie_service.clone();

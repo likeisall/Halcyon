@@ -216,6 +216,8 @@
     presetsLoaded: false,
     presetsMeta: null,
     presetPanelMode: null,
+    presetImportDraft: '',
+    presetPickedFile: null,
     autostart: false,
     service: { supported: false, installed: false, running: false, state_text: '未安装' },
     selfService: null,
@@ -1740,13 +1742,14 @@
       if (!pid) return;
       const pr = state.presets.find((x) => x.id === pid);
       if (!pr) return;
-      if (pr.portal_host) container.querySelector('[data-pf="portal_host"]').value = pr.portal_host;
-      if (pr.portal_port) container.querySelector('[data-pf="portal_port"]').value = String(pr.portal_port);
-      if (pr.portal_scheme) container.querySelector('[data-pf="portal_scheme"]').value = pr.portal_scheme;
-      if (pr.protocol) container.querySelector('[data-pf="protocol"]').value = pr.protocol;
-      if (pr.ac_id && container.querySelector('[data-pf="ac_id"]')) container.querySelector('[data-pf="ac_id"]').value = pr.ac_id;
-      if (pr.ruijie_service && container.querySelector('[data-pf="ruijie_service"]')) container.querySelector('[data-pf="ruijie_service"]').value = pr.ruijie_service;
-      if (pr.self_service_url) container.querySelector('[data-pf="self_service_url"]').value = pr.self_service_url;
+      container.querySelector('[data-pf="portal_host"]').value = pr.portal_host || '';
+      container.querySelector('[data-pf="portal_port"]').value = pr.portal_port ? String(pr.portal_port) : '';
+      container.querySelector('[data-pf="portal_scheme"]').value = pr.portal_scheme || '';
+      container.querySelector('[data-pf="protocol"]').value = pr.protocol || '';
+      const acInp = container.querySelector('[data-pf="ac_id"]');
+      if (acInp) acInp.value = pr.ac_id || '';
+      const rjInp = container.querySelector('[data-pf="ruijie_service"]');
+      if (rjInp) rjInp.value = pr.ruijie_service || '';
     });
 
     container.querySelector('[data-pf-fill-net]')?.addEventListener('click', async (e) => {
@@ -2420,6 +2423,8 @@
   function renderPresetManageBox() {
     const box = $('presetManageBox');
     if (!box) return;
+    const prevDraft = $('presetImportJson')?.value;
+    if (typeof prevDraft === 'string') state.presetImportDraft = prevDraft;
     box.hidden = false;
     state.presetPanelMode = 'manage';
     const extList = state.presets.filter((p) => p.origin === 'external' || p.origin === 'override');
@@ -2459,7 +2464,11 @@
       ${warnHtml}
       ${extRows}`;
 
-    let pickedName = null;
+    const ta = $('presetImportJson');
+    if (ta) {
+      ta.value = state.presetImportDraft || '';
+      ta.addEventListener('input', () => { state.presetImportDraft = ta.value; });
+    }
     $('presetCloseBoxBtn')?.addEventListener('click', () => {
       box.hidden = true;
       state.presetPanelMode = null;
@@ -2468,9 +2477,11 @@
     $('presetFileInp')?.addEventListener('change', async (ev) => {
       const f = ev.target.files?.[0];
       if (!f) return;
-      pickedName = f.name;
+      state.presetPickedFile = f.name;
       try {
-        $('presetImportJson').value = await f.text();
+        const text = await f.text();
+        state.presetImportDraft = text;
+        $('presetImportJson').value = text;
         $('presetImportStatus').className = 'preset-msg';
         $('presetImportStatus').textContent = `已载入文件 ${f.name}，可点击「仅校验」或「校验并导入」`;
       } catch (e) {
@@ -2499,8 +2510,10 @@
       try {
         const res = await api('/api/presets/import', {
           method: 'POST',
-          body: { json: txt, filename: pickedName },
+          body: { json: txt, filename: state.presetPickedFile },
         });
+        state.presetImportDraft = '';
+        state.presetPickedFile = null;
         if (Array.isArray(res.presets)) {
           state.presets = res.presets;
           state.presetsLoaded = true;
@@ -2686,27 +2699,13 @@
     if (applyBtn) {
       applyBtn.addEventListener('click', async () => {
         try {
-          if (r.matched_preset_id) {
-            await api('/api/config', { method: 'POST', body: { apply_preset_id: r.matched_preset_id } });
-          }
-          const patch = {
-            preset_id: r.matched_preset_id || undefined,
-            portal_scheme: r.portal_scheme,
-            portal_host: r.portal_host,
-            portal_port: r.portal_port,
-            insecure_tls: !!r.insecure_tls,
-            protocol: r.protocol,
-            http_method: r.http_method || 'get',
-            account_prefix: r.account_prefix ?? 'auto',
-            js_version: r.js_version || '4.1.3',
-            wlan_ac_ip: r.wlan_ac_ip || undefined,
-            wlan_ac_name: r.wlan_ac_name || undefined,
-            ac_id: r.ac_id || undefined,
-            self_service_url: r.self_service_found ? r.self_service_url : undefined,
-          };
-          const res = await api('/api/config', { method: 'POST', body: patch });
+          const res = await api('/api/discover/apply', { method: 'POST', body: {} });
           state.config = res.config;
+          if (res.accounts) state.accounts = res.accounts;
+          if (res.carrier_options) state.carrierOptions = res.carrier_options;
           fillConfigForm();
+          renderAllStatus();
+          renderSwitchLists();
           toast('已应用探测结果');
         } catch (e) { toast(e.message); }
       });
@@ -3190,7 +3189,7 @@
 
     ['cfgHost', 'cfgScheme', 'cfgPort', 'cfgProtocol', 'cfgHttpMethod', 'cfgPrefix',
       'cfgInsecureTls', 'cfgSelfUrl', 'cfgLoginMethod', 'cfgTerminalType', 'cfgJsVersion',
-      'cfgSendIpm', 'cfgAcIp', 'cfgAcName', 'cfgUserIp', 'cfgUserMac',
+      'cfgSendIpm', 'cfgAcIp', 'cfgAcName', 'cfgAcId', 'cfgRuijieService', 'cfgUserIp', 'cfgUserMac',
       'cfgInterval', 'cfgRetry', 'cfgWait',
       'cfgQuietEnabled', 'cfgQuietDelay',
       'cfgLowBalanceEnabled', 'cfgLowBalanceThreshold', 'cfgLowBalanceCooldown',

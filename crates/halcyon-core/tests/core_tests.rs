@@ -3556,3 +3556,228 @@ fn diag_bundle_includes_presets_summary_and_custom_rule_flag_without_leaks() {
     assert!(!dumped.contains("198.51.100.42"));
 }
 
+#[test]
+fn blind_review_p2_security_and_edge_regressions() {
+    use halcyon_core::config::{PROTO_CUSTOM, PROTO_RUIJIE};
+    use halcyon_core::portal::custom::{
+        render_template, CustomPortalRule, CustomPreLoginStep, CustomRequestRule,
+    };
+    use halcyon_core::portal::discovery::DiscoveryResult;
+    use halcyon_core::portal::ruijie::rsa_encrypted_string_raw;
+    use halcyon_core::portal::srun::parse_srun_portal_result;
+    use halcyon_core::presets::{import_presets_json, parse_presets_json, PresetRegistry};
+    use halcyon_core::util::sanitize_secrets;
+
+    // 1. Ruijie RSA oversized key DoS rejection
+    let huge_hex = "a".repeat(2048);
+    assert!(rsa_encrypted_string_raw("pw", "10001", &huge_hex).is_err());
+
+    // 2. Ruijie refuses silent plaintext downgrade on pageInfo 500 or missing RSA keys
+    let rj_500 = MockHttp::start(|_, target, _| {
+        if target.contains("method=pageInfo") {
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+        } else {
+            http_ok(r#"{"result":"success"}"#)
+        }
+    });
+    let rj_cfg = Config {
+        protocol: PROTO_RUIJIE.into(),
+        portal_host: "127.0.0.1".into(),
+        portal_port: rj_500.port,
+        probe_urls: vec![],
+        ..Default::default()
+    };
+    let rj_adapter = create_adapter(&rj_cfg, Some(halcyon_core::portal::default_portal_agent(false)), rj_500.port);
+    let err = rj_adapter
+        .login(&LoginRequest {
+            account_full: "20260001",
+            password: "demo-pass-1",
+            ip: "192.0.2.10",
+            mac: "00005e005301",
+        })
+        .unwrap_err();
+    assert!(err.contains("拒绝降级明文"), "unexpected err: {err}");
+
+    // 3. Ruijie userIndex persists across newly created adapter instances for the same portal
+    let seen_logout_idx = Arc::new(Mutex::new(String::new()));
+    let seen_clone = seen_logout_idx.clone();
+    let rj_idx_srv = MockHttp::start(move |_, target, body| {
+        if target.contains("method=pageInfo") {
+            http_ok(r#"{"passwordEncrypt":"false"}"#)
+        } else if target.contains("method=login") {
+            http_ok(r#"{"result":"success","userIndex":"idx_persist_777"}"#)
+        } else if target.contains("method=getOnlineUserInfo") {
+            http_ok(r#"{"result":"wait"}"#)
+        } else if target.contains("method=logout") {
+            *seen_clone.lock().unwrap() = body.to_string();
+            http_ok(r#"{"result":"success"}"#)
+        } else {
+            "HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n".into()
+        }
+    });
+    let rj_idx_cfg = Config {
+        protocol: PROTO_RUIJIE.into(),
+        portal_host: "127.0.0.1".into(),
+        portal_port: rj_idx_srv.port,
+        probe_urls: vec![],
+        ..Default::default()
+    };
+    let a1 = create_adapter(&rj_idx_cfg, Some(halcyon_core::portal::default_portal_agent(false)), rj_idx_srv.port);
+    assert!(
+        a1.login(&LoginRequest {
+            account_full: "20260001",
+            password: "demo-pass-1",
+            ip: "192.0.2.10",
+            mac: "00005e005301",
+        })
+        .unwrap()
+        .ok
+    );
+    drop(a1);
+    let a2 = create_adapter(&rj_idx_cfg, Some(halcyon_core::portal::default_portal_agent(false)), rj_idx_srv.port);
+    assert!(a2.logout("192.0.2.10", "00005e005301").unwrap().ok);
+    assert!(seen_logout_idx.lock().unwrap().contains("userIndex=idx_persist_777"));
+
+    // 4. Srun conflicting res=ok + error=password_error is NOT success; sanitize_secrets scrubs Srun params
+    let srun_bad = parse_srun_portal_result(
+        r#"j({"res":"ok","error":"password_error","ecode":"E2553","error_msg":""})"#,
+        false,
+    )
+    .unwrap();
+    assert!(!srun_bad.ok);
+    let scrubbed = sanitize_secrets("GET /cgi-bin/srun_portal?username=20260001&info={SRBX1}abc&chksum=deadbeef");
+    assert!(!scrubbed.contains("20260001"));
+    assert!(!scrubbed.contains("{SRBX1}abc"));
+    assert!(!scrubbed.contains("deadbeef"));
+
+    // 5. Custom rule template OOM cap & post-render path/header injection & pre_login 500 abort
+    let big_vars = BTreeMap::from([("t".to_string(), "A".repeat(4096))]);
+    let big_tpl = "{{t}}".repeat(32);
+    assert!(render_template(&big_tpl, &big_vars, false).is_err());
+
+    let pre500_srv = MockHttp::start(|_, target, _| {
+        if target == "/init" {
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+        } else {
+            http_ok("OK")
+        }
+    });
+    let mut pre_cfg = Config {
+        protocol: PROTO_CUSTOM.into(),
+        portal_host: "127.0.0.1".into(),
+        portal_port: pre500_srv.port,
+        custom_rule: Some(CustomPortalRule {
+            version: 1,
+            pre_login: Some(CustomPreLoginStep {
+                path: "/init".into(),
+                ..Default::default()
+            }),
+            login: CustomRequestRule {
+                method: "post".into(),
+                path: "/login".into(),
+                success_contains: vec!["OK".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    pre_cfg.normalize();
+    let pre_adapter = create_adapter(&pre_cfg, Some(halcyon_core::portal::default_portal_agent(false)), pre500_srv.port);
+    assert!(
+        pre_adapter
+            .login(&LoginRequest {
+                account_full: "20260001",
+                password: "demo-pass-1",
+                ip: "192.0.2.10",
+                mac: "00005e005301",
+            })
+            .is_err()
+    );
+
+    // 6. Presets filename collision does not overwrite unrelated preset, reserved DOS name prefixed, >512KB rejected
+    assert!(parse_presets_json(&" ".repeat(600 * 1024)).is_err());
+    let pdir = temp_dir("presets_collision");
+    let p1 = r#"{"id":"school-a","name":"学校A","protocol":"srun","portal_scheme":"http","portal_port":80}"#;
+    let p2 = r#"{"id":"school-b","name":"学校B","protocol":"srun","portal_scheme":"http","portal_port":80}"#;
+    let r1 = import_presets_json(&pdir, p1, Some("presets.json")).unwrap();
+    let r2 = import_presets_json(&pdir, p2, Some("presets.json")).unwrap();
+    assert_ne!(r1.saved_file, r2.saved_file);
+    let r3 = import_presets_json(
+        &pdir,
+        r#"{"id":"con","name":"保留名学校","protocol":"srun","portal_scheme":"http","portal_port":80}"#,
+        Some("con.json"),
+    )
+    .unwrap();
+    assert_eq!(r3.saved_file, "preset-con.json");
+    let reg = PresetRegistry::with_external_dir(&pdir);
+    assert!(reg.find("school-a").is_some());
+    assert!(reg.find("school-b").is_some());
+    assert!(reg.find("con").is_some());
+    let _ = fs::remove_dir_all(&pdir);
+
+    // 7. Config::normalize clears stale custom_rule when switching away from custom & keeps post_json for custom
+    let mut cfg_norm = Config {
+        protocol: PROTO_CUSTOM.into(),
+        http_method: "post_json".into(),
+        custom_rule: pre_cfg.custom_rule.clone(),
+        ..Default::default()
+    };
+    cfg_norm.normalize();
+    assert_eq!(cfg_norm.http_method, "post_json");
+    assert!(cfg_norm.custom_rule.is_some());
+    cfg_norm.protocol = "srun".into();
+    cfg_norm.normalize();
+    assert!(cfg_norm.custom_rule.is_none());
+
+    // 8. Diag redacts OS user paths, discovered host/notes, and DNS suffix in self_service_source
+    let disc = DiscoveryResult {
+        portal_found: true,
+        portal_host: "198.51.100.88".into(),
+        self_service_found: true,
+        self_service_url: "http://198.51.100.89:8080/Self".into(),
+        self_service_source: "DNS 后缀 (secret.edu.cn)".into(),
+        notes: vec![
+            "强制门户探测命中：http://198.51.100.88/portal".into(),
+            "已确认自助服务：http://198.51.100.89:8080/Self（来源：DNS 后缀 (secret.edu.cn)）".into(),
+        ],
+        ..Default::default()
+    };
+    let logs = vec![
+        r"Halcyon 启动（数据目录=C:\Users\AliceRealName\AppData\Local\Halcyon）".to_string(),
+        "Linux 路径 /home/bobreal/halcyon".to_string(),
+    ];
+    let store = Arc::new(AccountStore::new(
+        temp_dir("diag_blind").join("a.txt"),
+        Arc::new(PlaintextProtector),
+        None,
+    ));
+    let eng = LoginEngine::new(
+        Config::default(),
+        store,
+        Arc::new(NetAddrResolver::new("".into(), 0, "".into(), "".into(), Arc::new(DefaultNetInfo))),
+        Arc::new(Logger::new(None)),
+        Arc::new(NoopNotifier),
+    );
+    let b = build_bundle(
+        "3.2.0",
+        "user",
+        &Config::default(),
+        &[],
+        eng.status(),
+        DiagResult {
+            probe_results: vec![],
+            portal_ok: false,
+            self_check: vec![],
+            accounts: 0,
+            online: false,
+        },
+        Some(disc),
+        &logs,
+    );
+    let dumped = serde_json::to_string(&b).unwrap();
+    for leak in ["198.51.100.88", "198.51.100.89", "secret.edu.cn", "AliceRealName", "bobreal"] {
+        assert!(!dumped.contains(leak), "leaked `{leak}` in diag bundle: {dumped}");
+    }
+}
+

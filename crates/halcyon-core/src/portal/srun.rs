@@ -58,7 +58,16 @@ impl SrunAdapter {
         let resp = match self.agent.get(url).call() {
             Ok(r) => r,
             Err(ureq::Error::Status(_, r)) => r,
-            Err(e) => return Err(sanitize_secrets(&e.to_string())),
+            Err(e) => {
+                let mut msg = e.to_string();
+                if let Some(q_idx) = url.find('?') {
+                    let query_part = &url[q_idx..];
+                    if !query_part.is_empty() {
+                        msg = msg.replace(query_part, "?***");
+                    }
+                }
+                return Err(sanitize_secrets(&msg));
+            }
         };
         read_response(resp)
     }
@@ -356,27 +365,31 @@ pub fn parse_srun_portal_result(body: &str, is_logout: bool) -> Result<PortalRes
     let suc_msg = loose_string(&root, "suc_msg").trim().to_string();
     let ploy_msg = loose_string(&root, "ploy_msg").trim().to_string();
 
-    if is_logout
-        && (res.eq_ignore_ascii_case("ok")
-            || error.eq_ignore_ascii_case("ok")
-            || suc_msg.eq_ignore_ascii_case("logout_ok")
-            || error.eq_ignore_ascii_case("not_online_error")
-            || res.eq_ignore_ascii_case("not_online_error"))
-    {
-        let msg = if error.eq_ignore_ascii_case("not_online_error")
-            || res.eq_ignore_ascii_case("not_online_error")
-        {
-            "当前未在线（无需注销）".to_string()
-        } else if !suc_msg.is_empty() && !suc_msg.eq_ignore_ascii_case("logout_ok") {
-            suc_msg
-        } else {
-            "注销成功".to_string()
-        };
-        return Ok(PortalResult {
-            ok: true,
-            msg,
-            ret_code: "0".to_string(),
-        });
+    let has_explicit_error = (!error.is_empty() && !error.eq_ignore_ascii_case("ok"))
+        || (!ecode.is_empty() && ecode != "0")
+        || !error_msg.is_empty();
+
+    if is_logout {
+        let not_online = error.eq_ignore_ascii_case("not_online_error")
+            || res.eq_ignore_ascii_case("not_online_error");
+        let logout_ok = !has_explicit_error
+            && (res.eq_ignore_ascii_case("ok")
+                || error.eq_ignore_ascii_case("ok")
+                || suc_msg.eq_ignore_ascii_case("logout_ok"));
+        if not_online || logout_ok {
+            let msg = if not_online {
+                "当前未在线（无需注销）".to_string()
+            } else if !suc_msg.is_empty() && !suc_msg.eq_ignore_ascii_case("logout_ok") {
+                suc_msg
+            } else {
+                "注销成功".to_string()
+            };
+            return Ok(PortalResult {
+                ok: true,
+                msg,
+                ret_code: "0".to_string(),
+            });
+        }
     }
 
     let already_online_marker = error.eq_ignore_ascii_case("ip_already_online_error")
@@ -393,7 +406,7 @@ pub fn parse_srun_portal_result(body: &str, is_logout: bool) -> Result<PortalRes
     let ok_flag = res.eq_ignore_ascii_case("ok")
         || error.eq_ignore_ascii_case("ok")
         || suc_msg.eq_ignore_ascii_case("login_ok");
-    if ok_flag && error_msg.is_empty() {
+    if ok_flag && !has_explicit_error {
         let msg = if suc_msg.eq_ignore_ascii_case("login_ok") || suc_msg.is_empty() {
             "登录成功".to_string()
         } else {
