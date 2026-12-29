@@ -34,6 +34,8 @@ pub struct Preset {
     #[serde(default, skip_serializing_if = "is_false")]
     pub send_ipm: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ac_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub js_version: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub carriers: BTreeMap<String, String>,

@@ -10,6 +10,7 @@ use url::Url;
 
 use crate::config::{
     sanitize_host, Config, PROTO_ACSETTING, PROTO_DRCOM, PROTO_EPORTAL, PROTO_EPORTAL_LEGACY,
+    PROTO_SRUN,
 };
 use crate::netaddr::NetInfoProvider;
 use crate::portal::PortalConfigInfo;
@@ -58,10 +59,12 @@ pub struct DiscoveryResult {
     pub wlan_user_mac: String,
     pub wlan_ac_ip: String,
     pub wlan_ac_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ac_id: String,
     pub portal_config: Option<PortalConfigInfo>,
     pub matched_preset_id: String,
     pub matched_preset_name: String,
-    /// Non-empty when an unsupported third-party vendor is detected (`"srun"` or `"ruijie"`).
+    /// Non-empty when an unsupported third-party vendor is detected (currently `"ruijie"`).
     pub unsupported_vendor: String,
     pub protocol_warnings: Vec<String>,
     pub self_service_found: bool,
@@ -105,6 +108,9 @@ impl DiscoveryResult {
             if !self.wlan_ac_name.is_empty() {
                 cfg.wlan_ac_name = self.wlan_ac_name.clone();
             }
+            if !self.ac_id.is_empty() {
+                cfg.ac_id = self.ac_id.clone();
+            }
             if let Some(ref pc) = self.portal_config {
                 cfg.login_method = pc.login_method;
             }
@@ -142,24 +148,52 @@ pub fn discover_with_agents(
         ..Default::default()
     };
 
-    let mut candidates: Vec<(String, Option<String>, Option<u16>, String)> = Vec::new();
+    struct HostCandidate {
+        host: String,
+        scheme: Option<String>,
+        port: Option<u16>,
+        source: String,
+        hint_srun: bool,
+    }
+    let mut candidates: Vec<HostCandidate> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    let mut add_host = |raw: &str, src: &str| {
+    let mut add_host = |raw: &str, src: &str, hint_srun: bool| {
         let (scheme, host, port) = parse_scheme_host_port(raw);
         if host.is_empty() || is_ignored_host(&host, opts.allow_loopback) {
             return;
         }
-        if seen.insert(host.to_ascii_lowercase()) {
-            candidates.push((host, scheme, port, src.to_string()));
+        let key = host.to_ascii_lowercase();
+        if seen.insert(key) {
+            candidates.push(HostCandidate {
+                host,
+                scheme,
+                port,
+                source: src.to_string(),
+                hint_srun,
+            });
+        } else if hint_srun {
+            if let Some(item) = candidates
+                .iter_mut()
+                .find(|c| c.host.eq_ignore_ascii_case(&host))
+            {
+                item.hint_srun = true;
+                if item.scheme.is_none() {
+                    item.scheme = scheme;
+                }
+                if item.port.is_none() {
+                    item.port = port;
+                }
+            }
         }
     };
 
     // 1. User hint first.
     if !opts.portal_hint.trim().is_empty() {
-        add_host(&opts.portal_hint, "手动输入");
+        let hint_is_srun = is_srun_marker(&opts.portal_hint, "");
+        add_host(&opts.portal_hint, "手动输入", hint_is_srun);
     }
 
-    // 2. Captive portal probe (captures redirect URL + query params like wlanacip/wlanuserip).
+    // 2. Captive portal probe (captures redirect URL + query params like wlanacip/wlanuserip/ac_id).
     let probe_urls: Vec<String> = if opts.captive_probe_urls.is_empty() {
         DEFAULT_CAPTIVE_PROBES.iter().map(|s| s.to_string()).collect()
     } else {
@@ -179,13 +213,14 @@ pub fn discover_with_agents(
                 res.unsupported_vendor = vendor.to_string();
                 res.notes.push(vendor_message(vendor));
             }
+            let srun_redirect = is_srun_marker(&r.redirect_url, "");
             capture_redirect_params(&r.redirect_url, &mut res);
             let (_, rh, _) = parse_scheme_host_port(&r.redirect_url);
             if !rh.is_empty() && !is_ignored_host(&rh, opts.allow_loopback) {
                 let safe = strip_query(&r.redirect_url);
                 res.notes.push(format!("强制门户探测命中：{safe}"));
                 if res.unsupported_vendor.is_empty() {
-                    add_host(&r.redirect_url, "强制门户跳转");
+                    add_host(&r.redirect_url, "强制门户跳转", srun_redirect);
                 } else {
                     res.portal_host = rh;
                 }
@@ -224,19 +259,22 @@ pub fn discover_with_agents(
         } else {
             opts.existing_portal_host.clone()
         };
-        add_host(&existing_raw, "当前配置");
+        add_host(&existing_raw, "当前配置", false);
     }
     for gw in net.default_gateways() {
-        add_host(&gw, "本机默认网关");
+        add_host(&gw, "本机默认网关", false);
     }
 
-    // 4. Probe candidate hosts for Dr.COM (ePortal / c=Portal / ACSetting / drcom) or unsupported vendors.
+    // 4. Probe candidate hosts for Dr.COM (ePortal / c=Portal / ACSetting / drcom), Srun, or unsupported vendors.
     let mut scraped_urls: Vec<(String, String)> = Vec::new();
-    for (host, hint_scheme, hint_port, source) in &candidates {
+    for cand in &candidates {
+        let host = &cand.host;
+        let source = &cand.source;
         if let Some(hit) = probe_host(
             host,
-            hint_scheme.as_deref(),
-            *hint_port,
+            cand.scheme.as_deref(),
+            cand.port,
+            cand.hint_srun,
             opts.existing_portal_port,
             opts.allow_loopback,
             agent,
@@ -259,6 +297,15 @@ pub fn discover_with_agents(
             res.js_version = hit.js_version;
             res.portal_config = hit.config;
             res.protocol_warnings = hit.warnings;
+            if res.ac_id.is_empty() && !hit.ac_id.is_empty() {
+                res.ac_id = hit.ac_id;
+            }
+            if res.wlan_user_ip.is_empty() && !hit.client_ip.is_empty() {
+                res.wlan_user_ip = hit.client_ip;
+            }
+            if res.protocol == PROTO_SRUN && res.ac_id.is_empty() {
+                res.ac_id = "1".to_string();
+            }
             for u in hit.extracted_urls {
                 scraped_urls.push((u, format!("登录页脚本提取（{source}）")));
             }
@@ -266,22 +313,39 @@ pub fn discover_with_agents(
                 res.matched_preset_id = p.id.clone();
                 res.matched_preset_name = p.display_name();
             }
-            res.notes.push(format!(
-                "已确认门户：{}://{}:{}（协议={}，来源={}，jsVersion={}）",
-                res.portal_scheme,
-                res.portal_host,
-                res.portal_port,
-                res.protocol,
-                source,
-                res.js_version
-            ));
+            if res.protocol == PROTO_SRUN {
+                let ver_part = if hit.srun_ver.is_empty() {
+                    String::new()
+                } else {
+                    format!("，版本={}", hit.srun_ver)
+                };
+                res.notes.push(format!(
+                    "已确认深澜（Srun）门户：{}://{}:{}（协议=srun，ac_id={}，来源={}{}）",
+                    res.portal_scheme,
+                    res.portal_host,
+                    res.portal_port,
+                    res.ac_id,
+                    source,
+                    ver_part
+                ));
+            } else {
+                res.notes.push(format!(
+                    "已确认门户：{}://{}:{}（协议={}，来源={}，jsVersion={}）",
+                    res.portal_scheme,
+                    res.portal_host,
+                    res.portal_port,
+                    res.protocol,
+                    source,
+                    res.js_version
+                ));
+            }
             break;
         }
     }
 
     if !res.portal_found && res.unsupported_vendor.is_empty() {
         res.notes.push(
-            "未探测到 Dr.COM / ePortal 门户；若当前已在线，请先在网页注销后重试，或手动填写已知门户 IP。"
+            "未探测到 Dr.COM / ePortal / 深澜门户；若当前已在线，请先在网页注销后重试，或手动填写已知门户 IP。"
                 .to_string(),
         );
     }
@@ -315,7 +379,7 @@ pub fn discover_with_agents(
     if !opts.existing_self_service_url.trim().is_empty() {
         add_self(&opts.existing_self_service_url, "当前配置");
     }
-    if res.portal_found {
+    if res.portal_found && res.protocol != PROTO_SRUN {
         let h = if res.portal_host.contains(':') && !res.portal_host.starts_with('[') {
             format!("[{}]", res.portal_host)
         } else {
@@ -367,16 +431,116 @@ struct HostHit {
     http_method: String,
     account_prefix: String,
     js_version: String,
+    ac_id: String,
+    srun_ver: String,
+    client_ip: String,
     config: Option<PortalConfigInfo>,
     warnings: Vec<String>,
     extracted_urls: Vec<String>,
     unsupported_vendor: String,
 }
 
+struct SrunProbeHit {
+    scheme: String,
+    port: u16,
+    insecure_tls: bool,
+    srun_ver: String,
+    client_ip: String,
+}
+
+impl HostHit {
+    fn from_srun(
+        probe: SrunProbeHit,
+        ac_id: String,
+        warnings: Vec<String>,
+        extracted_urls: Vec<String>,
+    ) -> Self {
+        Self {
+            scheme: probe.scheme,
+            port: probe.port,
+            insecure_tls: probe.insecure_tls,
+            protocol: PROTO_SRUN.into(),
+            http_method: "get".into(),
+            account_prefix: String::new(),
+            js_version: String::new(),
+            ac_id,
+            srun_ver: probe.srun_ver,
+            client_ip: probe.client_ip,
+            config: None,
+            warnings,
+            extracted_urls,
+            unsupported_vendor: String::new(),
+        }
+    }
+}
+
+fn probe_srun_challenge(
+    host: &str,
+    hint_scheme: Option<&str>,
+    hint_port: Option<u16>,
+    agent: &ureq::Agent,
+    agent_insecure: &ureq::Agent,
+) -> Option<SrunProbeHit> {
+    let mut eps: Vec<(&str, u16)> = Vec::new();
+    let mut add_ep = |sc: &'static str, p: u16| {
+        if p > 0 && !eps.contains(&(sc, p)) {
+            eps.push((sc, p));
+        }
+    };
+    if let Some(p) = hint_port {
+        if hint_scheme == Some("https") || p == 443 {
+            add_ep("https", p);
+            add_ep("http", p);
+        } else {
+            add_ep("http", p);
+            add_ep("https", p);
+        }
+    } else if hint_scheme == Some("https") {
+        add_ep("https", 443);
+        add_ep("http", 80);
+    } else {
+        add_ep("http", 80);
+        add_ep("https", 443);
+    }
+
+    let fh = fmt_url_host(host);
+    for (sc, port) in eps {
+        let authority = if (sc == "http" && port == 80) || (sc == "https" && port == 443) {
+            fh.clone()
+        } else {
+            format!("{fh}:{port}")
+        };
+        let url = format!(
+            "{sc}://{authority}/cgi-bin/get_challenge?callback=j&username=test&ip=0.0.0.0"
+        );
+        let Some((body, used_insecure)) = try_get_text(agent, agent_insecure, &url) else {
+            continue;
+        };
+        if body.contains("\"challenge\"") || body.contains("\"srun_ver\"") {
+            let mut srun_ver = String::new();
+            let mut client_ip = String::new();
+            if let Ok(v) = serde_json::from_str::<Value>(unwrap_jsonp(&body)) {
+                srun_ver = loose_string(&v, "srun_ver").trim().to_string();
+                client_ip = loose_string(&v, "client_ip").trim().to_string();
+            }
+            return Some(SrunProbeHit {
+                scheme: sc.to_string(),
+                port,
+                insecure_tls: used_insecure,
+                srun_ver,
+                client_ip,
+            });
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
 fn probe_host(
     host: &str,
     hint_scheme: Option<&str>,
     hint_port: Option<u16>,
+    hint_srun: bool,
     existing_port: u16,
     allow_loopback: bool,
     agent: &ureq::Agent,
@@ -390,13 +554,47 @@ fn probe_host(
     let mut hint_drcom = false;
     let mut hint_post = false;
 
+    if hint_srun {
+        if let Some(probe) =
+            probe_srun_challenge(host, hint_scheme, hint_port, agent, agent_insecure)
+        {
+            let mut warnings = Vec::new();
+            if probe.insecure_tls {
+                warnings.push("门户 HTTPS 使用自签名证书，已自动标记跳过证书校验（insecure_tls）".to_string());
+            }
+            return Some(HostHit::from_srun(
+                probe,
+                String::new(),
+                warnings,
+                extracted_urls,
+            ));
+        }
+        let sc = hint_scheme.unwrap_or("http").to_string();
+        let port = hint_port.unwrap_or(if sc == "https" { 443 } else { 80 });
+        return Some(HostHit::from_srun(
+            SrunProbeHit {
+                scheme: sc,
+                port,
+                insecure_tls: false,
+                srun_ver: String::new(),
+                client_ip: String::new(),
+            },
+            String::new(),
+            Vec::new(),
+            extracted_urls,
+        ));
+    }
+
     let root_url = match hint_port {
         Some(p) if allow_loopback && p != 80 && p != 443 => {
             format!("{}://{}:{p}/", hint_scheme.unwrap_or("http"), fmt_url_host(host))
         }
-        _ => format!("http://{}/", fmt_url_host(host)),
+        Some(p) if p != 80 && p != 443 => {
+            format!("{}://{}:{p}/", hint_scheme.unwrap_or("http"), fmt_url_host(host))
+        }
+        _ => format!("{}://{}/", hint_scheme.unwrap_or("http"), fmt_url_host(host)),
     };
-    if let Some(root_html) = try_get_text(agent, agent_insecure, &root_url).map(|(t, _)| t) {
+    if let Some((root_html, root_insecure)) = try_get_text(agent, agent_insecure, &root_url) {
         if let Some(v) = detect_unsupported_vendor("", &root_html) {
             return Some(HostHit {
                 scheme: "http".into(),
@@ -406,11 +604,49 @@ fn probe_host(
                 http_method: String::new(),
                 account_prefix: String::new(),
                 js_version,
+                ac_id: String::new(),
+                srun_ver: String::new(),
+                client_ip: String::new(),
                 config: None,
                 warnings: Vec::new(),
                 extracted_urls,
                 unsupported_vendor: v.to_string(),
             });
+        }
+        if is_srun_marker("", &root_html) {
+            let page_ac_id = extract_srun_ac_id(&root_html).unwrap_or_default();
+            if let Some(probe) =
+                probe_srun_challenge(host, hint_scheme, hint_port, agent, agent_insecure)
+            {
+                let mut warnings = Vec::new();
+                if probe.insecure_tls {
+                    warnings.push("门户 HTTPS 使用自签名证书，已自动标记跳过证书校验（insecure_tls）".to_string());
+                }
+                return Some(HostHit::from_srun(
+                    probe,
+                    page_ac_id,
+                    warnings,
+                    extracted_urls,
+                ));
+            }
+            let sc = hint_scheme.unwrap_or("http").to_string();
+            let port = hint_port.unwrap_or(if sc == "https" { 443 } else { 80 });
+            let mut warnings = Vec::new();
+            if root_insecure {
+                warnings.push("门户 HTTPS 使用自签名证书，已自动标记跳过证书校验（insecure_tls）".to_string());
+            }
+            return Some(HostHit::from_srun(
+                SrunProbeHit {
+                    scheme: sc,
+                    port,
+                    insecure_tls: root_insecure,
+                    srun_ver: String::new(),
+                    client_ip: String::new(),
+                },
+                page_ac_id,
+                warnings,
+                extracted_urls,
+            ));
         }
         collect_urls(&root_html, &mut extracted_urls);
         inspect_html_hints(&root_html, &mut hint_cportal, &mut hint_acsetting, &mut hint_drcom, &mut hint_post);
@@ -539,6 +775,9 @@ fn probe_host(
             http_method: "get".to_string(),
             account_prefix,
             js_version,
+            ac_id: String::new(),
+            srun_ver: String::new(),
+            client_ip: String::new(),
             config: Some(info),
             warnings,
             extracted_urls,
@@ -556,6 +795,9 @@ fn probe_host(
             http_method: "get".into(),
             account_prefix: "auto".into(),
             js_version,
+            ac_id: String::new(),
+            srun_ver: String::new(),
+            client_ip: String::new(),
             config: None,
             warnings: Vec::new(),
             extracted_urls,
@@ -571,6 +813,9 @@ fn probe_host(
             http_method: "post".into(),
             account_prefix: String::new(),
             js_version,
+            ac_id: String::new(),
+            srun_ver: String::new(),
+            client_ip: String::new(),
             config: None,
             warnings: Vec::new(),
             extracted_urls,
@@ -587,6 +832,9 @@ fn probe_host(
             http_method: if hint_post { "post" } else { "get" }.into(),
             account_prefix: String::new(),
             js_version,
+            ac_id: String::new(),
+            srun_ver: String::new(),
+            client_ip: String::new(),
             config: None,
             warnings: Vec::new(),
             extracted_urls,
@@ -605,6 +853,9 @@ fn probe_host(
                     http_method: "get".into(),
                     account_prefix: String::new(),
                     js_version,
+                    ac_id: String::new(),
+                    srun_ver: String::new(),
+                    client_ip: String::new(),
                     config: None,
                     warnings: vec!["通过 /drcom/chkstatus 识别为经典 Dr.COM，若登录失败可切换 GET/POST 或 ACSetting".into()],
                     extracted_urls,
@@ -614,29 +865,18 @@ fn probe_host(
         }
     }
 
-    // 3. Check Srun challenge endpoint directly when host was manually provided.
-    let srun_port = hint_port.filter(|&p| p > 0 && p != 443).unwrap_or(80);
-    let srun_url = if srun_port == 80 {
-        format!("http://{}/cgi-bin/get_challenge?callback=j&username=test&ip=0.0.0.0", fmt_url_host(host))
-    } else {
-        format!("http://{}:{srun_port}/cgi-bin/get_challenge?callback=j&username=test&ip=0.0.0.0", fmt_url_host(host))
-    };
-    if let Some((body, _)) = try_get_text(agent, agent_insecure, &srun_url) {
-        if body.contains("\"challenge\"") || body.contains("\"srun_ver\"") {
-            return Some(HostHit {
-                scheme: "http".into(),
-                port: srun_port,
-                insecure_tls: false,
-                protocol: String::new(),
-                http_method: String::new(),
-                account_prefix: String::new(),
-                js_version,
-                config: None,
-                warnings: Vec::new(),
-                extracted_urls,
-                unsupported_vendor: "srun".into(),
-            });
+    // 3. Check Srun challenge endpoint directly when host was manually provided or no HTML markers existed.
+    if let Some(probe) = probe_srun_challenge(host, hint_scheme, hint_port, agent, agent_insecure) {
+        let mut warnings = Vec::new();
+        if probe.insecure_tls {
+            warnings.push("门户 HTTPS 使用自签名证书，已自动标记跳过证书校验（insecure_tls）".to_string());
         }
+        return Some(HostHit::from_srun(
+            probe,
+            String::new(),
+            warnings,
+            extracted_urls,
+        ));
     }
 
     None
@@ -664,18 +904,31 @@ fn inspect_html_hints(
     }
 }
 
-pub fn detect_unsupported_vendor(url_str: &str, html: &str) -> Option<&'static str> {
+pub fn is_srun_marker(url_str: &str, html: &str) -> bool {
     let low_u = url_str.to_lowercase();
     let low_h = html.to_lowercase();
-    if low_u.contains("srun_portal")
+    low_u.contains("srun_portal")
         || low_u.contains("/cgi-bin/get_challenge")
         || low_h.contains("srun_portal")
         || low_h.contains("srun_bx1")
         || low_h.contains("srun3000")
         || low_h.contains("深澜")
-    {
-        return Some("srun");
-    }
+}
+
+fn extract_srun_ac_id(html: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)(?:[?&]ac_id=|name\s*=\s*["']ac_id["'][^>]{0,80}?value\s*=\s*["']|\bac_id["']?\s*[:=]\s*["']?)(\d+)"#)
+            .unwrap()
+    })
+    .captures(html)
+    .and_then(|c| c.get(1))
+    .map(|m| m.as_str().to_string())
+}
+
+pub fn detect_unsupported_vendor(url_str: &str, html: &str) -> Option<&'static str> {
+    let low_u = url_str.to_lowercase();
+    let low_h = html.to_lowercase();
     if low_u.contains("interface.do")
         || (low_u.contains("eportal/index.jsp") && low_u.contains("wlanuserip="))
         || low_h.contains("interface.do?method=login")
@@ -689,7 +942,6 @@ pub fn detect_unsupported_vendor(url_str: &str, html: &str) -> Option<&'static s
 
 fn vendor_message(vendor: &str) -> String {
     match vendor {
-        "srun" => "检测到该校园网为「深澜 Srun」认证系统（当前版本暂未内置深澜登录协议）。可点击「导出脱敏诊断」反馈以便后续适配。".to_string(),
         "ruijie" => "检测到该校园网为「锐捷 ePortal」认证系统（当前版本暂未内置锐捷登录协议）。可点击「导出脱敏诊断」反馈以便后续适配。".to_string(),
         _ => "检测到暂不支持的认证系统，请导出脱敏诊断信息以便定位。".to_string(),
     }
@@ -708,6 +960,8 @@ fn capture_redirect_params(redir: &str, res: &mut DiscoveryResult) {
             res.wlan_ac_ip = val.to_string();
         } else if (k.eq_ignore_ascii_case("wlanacname") || k.eq_ignore_ascii_case("nasid")) && res.wlan_ac_name.is_empty() {
             res.wlan_ac_name = val.to_string();
+        } else if (k.eq_ignore_ascii_case("ac_id") || k.eq_ignore_ascii_case("acid")) && res.ac_id.is_empty() {
+            res.ac_id = val.to_string();
         } else if (k.eq_ignore_ascii_case("wlanusermac") || k.eq_ignore_ascii_case("mac")) && res.wlan_user_mac.is_empty() {
             let m = normalize_mac(val);
             if m.len() == 12 {

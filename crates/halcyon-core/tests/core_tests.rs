@@ -139,7 +139,15 @@ fn http_ok(body: &str) -> String {
 #[test]
 fn presets_cover_all_33_schools_and_tust_host_is_empty() {
     let all = presets::all();
-    assert_eq!(all.len(), 34, "expected 1 generic + 33 school presets");
+    assert_eq!(all.len(), 36, "expected 3 generic + 33 school presets");
+    let srun_http = presets::find("generic-srun").unwrap();
+    assert_eq!(srun_http.protocol, halcyon_core::config::PROTO_SRUN);
+    assert_eq!(srun_http.portal_port, 80);
+    assert_eq!(srun_http.ac_id, "1");
+    let srun_https = presets::find("generic-srun-https").unwrap();
+    assert_eq!(srun_https.protocol, halcyon_core::config::PROTO_SRUN);
+    assert_eq!(srun_https.portal_scheme, "https");
+    assert_eq!(srun_https.portal_port, 443);
     let tust = presets::find("tust").unwrap();
     assert!(tust.portal_host.is_empty(), "TUST portal_host must stay empty");
     let szu = presets::find("szu-dorm").unwrap();
@@ -495,19 +503,39 @@ fn discovery_detects_eportal_srun_and_ruijie() {
     assert_eq!(res.wlan_user_mac, "112233445566");
     assert!(res.self_service_found);
 
-    // Srun & Ruijie detection.
-    let srun_srv = MockHttp::start(|_, _, _| {
-        "HTTP/1.1 302 Found\r\nLocation: http://10.5.5.5/srun_portal_pc?ac_id=1\r\nConnection: close\r\n\r\n".to_string()
+    // Srun (now natively supported) & Ruijie (still unsupported) detection.
+    let srun_srv = MockHttp::start(|_, target, _| {
+        if target.starts_with("/cgi-bin/get_challenge") {
+            return http_ok(
+                r#"j({"challenge":"0123456789abcdef","client_ip":"192.0.2.45","ecode":0,"error":"ok","res":"ok","srun_ver":"SRunCGIAuthIntfSvr V1.18"})"#,
+            );
+        }
+        "HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n".to_string()
+    });
+    let srun_port = srun_srv.port;
+    let srun_redir = MockHttp::start(move |_, _, _| {
+        format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{srun_port}/srun_portal_pc?ac_id=7&ip=192.0.2.45\r\nConnection: close\r\n\r\n"
+        )
     });
     let srun_res = discover(
         &DiscoveryOptions {
-            captive_probe_urls: vec![format!("http://127.0.0.1:{}/", srun_srv.port)],
+            captive_probe_urls: vec![format!("http://127.0.0.1:{}/", srun_redir.port)],
             allow_loopback: true,
             ..Default::default()
         },
         &DefaultNetInfo,
     );
-    assert_eq!(srun_res.unsupported_vendor, "srun");
+    assert!(srun_res.portal_found);
+    assert_eq!(srun_res.protocol, halcyon_core::config::PROTO_SRUN);
+    assert_eq!(srun_res.unsupported_vendor, "");
+    assert_eq!(srun_res.ac_id, "7");
+    assert_eq!(srun_res.portal_port, srun_port);
+    let mut applied_cfg = Config::default();
+    srun_res.apply_to_config(&mut applied_cfg);
+    assert_eq!(applied_cfg.protocol, halcyon_core::config::PROTO_SRUN);
+    assert_eq!(applied_cfg.ac_id, "7");
+    assert_eq!(applied_cfg.account_prefix, "");
 
     let ruijie_srv = MockHttp::start(|_, _, _| {
         "HTTP/1.1 302 Found\r\nLocation: http://10.6.6.6/eportal/index.jsp?wlanuserip=10.1.1.2\r\nConnection: close\r\n\r\n".to_string()
@@ -521,6 +549,49 @@ fn discovery_detects_eportal_srun_and_ruijie() {
         &DefaultNetInfo,
     );
     assert_eq!(ruijie_res.unsupported_vendor, "ruijie");
+}
+
+#[test]
+fn srun_config_defaults_presets_and_profile_overrides() {
+    let mut cfg = Config {
+        protocol: "srun".into(),
+        portal_scheme: "http".into(),
+        portal_port: 0,
+        ..Config::default()
+    };
+    cfg.normalize();
+    assert_eq!(cfg.protocol, halcyon_core::config::PROTO_SRUN);
+    assert_eq!(cfg.portal_port, 80);
+
+    let mut cfg_tls = Config {
+        protocol: "srun".into(),
+        portal_scheme: "https".into(),
+        portal_port: 0,
+        ..Config::default()
+    };
+    cfg_tls.normalize();
+    assert_eq!(cfg_tls.portal_port, 443);
+
+    let preset = halcyon_core::presets::find("generic-srun").expect("generic-srun preset");
+    let mut from_preset = Config::default();
+    from_preset.apply_preset(&preset);
+    assert_eq!(from_preset.protocol, "srun");
+    assert_eq!(from_preset.portal_port, 80);
+    assert_eq!(from_preset.ac_id, "1");
+
+    let ov = halcyon_core::profiles::PortalOverrides {
+        protocol: Some("srun".into()),
+        ac_id: Some("12".into()),
+        ..Default::default()
+    };
+    let merged = ov.apply_to(&Config::default());
+    assert_eq!(merged.protocol, "srun");
+    assert_eq!(merged.ac_id, "12");
+    assert!(is_device_limit_error(&halcyon_core::portal::PortalResult {
+        ok: false,
+        msg: "在线设备数已达上限（online_num_error）".into(),
+        ret_code: "3".into(),
+    }));
 }
 
 #[test]

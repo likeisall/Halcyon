@@ -335,7 +335,7 @@
     const out = {};
     if (!ov || typeof ov !== 'object') return out;
     const strKeys = ['preset_id', 'protocol', 'portal_scheme', 'portal_host', 'account_prefix',
-      'http_method', 'wlan_ac_ip', 'wlan_ac_name', 'self_service_url'];
+      'http_method', 'wlan_ac_ip', 'wlan_ac_name', 'ac_id', 'self_service_url'];
     for (const k of strKeys) {
       if (typeof ov[k] === 'string' && ov[k].trim() !== '') out[k] = ov[k].trim();
     }
@@ -1506,6 +1506,7 @@
     $('cfgSendIpm').checked = !!c.send_ipm;
     $('cfgAcIp').value = c.wlan_ac_ip || '';
     $('cfgAcName').value = c.wlan_ac_name || '';
+    if ($('cfgAcId')) $('cfgAcId').value = c.ac_id || '';
     $('cfgUserIp').value = c.wlan_user_ip || '';
     $('cfgUserMac').value = c.wlan_user_mac || '';
     $('cfgInterval').value = c.interval_seconds || 60;
@@ -1530,7 +1531,7 @@
     if (c.preset_id) {
       $('presetCurSub').textContent = `当前预设：${c.preset_id}（可随时搜索切换）`;
     } else {
-      $('presetCurSub').textContent = '覆盖 33 所 Dr.COM / 华为高校';
+      $('presetCurSub').textContent = '覆盖 35+ 所 Dr.COM / 华为 / 深澜高校与通用模板';
     }
     setCfgDirty(false);
     renderProfilesSection();
@@ -1565,7 +1566,7 @@
     const p = cloneProfile(initial);
     const ov = p.overrides || {};
     const m = p.matcher || {};
-    const hasOv = !!(ov.preset_id || ov.portal_host || ov.portal_port || ov.portal_scheme || ov.protocol || ov.self_service_url);
+    const hasOv = !!(ov.preset_id || ov.portal_host || ov.portal_port || ov.portal_scheme || ov.protocol || ov.ac_id || ov.self_service_url);
 
     const accOpts = ['<option value="">沿用全局默认顺序</option>'];
     let accMatched = !p.preferred_account;
@@ -1667,12 +1668,19 @@
                   <option value="eportal_legacy" ${ov.protocol === 'eportal_legacy' ? 'selected' : ''}>eportal_legacy</option>
                   <option value="acsetting" ${ov.protocol === 'acsetting' ? 'selected' : ''}>acsetting</option>
                   <option value="drcom" ${ov.protocol === 'drcom' ? 'selected' : ''}>drcom</option>
+                  <option value="srun" ${ov.protocol === 'srun' ? 'selected' : ''}>srun</option>
                 </select>
               </div>
             </div>
-            <div class="ed-field">
-              <label>自助服务网址</label>
-              <input type="text" class="inp full mono" data-pf="self_service_url" value="${esc(ov.self_service_url || '')}" placeholder="留空沿用主配置">
+            <div class="ed-grid2">
+              <div class="ed-field">
+                <label>深澜 ac_id</label>
+                <input type="text" class="inp full mono" data-pf="ac_id" value="${esc(ov.ac_id || '')}" placeholder="留空沿用主配置（默认 1）">
+              </div>
+              <div class="ed-field">
+                <label>自助服务网址</label>
+                <input type="text" class="inp full mono" data-pf="self_service_url" value="${esc(ov.self_service_url || '')}" placeholder="留空沿用主配置">
+              </div>
             </div>
           </div>
         </details>
@@ -1712,6 +1720,7 @@
       if (pr.portal_port) container.querySelector('[data-pf="portal_port"]').value = String(pr.portal_port);
       if (pr.portal_scheme) container.querySelector('[data-pf="portal_scheme"]').value = pr.portal_scheme;
       if (pr.protocol) container.querySelector('[data-pf="protocol"]').value = pr.protocol;
+      if (pr.ac_id && container.querySelector('[data-pf="ac_id"]')) container.querySelector('[data-pf="ac_id"]').value = pr.ac_id;
       if (pr.self_service_url) container.querySelector('[data-pf="self_service_url"]').value = pr.self_service_url;
     });
 
@@ -1775,6 +1784,7 @@
         delete baseOv.portal_port;
         delete baseOv.portal_scheme;
         delete baseOv.protocol;
+        delete baseOv.ac_id;
         delete baseOv.self_service_url;
 
         const portRaw = container.querySelector('[data-pf="portal_port"]').value.trim();
@@ -1794,6 +1804,7 @@
           portal_port: portVal,
           portal_scheme: container.querySelector('[data-pf="portal_scheme"]')?.value || '',
           protocol: container.querySelector('[data-pf="protocol"]')?.value || '',
+          ac_id: container.querySelector('[data-pf="ac_id"]')?.value || '',
           self_service_url: container.querySelector('[data-pf="self_service_url"]')?.value || '',
         });
       }
@@ -2395,11 +2406,11 @@
   function renderDiscoveryResult(r) {
     const box = $('discResultBox');
     box.hidden = false;
-    let title = '未发现 Dr.COM / ePortal 门户';
+    let title = '未发现 Dr.COM / ePortal / 深澜门户';
     let badge = '';
     let action = '';
     if (r.unsupported_vendor) {
-      const vname = r.unsupported_vendor === 'srun' ? '深澜 Srun' : (r.unsupported_vendor === 'ruijie' ? '锐捷 ePortal' : r.unsupported_vendor);
+      const vname = r.unsupported_vendor === 'ruijie' ? '锐捷 ePortal' : r.unsupported_vendor;
       title = `检测到暂不支持的认证系统：${vname}`;
       badge = '<span class="tag warn">暂未内置</span>';
       action = '<button type="button" class="btn ghost sm" id="discExportBtn">导出脱敏诊断</button>';
@@ -2434,6 +2445,7 @@
             js_version: r.js_version || '4.1.3',
             wlan_ac_ip: r.wlan_ac_ip || undefined,
             wlan_ac_name: r.wlan_ac_name || undefined,
+            ac_id: r.ac_id || undefined,
             self_service_url: r.self_service_found ? r.self_service_url : undefined,
           };
           const res = await api('/api/config', { method: 'POST', body: patch });
@@ -3002,6 +3014,7 @@
           send_ipm: $('cfgSendIpm').checked,
           wlan_ac_ip: $('cfgAcIp').value.trim(),
           wlan_ac_name: $('cfgAcName').value.trim(),
+          ac_id: ($('cfgAcId')?.value || '').trim(),
           wlan_user_ip: $('cfgUserIp').value.trim(),
           wlan_user_mac: $('cfgUserMac').value.trim(),
           interval_seconds: Number($('cfgInterval').value) || 60,

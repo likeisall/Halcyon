@@ -1,0 +1,405 @@
+{
+  "schema": 1,
+  "id": "portal_srun",
+  "kind": "portal",
+  "description": "Srun (深澜 srun_bx1) full protocol replay: get_challenge + HMAC-MD5/XXTEA/Base64/SHA-1 exact crypto verification, server client_ip override, custom ac_id, rad_user_info session status, logout, error classification, and self_check.",
+  "cases": [
+    {
+      "id": "srun_login_exact_crypto_and_client_ip_override",
+      "description": "get_challenge returns server client_ip=192.0.2.45 (overriding local 198.51.100.9); srun_portal carries exact reference hmd5, info, chksum",
+      "strict": true,
+      "config": {
+        "protocol": "srun",
+        "ac_id": "1"
+      },
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/cgi-bin/get_challenge",
+          "query_contains": ["username=20260001"],
+          "times": 1,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/javascript; charset=utf-8"
+            },
+            "body_text": "jQuery1124({\"challenge\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"client_ip\":\"192.0.2.45\",\"ecode\":0,\"error\":\"ok\",\"res\":\"ok\",\"srun_ver\":\"SRunCGIAuthIntfSvr V1.18\"})"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/cgi-bin/srun_portal",
+          "query_contains": ["action=login"],
+          "times": 1,
+          "response": {
+            "status": 200,
+            "headers": {
+              "Content-Type": "application/javascript; charset=utf-8"
+            },
+            "body_text": "jQuery1124({\"ecode\":0,\"error\":\"ok\",\"error_msg\":\"\",\"online_ip\":\"192.0.2.45\",\"res\":\"ok\",\"suc_msg\":\"login_ok\",\"username\":\"20260001\"})"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "login",
+          "args": {
+            "account": "20260001",
+            "password": "demo-pass-123",
+            "ip": "198.51.100.9",
+            "mac": "00005e005301"
+          },
+          "expect": {
+            "ok": true,
+            "msg": "登录成功",
+            "ret_code": "0"
+          },
+          "expect_requests": [
+            {
+              "method": "GET",
+              "path": "/cgi-bin/get_challenge",
+              "count": 1,
+              "query": {
+                "username": "20260001",
+                "ip": "198.51.100.9"
+              },
+              "query_keys": ["callback", "_"]
+            },
+            {
+              "method": "GET",
+              "path": "/cgi-bin/srun_portal",
+              "count": 1,
+              "query": {
+                "action": "login",
+                "username": "20260001",
+                "password": "{MD5}8810b3ed21bae41266e3e5a9af9b789a",
+                "ip": "192.0.2.45",
+                "ac_id": "1",
+                "n": "200",
+                "type": "1",
+                "os": "Windows 10",
+                "name": "Windows",
+                "double_stack": "0",
+                "info": "{SRBX1}JCCs7YSI4yUk106/B1lMY73vjSSTPTmEHAyKux/EOqB733G9PFPHq4tiJGT6/7Z5yqBsMyV/FDs9jKL3TvwiLQYIuklMYCAJpavxrvhAhyRpKjb1J65cRXtpmSrAkq8UFEf6VtatwgD=",
+                "chksum": "38f6f38f288b43be77120cb68eae8176d88e1590"
+              },
+              "query_keys": ["callback", "_"]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "srun_login_custom_acid_carrier_and_mobile_terminal",
+      "description": "Custom ac_id=8, carrier suffix @cmcc, terminal_type=2 sends Android os/name and exact second reference vector",
+      "strict": true,
+      "config": {
+        "protocol": "srun",
+        "ac_id": "8",
+        "terminal_type": 2
+      },
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/cgi-bin/get_challenge",
+          "times": 1,
+          "response": {
+            "status": 200,
+            "body_text": "j({\"challenge\":\"abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789\",\"client_ip\":\"\",\"ecode\":0,\"error\":\"ok\",\"res\":\"ok\"})"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/cgi-bin/srun_portal",
+          "times": 1,
+          "response": {
+            "status": 200,
+            "body_text": "j({\"ecode\":0,\"error\":\"ok\",\"res\":\"ok\",\"suc_msg\":\"login_ok\"})"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "login",
+          "args": {
+            "account": "20260002@cmcc",
+            "password": "demo-pass-!@#",
+            "ip": "198.51.100.7",
+            "mac": "00005e005302"
+          },
+          "expect": {
+            "ok": true,
+            "ret_code": "0"
+          },
+          "expect_requests": [
+            {
+              "method": "GET",
+              "path": "/cgi-bin/srun_portal",
+              "count": 1,
+              "query": {
+                "action": "login",
+                "username": "20260002@cmcc",
+                "password": "{MD5}10c07b34b9ffa6babd162927ab2f69aa",
+                "ip": "198.51.100.7",
+                "ac_id": "8",
+                "os": "Android",
+                "name": "Android",
+                "info": "{SRBX1}oi7QTCS6XHG8LWzntH8/mqs7PPe/4bcRHfTg7RyosfVCQ8RDvb3VxOpViMj29wpmSfRcCrU7pZD/LYZh0/4PIwnYUsatPPzZCnauk/bhFdgu9+d55umwdTWDsS6SS7Y2gTr1gZYGXGyXcCEkrE1S8L==",
+                "chksum": "9f40721106ab2f679210814f919130b1afaca33c"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "srun_error_classification_matrix",
+      "description": "Maps E2553 (Hard), E2616 (Hard/4), E2532 (Soft/3), ip_already_online_error (AlreadyOnline/2), and online_num_error (device limit)",
+      "strict": true,
+      "config": {
+        "protocol": "srun",
+        "ac_id": "1"
+      },
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/cgi-bin/get_challenge",
+          "response": {
+            "status": 200,
+            "body_text": "j({\"challenge\":\"0123456789abcdef\",\"client_ip\":\"192.0.2.45\",\"ecode\":0,\"error\":\"ok\"})"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/cgi-bin/srun_portal",
+          "times": 1,
+          "response": {
+            "status": 200,
+            "body_text": "j({\"ecode\":\"E2553\",\"error\":\"login_error\",\"error_msg\":\"E2553: Password is error.\",\"res\":\"E2553: Password is error.\"})"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/cgi-bin/srun_portal",
+          "times": 1,
+          "response": {
+            "status": 200,
+            "body_text": "j({\"ecode\":\"E2616\",\"error\":\"login_error\",\"error_msg\":\"E2616: Arrearage users.\" ,\"res\":\"E2616\"})"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/cgi-bin/srun_portal",
+          "times": 1,
+          "response": {
+            "status": 200,
+            "body_text": "j({\"ecode\":\"E2532\",\"error\":\"login_error\",\"error_msg\":\"E2532: The two authentication Interval cannot be less than 10 seconds.\"})"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/cgi-bin/srun_portal",
+          "times": 1,
+          "response": {
+            "status": 200,
+            "body_text": "j({\"ecode\":0,\"error\":\"ok\",\"res\":\"ok\",\"suc_msg\":\"ip_already_online_error\"})"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/cgi-bin/srun_portal",
+          "times": 1,
+          "response": {
+            "status": 200,
+            "body_text": "j({\"ecode\":0,\"error\":\"online_num_error\",\"error_msg\":\"online_num_error\"})"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "login",
+          "note": "E2553 wrong password => Hard",
+          "args": { "account": "20260001", "password": "demo-pass-123", "ip": "192.0.2.45", "mac": "00005e005301" },
+          "expect": { "ok": false, "ret_code": "1", "failure_kind": "Hard", "msg~": "密码错误" }
+        },
+        {
+          "op": "login",
+          "note": "E2616 arrearage => Hard (ret_code 4)",
+          "args": { "account": "20260001", "password": "demo-pass-123", "ip": "192.0.2.45", "mac": "00005e005301" },
+          "expect": { "ok": false, "ret_code": "4", "failure_kind": "Hard", "msg~": "欠费" }
+        },
+        {
+          "op": "login",
+          "note": "E2532 interval too short => Soft",
+          "args": { "account": "20260001", "password": "demo-pass-123", "ip": "192.0.2.45", "mac": "00005e005301" },
+          "expect": { "ok": false, "ret_code": "3", "failure_kind": "Soft", "msg~": "间隔过短" }
+        },
+        {
+          "op": "login",
+          "note": "ip_already_online_error => AlreadyOnline",
+          "args": { "account": "20260001", "password": "demo-pass-123", "ip": "192.0.2.45", "mac": "00005e005301" },
+          "expect": { "ok": false, "ret_code": "2", "failure_kind": "AlreadyOnline", "msg~": "已在线" }
+        },
+        {
+          "op": "login",
+          "note": "online_num_error => device limit Soft",
+          "args": { "account": "20260001", "password": "demo-pass-123", "ip": "192.0.2.45", "mac": "00005e005301" },
+          "expect": { "ok": false, "ret_code": "3", "failure_kind": "Soft", "msg~": "online_num_error" }
+        }
+      ]
+    },
+    {
+      "id": "srun_session_status_and_logout",
+      "description": "rad_user_info online/offline parsing, logout resolves username from rad_user_info, and self_check verifies get_challenge",
+      "strict": true,
+      "config": {
+        "protocol": "srun",
+        "ac_id": "2"
+      },
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/cgi-bin/rad_user_info",
+          "times": 2,
+          "response": {
+            "status": 200,
+            "body_text": "j({\"error\":\"ok\",\"user_name\":\"20260001\",\"online_ip\":\"192.0.2.45\",\"online_ipv6\":\"2001:db8::45\",\"sum_bytes\":5242880,\"sum_seconds\":7200,\"add_time\":1000000,\"keepalive_time\":1001800})"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/cgi-bin/srun_portal",
+          "query_contains": ["action=logout"],
+          "times": 1,
+          "response": {
+            "status": 200,
+            "body_text": "j({\"ecode\":0,\"error\":\"ok\",\"res\":\"ok\",\"suc_msg\":\"logout_ok\"})"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/cgi-bin/rad_user_info",
+          "times": 2,
+          "response": {
+            "status": 200,
+            "body_text": "j({\"error\":\"not_online_error\",\"online_ip\":\"192.0.2.45\"})"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/cgi-bin/get_challenge",
+          "times": 1,
+          "response": {
+            "status": 200,
+            "body_text": "j({\"challenge\":\"0123456789abcdef\",\"client_ip\":\"192.0.2.45\",\"ecode\":0,\"error\":\"ok\",\"srun_ver\":\"SRunCGIAuthIntfSvr V1.18\"})"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "session_status",
+          "expect": {
+            "session": {
+              "online": true,
+              "uid": "20260001",
+              "used_flow_kb": 5120,
+              "used_time_minutes": 120,
+              "session_duration_sec": 1800,
+              "ipv4": "192.0.2.45",
+              "ipv6": "2001:db8::45"
+            }
+          }
+        },
+        {
+          "op": "logout",
+          "note": "Online logout queries rad_user_info then sends action=logout with resolved username & ip",
+          "args": { "ip": "198.51.100.1", "mac": "00005e005301" },
+          "expect": { "ok": true, "msg": "注销成功", "ret_code": "0" },
+          "expect_requests": [
+            {
+              "method": "GET",
+              "path": "/cgi-bin/srun_portal",
+              "count": 1,
+              "query": {
+                "action": "logout",
+                "ac_id": "2",
+                "ip": "192.0.2.45",
+                "username": "20260001"
+              }
+            }
+          ]
+        },
+        {
+          "op": "session_status",
+          "expect": {
+            "session": {
+              "online": false,
+              "uid": ""
+            }
+          }
+        },
+        {
+          "op": "logout",
+          "note": "Already offline logout short-circuits cleanly without extra srun_portal call",
+          "args": { "ip": "192.0.2.45", "mac": "00005e005301" },
+          "expect": { "ok": true, "msg~": "未在线" },
+          "expect_requests": [
+            {
+              "method": "GET",
+              "path": "/cgi-bin/srun_portal",
+              "none": true
+            }
+          ]
+        },
+        {
+          "op": "self_check",
+          "expect": { "issues#": 0 }
+        }
+      ]
+    },
+    {
+      "id": "srun_challenge_failure_and_self_check_warnings",
+      "description": "Empty challenge returns explicit error; invalid ac_id and unreachable challenge surface in self_check",
+      "strict": true,
+      "config": {
+        "protocol": "srun",
+        "ac_id": "bad_id",
+        "account_prefix": ",0,"
+      },
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/cgi-bin/get_challenge",
+          "times": 1,
+          "response": {
+            "status": 200,
+            "body_text": "j({\"challenge\":\"\",\"error\":\"get_challenge_error\",\"error_msg\":\"challenge unavailable\"})"
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/cgi-bin/get_challenge",
+          "times": 1,
+          "response": {
+            "status": 502,
+            "body_text": "Bad Gateway"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "op": "login",
+          "args": { "account": "20260001", "password": "demo-pass-123", "ip": "192.0.2.45", "mac": "00005e005301" },
+          "expect": { "error~": "challenge unavailable" }
+        },
+        {
+          "op": "self_check",
+          "expect": {
+            "issues#": 3,
+            "issues~": ["ac_id", "account_prefix", "HTTP 502"]
+          }
+        }
+      ]
+    }
+  ]
+}

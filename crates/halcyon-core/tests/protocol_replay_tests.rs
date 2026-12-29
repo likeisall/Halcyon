@@ -25,7 +25,7 @@ use halcyon_core::config::Config;
 use halcyon_core::netaddr::NetInfoProvider;
 use halcyon_core::portal::discovery::{discover_with_agents, DiscoveryOptions};
 use halcyon_core::portal::{
-    classify, parse_legacy_response, Adapter, DrComAdapter, LoginRequest, PortalResult,
+    classify, create_adapter, parse_legacy_response, LoginRequest, PortalResult,
 };
 use halcyon_core::probe::Prober;
 use halcyon_core::selfservice::{resolve_url, SelfServiceClient};
@@ -808,6 +808,7 @@ const CONFIG_KEYS: &[&str] = &[
     "wlan_user_mac",
     "wlan_ac_ip",
     "wlan_ac_name",
+    "ac_id",
     "js_version",
     "hard_fail_patterns",
     "self_service_url",
@@ -897,7 +898,7 @@ fn exec_portal(ctx: &CaseCtx<'_>, step: &Step) -> Result<Value, String> {
         .get("status_port")
         .and_then(Value::as_u64)
         .map_or(port, |p| p as u16);
-    let adapter = || DrComAdapter::new(cfg.clone(), Some(fast_loopback_agent(cfg.insecure_tls)), status_port);
+    let adapter = || create_adapter(&cfg, Some(fast_loopback_agent(cfg.insecure_tls)), status_port);
     match step.op.as_str() {
         "login" => {
             check_args(step, &["account", "password", "ip", "mac"])?;
@@ -1268,8 +1269,11 @@ fn privacy_violations(text: &str) -> Vec<String> {
     let pwd_re = Regex::new(r#"(?i)(?:password|upass|user_password)(?:"\s*:\s*"|=)([^&\s"\\]*)"#).unwrap();
     for c in pwd_re.captures_iter(text) {
         let p = &c[1];
-        // Allow demo-pass-*, masked ***, and Dr.COM's neutral hardcoded logout constant `123`.
-        if !(p.is_empty() || p.starts_with("demo-pass-") || p == "***" || p == "123") {
+        // Allow demo-pass-*, masked ***, Srun {MD5}<32hex> digest, and Dr.COM's neutral hardcoded logout constant `123`.
+        let is_srun_md5 = p
+            .strip_prefix("{MD5}")
+            .is_some_and(|h| h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+        if !(p.is_empty() || p.starts_with("demo-pass-") || p == "***" || p == "123" || is_srun_md5) {
             v.push(format!("password-like value `{p}` (only `demo-pass-*` allowed)"));
         }
     }

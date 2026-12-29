@@ -1,4 +1,5 @@
 pub mod discovery;
+pub mod srun;
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -8,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
-use crate::config::{Config, PROTO_ACSETTING, PROTO_DRCOM, PROTO_EPORTAL_LEGACY};
+use crate::config::{Config, PROTO_ACSETTING, PROTO_DRCOM, PROTO_EPORTAL_LEGACY, PROTO_SRUN};
+pub use srun::SrunAdapter;
 use crate::util::{
     build_http_agent, build_query, decode_with_charset, extract_charset, format_mac_dash,
     ipv4_to_hex, loose_i32, loose_i64, loose_string, now_unix_secs, random_u32, read_limited_bytes,
@@ -58,8 +60,8 @@ pub struct LoginRequest<'a> {
     pub mac: &'a str,
 }
 
-/// Unified portal protocol adapter abstraction (Dr.COM/Huawei variants today;
-/// Srun / Ruijie adapters can be added later without changing engine code).
+/// Unified portal protocol adapter abstraction (Dr.COM/Huawei and Srun variants today;
+/// Ruijie adapter can be added without changing engine code).
 pub trait Adapter: Send + Sync {
     fn name(&self) -> &'static str;
     fn login(&self, req: &LoginRequest<'_>) -> Result<PortalResult, String>;
@@ -80,7 +82,11 @@ pub fn default_portal_agent(insecure_tls: bool) -> ureq::Agent {
 }
 
 pub fn create_adapter(cfg: &Config, agent: Option<ureq::Agent>, status_port: u16) -> Box<dyn Adapter> {
-    Box::new(DrComAdapter::new(cfg.clone(), agent, status_port))
+    if cfg.protocol.eq_ignore_ascii_case(PROTO_SRUN) {
+        Box::new(SrunAdapter::new(cfg.clone(), agent))
+    } else {
+        Box::new(DrComAdapter::new(cfg.clone(), agent, status_port))
+    }
 }
 
 pub fn classify(cfg: &Config, res: &PortalResult) -> FailureKind {
@@ -124,6 +130,7 @@ pub fn is_device_limit_error(res: &PortalResult) -> bool {
         "limit exceeded",
         "too many",
         "online limit",
+        "online_num_error",
         "already logged in on another",
         "ip数超限",
         "账号已在其他",
@@ -432,7 +439,7 @@ impl DrComAdapter {
     }
 }
 
-fn read_response(resp: ureq::Response) -> Result<(u16, Option<String>, String), String> {
+pub(crate) fn read_response(resp: ureq::Response) -> Result<(u16, Option<String>, String), String> {
     let status = resp.status();
     let loc = resp.header("Location").map(|s| s.to_string());
     let charset = extract_charset(resp.header("Content-Type"));

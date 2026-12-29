@@ -16,6 +16,32 @@
     "notes": "适用于大多数新版 Dr.COM ePortal，支持 loadConfig 自动识别账号前缀。"
   },
   {
+    "id": "generic-srun",
+    "name": "通用深澜 Srun4K（HTTP）",
+    "campus": "自动探测 / 手动填写",
+    "vendor": "Srun",
+    "tier": "srun",
+    "protocol": "srun",
+    "portal_scheme": "http",
+    "portal_host": "",
+    "portal_port": 80,
+    "ac_id": "1",
+    "notes": "适用于主流深澜 Srun3K/4K（srun_bx1）校园网，点击「自动探测门户」可自动识别门户地址与 ac_id。"
+  },
+  {
+    "id": "generic-srun-https",
+    "name": "通用深澜 Srun4K（HTTPS）",
+    "campus": "自动探测 / 手动填写",
+    "vendor": "Srun",
+    "tier": "srun",
+    "protocol": "srun",
+    "portal_scheme": "https",
+    "portal_host": "",
+    "portal_port": 443,
+    "ac_id": "1",
+    "notes": "适用于启用 HTTPS 的深澜 Srun4K 校园网，若高校使用自签名证书可开启「忽略 HTTPS 证书校验」。"
+  },
+  {
     "id": "tust",
     "name": "天津科技大学",
     "campus": "通用",

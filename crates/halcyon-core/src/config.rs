@@ -19,6 +19,7 @@ pub const PROTO_EPORTAL: &str = "eportal";
 pub const PROTO_EPORTAL_LEGACY: &str = "eportal_legacy";
 pub const PROTO_ACSETTING: &str = "acsetting";
 pub const PROTO_DRCOM: &str = "drcom";
+pub const PROTO_SRUN: &str = "srun";
 
 fn is_false(v: &bool) -> bool {
     !*v
@@ -50,6 +51,8 @@ pub struct Config {
     pub wlan_ac_ip: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub wlan_ac_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ac_id: String,
     pub js_version: String,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub carriers: BTreeMap<String, String>,
@@ -131,6 +134,7 @@ impl Default for Config {
             wlan_user_mac: String::new(),
             wlan_ac_ip: String::new(),
             wlan_ac_name: String::new(),
+            ac_id: String::new(),
             js_version: "4.1.3".to_string(),
             carriers: BTreeMap::new(),
             probe_urls: default_probe_urls(),
@@ -223,6 +227,7 @@ pub struct ConfigPatch {
     pub wlan_user_mac: Option<String>,
     pub wlan_ac_ip: Option<String>,
     pub wlan_ac_name: Option<String>,
+    pub ac_id: Option<String>,
     pub js_version: Option<String>,
     pub carriers: Option<BTreeMap<String, String>>,
     pub probe_urls: Option<Vec<String>>,
@@ -278,6 +283,7 @@ impl ConfigPatch {
         set_if!(wlan_user_mac);
         set_if!(wlan_ac_ip);
         set_if!(wlan_ac_name);
+        set_if!(ac_id);
         set_if!(js_version);
         set_if!(carriers);
         set_if!(probe_urls);
@@ -336,13 +342,18 @@ impl Config {
                 PROTO_EPORTAL_LEGACY,
                 PROTO_ACSETTING,
                 PROTO_DRCOM,
+                PROTO_SRUN,
             ],
             PROTO_EPORTAL,
         );
 
         if self.portal_port == 0 {
-            self.portal_port = if self.protocol == PROTO_DRCOM {
-                80
+            self.portal_port = if self.protocol == PROTO_DRCOM || self.protocol == PROTO_SRUN {
+                if self.portal_scheme == "https" {
+                    443
+                } else {
+                    80
+                }
             } else if self.portal_scheme == "https" {
                 802
             } else {
@@ -418,6 +429,7 @@ impl Config {
         self.wlan_user_mac = self.wlan_user_mac.trim().to_string();
         self.wlan_ac_ip = self.wlan_ac_ip.trim().to_string();
         self.wlan_ac_name = self.wlan_ac_name.trim().to_string();
+        self.ac_id = self.ac_id.trim().to_string();
         self.self_service_url = normalize_self_service_url(&self.self_service_url);
         normalize_profiles(&mut self.profiles);
         normalize_quiet_windows(&mut self.quiet_windows);
@@ -495,6 +507,7 @@ impl Config {
             self.http_method = p.http_method.clone();
         }
         self.send_ipm = p.send_ipm;
+        self.ac_id = p.ac_id.clone();
         if !p.js_version.is_empty() {
             self.js_version = p.js_version.clone();
         }

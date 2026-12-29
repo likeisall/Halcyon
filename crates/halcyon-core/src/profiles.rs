@@ -132,6 +132,8 @@ pub struct PortalOverrides {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wlan_ac_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ac_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub self_service_url: Option<String>,
 }
 
@@ -150,6 +152,7 @@ impl PortalOverrides {
         trim_opt_non_empty(&mut self.http_method);
         trim_opt_non_empty(&mut self.wlan_ac_ip);
         trim_opt_non_empty(&mut self.wlan_ac_name);
+        trim_opt_non_empty(&mut self.ac_id);
         trim_opt_non_empty(&mut self.self_service_url);
     }
 
@@ -167,6 +170,7 @@ impl PortalOverrides {
             && self.terminal_type.is_none()
             && self.wlan_ac_ip.is_none()
             && self.wlan_ac_name.is_none()
+            && self.ac_id.is_none()
             && self.self_service_url.is_none()
     }
 
@@ -230,6 +234,11 @@ impl PortalOverrides {
         if let Some(ref v) = self.wlan_ac_name {
             if !v.trim().is_empty() {
                 cfg.wlan_ac_name = v.trim().to_string();
+            }
+        }
+        if let Some(ref v) = self.ac_id {
+            if !v.trim().is_empty() {
+                cfg.ac_id = v.trim().to_string();
             }
         }
         if let Some(ref v) = self.self_service_url {

@@ -613,9 +613,15 @@ fn cmd_discover(data_dir: &Path, flags: &Flags) -> i32 {
         print_json(&res);
     } else {
         if res.portal_found {
+            let extra = if res.protocol == "srun" {
+                let ac = if res.ac_id.is_empty() { "1" } else { res.ac_id.as_str() };
+                format!("ac_id={ac}")
+            } else {
+                format!("前缀={}", res.account_prefix)
+            };
             println!(
-                "已发现门户：{}://{}:{}（协议={}，前缀={}）",
-                res.portal_scheme, res.portal_host, res.portal_port, res.protocol, res.account_prefix
+                "已发现门户：{}://{}:{}（协议={}，{}）",
+                res.portal_scheme, res.portal_host, res.portal_port, res.protocol, extra
             );
             if !res.matched_preset_name.is_empty() {
                 println!("匹配预设：{}", res.matched_preset_name);
@@ -623,7 +629,7 @@ fn cmd_discover(data_dir: &Path, flags: &Flags) -> i32 {
         } else if !res.unsupported_vendor.is_empty() {
             println!("检测到暂不支持的认证系统：{}", res.unsupported_vendor);
         } else {
-            println!("未发现 Dr.COM / ePortal 门户。");
+            println!("未发现 Dr.COM / ePortal / 深澜门户。");
         }
         if res.self_service_found {
             println!("自助服务：{}", res.self_service_url);

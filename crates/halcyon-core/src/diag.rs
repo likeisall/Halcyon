@@ -23,6 +23,8 @@ pub struct RedactedConfig {
     pub has_wlan_user_mac: bool,
     pub has_wlan_ac_ip: bool,
     pub has_wlan_ac_name: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ac_id: String,
     pub js_version: String,
     pub interval_seconds: i32,
     pub login_retry_count: i32,
@@ -340,6 +342,7 @@ pub fn build_bundle(
             has_wlan_user_mac: !cfg.wlan_user_mac.is_empty(),
             has_wlan_ac_ip: !cfg.wlan_ac_ip.is_empty(),
             has_wlan_ac_name: !cfg.wlan_ac_name.is_empty(),
+            ac_id: cfg.ac_id.clone(),
             js_version: cfg.js_version.clone(),
             interval_seconds: cfg.interval_seconds,
             login_retry_count: cfg.login_retry_count,
