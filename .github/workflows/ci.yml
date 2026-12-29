@@ -165,6 +165,9 @@ jobs:
       - name: Verify Scoop & Winget manifest generator
         run: python3 tools/gen_manifests.py --verify
 
+      - name: Verify CHANGELOG.md & release notes generator
+        run: python3 tools/gen_release_notes.py --verify
+
   linux:
     name: Linux Headless (clippy + test + release)
     runs-on: ubuntu-latest

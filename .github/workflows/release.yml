@@ -170,6 +170,15 @@ jobs:
           print(f"Packed {dst}")
           PY
 
+      - name: Generate Release Notes from CHANGELOG.md
+        run: |
+          python3 tools/gen_release_notes.py \
+            --tag "${{ github.ref_name }}" \
+            --sums release-out/SHA256SUMS.txt \
+            --repo "${{ github.repository }}" \
+            --out release-out/RELEASE_NOTES.md
+          cat release-out/RELEASE_NOTES.md
+
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -184,11 +193,12 @@ jobs:
           )
           if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload "$TAG" "${FILES[@]}" --clobber --repo "${{ github.repository }}"
+            gh release edit "$TAG" --title "Halcyon $TAG" --notes-file release-out/RELEASE_NOTES.md --repo "${{ github.repository }}"
           else
             gh release create "$TAG" "${FILES[@]}" \
               --repo "${{ github.repository }}" \
               --title "Halcyon $TAG" \
-              --generate-notes
+              --notes-file release-out/RELEASE_NOTES.md
           fi
 
       - name: Sync Scoop bucket manifest (bucket/halcyon.json)
