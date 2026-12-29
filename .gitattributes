@@ -1,0 +1,3 @@
+# Keep Linux/OpenWrt scripts and service units strictly LF across Windows/Linux checkouts.
+deploy/linux/* text eol=lf
+*.sh text eol=lf
