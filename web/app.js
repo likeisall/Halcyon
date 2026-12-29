@@ -756,7 +756,7 @@
     }
     pVal.title = pVal.textContent;
 
-    $('pModeTag').textContent = state.mode === 'service' ? '服务' : '';
+    $('pModeTag').textContent = state.mode === 'service' ? `v${state.version} · 服务` : `v${state.version}`;
     renderSwitchLists();
     notifyPanelResize();
   }
@@ -2951,6 +2951,7 @@
       b.addEventListener('click', () => switchTab(b.dataset.tab));
     });
     $('navSettingsBtn')?.addEventListener('click', () => switchTab('settings'));
+    $('brandVer')?.addEventListener('click', () => switchTab('settings', 'system'));
     $('sideStatusBtn')?.addEventListener('click', () => switchTab('status'));
     $('settingsSubNav')?.querySelectorAll('button[data-sub]').forEach((b) => {
       b.addEventListener('click', () => switchSettingsSub(b.dataset.sub));
@@ -3703,6 +3704,7 @@
         renderPanel();
         renderLowBalanceUi();
       } else {
+        if ($('brandVer')) $('brandVer').textContent = `v${state.version}`;
         $('wModeBadge').hidden = state.mode !== 'service';
         if (b.presets_meta) {
           state.presetsMeta = b.presets_meta;

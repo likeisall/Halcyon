@@ -696,10 +696,24 @@ select.inp {
 
 .side-foot {
   flex: none;
-  padding: 8px 10px 10px;
+  padding: 6px 10px 10px;
   display: flex;
   flex-direction: column;
   gap: 7px;
+}
+.side-ver {
+  align-self: flex-start;
+  padding: 2px 10px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--faint);
+  letter-spacing: 0.01em;
+  transition: color .14s var(--ease), background .14s var(--ease);
+}
+.side-ver:hover {
+  color: var(--muted);
+  background: var(--nav-hover);
 }
 .side-settings-card {
   width: 100%;
