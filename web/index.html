@@ -253,6 +253,21 @@
             </div></div>
           </div>
 
+          <div class="row profile-status-row" id="sProfileRow">
+            <div class="who">
+              <div class="name">网络情境</div>
+              <div class="sub mono" id="sProfileNetSub">正在读取网络特征…</div>
+            </div>
+            <div class="profile-val-grp">
+              <span class="val" id="sProfileVal">默认配置</span>
+              <span class="tag xs" id="sProfileTag" hidden></span>
+            </div>
+            <div class="profile-acts">
+              <button type="button" class="btn ghost xs" id="sProfileSilentBtn">设为静默</button>
+              <button type="button" class="btn ghost xs" id="sProfileCreateBtn">按此网建规则</button>
+            </div>
+          </div>
+
           <button type="button" class="row row-btn" id="sPortalRow">
             <div class="who">
               <div class="name">认证门户</div>
@@ -442,6 +457,33 @@
               </div>
             </div>
             <div class="inline-panel" id="discResultBox" hidden></div>
+          </div>
+
+          <div class="sec-head">
+            <span class="sec-label">多网络情境</span>
+            <div class="inline-grp">
+              <button type="button" class="text" id="profRefreshNetBtn">刷新当前网络</button>
+              <button type="button" class="btn ghost sm" id="profAddBtn">＋ 新增情境</button>
+            </div>
+          </div>
+          <div class="list" id="profCard">
+            <div class="row pref">
+              <div class="who">
+                <div class="name">仅在已匹配情境下启用守护</div>
+                <div class="sub">关闭时未匹配网络走主配置；开启后只认下方校园网情境，其余一律静默</div>
+              </div>
+              <div class="bool-seg" data-for="cfgProfilesOnlyMatched" role="radiogroup" aria-label="仅在已匹配情境下启用守护">
+                <input type="checkbox" id="cfgProfilesOnlyMatched" hidden>
+                <button type="button" role="radio" aria-checked="false" data-val="0">关闭</button>
+                <button type="button" role="radio" aria-checked="false" data-val="1">开启</button>
+              </div>
+            </div>
+            <div id="profList"></div>
+          </div>
+          <div class="fold" id="profNewFold">
+            <div class="fold-inner">
+              <div class="list editor-card" id="profNewCard"></div>
+            </div>
           </div>
 
           <div class="sec-head">

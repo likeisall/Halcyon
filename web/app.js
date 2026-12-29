@@ -201,6 +201,7 @@
     status: null,
     session: null,
     config: null,
+    network: null,
     accounts: [],
     accountsWarning: null,
     carrierOptions: [['校园网', ''], ['中国联通', '@unicom'], ['中国移动', '@cmcc'], ['中国电信', '@telecom']],
@@ -222,11 +223,162 @@
     sparkOpen: false,
     editingIdx: -1,
     addingNew: false,
+    profEditingIdx: -1,
+    profAddingNew: false,
     lastDiscovery: null,
     updateUrl: '',
     cfgDirty: false,
     dragIdx: -1,
   };
+
+  // Serialized queue for partial /api/config PATCHes (theme/accent/scale/profiles/toggles)
+  let cfgPatchQueue = Promise.resolve();
+  function saveConfigPatch(patch) {
+    const run = cfgPatchQueue.then(async () => {
+      const res = await api('/api/config', { method: 'POST', body: patch });
+      if (res && res.config) state.config = res.config;
+      return res;
+    });
+    cfgPatchQueue = run.catch(() => {});
+    return run;
+  }
+
+  function parseCsvList(str) {
+    const out = [];
+    const seen = new Set();
+    for (const raw of String(str || '').split(/[,，;；\n]+/)) {
+      const s = raw.trim();
+      if (!s) continue;
+      const key = s.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(s);
+    }
+    return out;
+  }
+
+  function suggestSubnetCidr(ip) {
+    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(String(ip || '').trim());
+    if (!m) return '';
+    const octs = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+    if (octs.some((n) => n < 0 || n > 255)) return '';
+    return `${octs[0]}.${octs[1]}.${octs[2]}.0/24`;
+  }
+
+  function formatNetworkSummary(net) {
+    if (!net) return '正在读取网络特征…';
+    const parts = [];
+    if (net.ssids?.length) parts.push(`Wi-Fi: ${net.ssids[0]}`);
+    if (net.gateways?.length) parts.push(`网关 ${net.gateways[0]}`);
+    else if (net.ipv4s?.length) parts.push(`IP ${net.ipv4s[0]}`);
+    if (!net.ssids?.length && net.adapters?.length) parts.push(net.adapters[0]);
+    return parts.length ? parts.join(' · ') : '暂未检测到网络特征';
+  }
+
+  async function refreshNetworkSnapshot(silentErr = true) {
+    try {
+      const net = await api('/api/network');
+      if (net && typeof net === 'object') {
+        state.network = {
+          ssids: Array.isArray(net.ssids) ? net.ssids : [],
+          gateways: Array.isArray(net.gateways) ? net.gateways : [],
+          ipv4s: Array.isArray(net.ipv4s) ? net.ipv4s : [],
+          adapters: Array.isArray(net.adapters) ? net.adapters : [],
+          dns_suffixes: Array.isArray(net.dns_suffixes) ? net.dns_suffixes : [],
+        };
+        if (!IS_PANEL) renderStatusProfileRow();
+      }
+      return state.network;
+    } catch (e) {
+      if (!silentErr) toast(e.message);
+      return state.network;
+    }
+  }
+
+  function getProfiles() {
+    return Array.isArray(state.config?.profiles) ? state.config.profiles : [];
+  }
+
+  function cloneProfile(p) {
+    return {
+      id: String(p?.id || ''),
+      name: String(p?.name || ''),
+      enabled: p?.enabled !== false,
+      silent: !!p?.silent,
+      matcher: {
+        ssids: Array.isArray(p?.matcher?.ssids) ? [...p.matcher.ssids] : [],
+        gateways: Array.isArray(p?.matcher?.gateways) ? [...p.matcher.gateways] : [],
+        subnets: Array.isArray(p?.matcher?.subnets) ? [...p.matcher.subnets] : [],
+        adapters: Array.isArray(p?.matcher?.adapters) ? [...p.matcher.adapters] : [],
+      },
+      preferred_account: String(p?.preferred_account || ''),
+      overrides: cleanOverrides(p?.overrides),
+    };
+  }
+
+  function cleanOverrides(ov) {
+    const out = {};
+    if (!ov || typeof ov !== 'object') return out;
+    const strKeys = ['preset_id', 'protocol', 'portal_scheme', 'portal_host', 'account_prefix',
+      'http_method', 'wlan_ac_ip', 'wlan_ac_name', 'self_service_url'];
+    for (const k of strKeys) {
+      if (typeof ov[k] === 'string' && ov[k].trim() !== '') out[k] = ov[k].trim();
+    }
+    if (ov.portal_port !== null && ov.portal_port !== undefined && ov.portal_port !== '') {
+      const port = Number(ov.portal_port);
+      if (Number.isInteger(port) && port >= 1 && port <= 65535) out.portal_port = port;
+    }
+    if (typeof ov.insecure_tls === 'boolean') out.insecure_tls = ov.insecure_tls;
+    if (typeof ov.send_ipm === 'boolean') out.send_ipm = ov.send_ipm;
+    if (Number.isInteger(ov.login_method)) out.login_method = ov.login_method;
+    if (Number.isInteger(ov.terminal_type)) out.terminal_type = ov.terminal_type;
+    return out;
+  }
+
+  function makeProfileId(name, list) {
+    const used = new Set((list || []).map((p) => String(p.id || '').toLowerCase()));
+    const base = String(name || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 28) || 'profile';
+    if (!used.has(base)) return base;
+    let n = 2;
+    while (used.has(`${base}-${n}`)) n++;
+    return `${base}-${n}`;
+  }
+
+  function findMatchedSilentProfile() {
+    const st = state.status;
+    if (!st || !st.profile_silent || !st.active_profile_id) return null;
+    const list = getProfiles();
+    const idx = list.findIndex((p) => p.id === st.active_profile_id && p.silent);
+    return idx >= 0 ? { index: idx, profile: list[idx] } : null;
+  }
+
+  function buildPrefillFromNetwork(net) {
+    const ssids = Array.isArray(net?.ssids) ? net.ssids.filter(Boolean) : [];
+    const gateways = Array.isArray(net?.gateways) ? net.gateways.filter(Boolean) : [];
+    const ipv4s = Array.isArray(net?.ipv4s) ? net.ipv4s.filter(Boolean) : [];
+    const adapters = Array.isArray(net?.adapters) ? net.adapters.filter(Boolean) : [];
+    const subnets = [];
+    const seenSub = new Set();
+    for (const ip of ipv4s) {
+      const cidr = suggestSubnetCidr(ip);
+      if (cidr && !seenSub.has(cidr)) { seenSub.add(cidr); subnets.push(cidr); }
+    }
+    const name = ssids[0] || (gateways[0] ? `网络 ${gateways[0]}` : (subnets[0] ? `网段 ${subnets[0]}` : (adapters[0] || '')));
+    const useAdapters = (!ssids.length && !gateways.length && !subnets.length && adapters.length) ? [adapters[0]] : [];
+    return {
+      id: '',
+      name,
+      enabled: true,
+      silent: false,
+      matcher: { ssids, gateways, subnets, adapters: useAdapters },
+      preferred_account: '',
+      overrides: {},
+    };
+  }
 
   let readySent = false;
   let lastPanelH = 0;
@@ -289,6 +441,7 @@
       try {
         state.status = JSON.parse(e.data);
         renderAllStatus();
+        if (!IS_PANEL && state.profEditingIdx < 0 && !state.profAddingNew) renderProfilesSection();
       } catch (_) {}
     });
     es.addEventListener('session', (e) => {
@@ -304,7 +457,10 @@
         state.accountsWarning = d.warning || null;
         if (d.carrier_options) state.carrierOptions = d.carrier_options;
         renderSwitchLists();
-        if (!IS_PANEL) renderAccountsTab();
+        if (!IS_PANEL) {
+          renderAccountsTab();
+          if (state.profEditingIdx < 0 && !state.profAddingNew) renderProfilesSection();
+        }
       } catch (_) {}
     });
     es.addEventListener('config', (e) => {
@@ -313,7 +469,14 @@
         applyTheme(state.config.ui_theme || 'light');
         if (state.config.ui_accent) applyAccent(state.config.ui_accent);
         if (state.config.ui_font_scale) applyScale(state.config.ui_font_scale);
-        if (!state.cfgDirty && !IS_PANEL) fillConfigForm();
+        if (!IS_PANEL) {
+          if (!state.cfgDirty) fillConfigForm();
+          else {
+            $('cfgProfilesOnlyMatched').checked = !!state.config.profiles_only_matched;
+            syncBoolSeg('cfgProfilesOnlyMatched');
+          }
+          if (state.profEditingIdx < 0 && !state.profAddingNew) renderProfilesSection();
+        }
         renderAllStatus();
         if (!IS_PANEL) renderSelfService();
       } catch (_) {}
@@ -407,6 +570,8 @@
     if (st.state === 'failed' && st.cooldown_sec > 0) subParts.push(`${st.cooldown_sec}s 后重试`);
     else if (st.state === 'online' && state.session?.session_duration_sec > 0) subParts.push(`已在线 ${fmtDuration(state.session.session_duration_sec)}`);
     else if (st.state === 'paused') subParts.push('已暂停自动守护');
+    else if (st.state === 'silent') subParts.push('非校园网自动免打扰');
+    if (st.state !== 'silent' && st.active_profile_name) subParts.push(st.active_profile_name);
     $('pStateSub').textContent = subParts.join(' · ');
 
     const btn = $('pActionBtn');
@@ -415,6 +580,9 @@
       btn.className = 'btn ghost sm';
     } else if (st.state === 'reconnecting') {
       btn.textContent = '连接中…';
+      btn.className = 'btn ghost sm';
+    } else if (st.state === 'silent') {
+      btn.textContent = '重测';
       btn.className = 'btn ghost sm';
     } else {
       btn.textContent = '登录';
@@ -434,6 +602,10 @@
       const first = st.last_attempts[0];
       pVal.textContent = `${first.name ? first.name + '：' : ''}${first.reason}`;
       pVal.className = 'v err';
+    } else if (st.state === 'silent') {
+      pKey.textContent = '情境';
+      pVal.textContent = st.active_profile_name || '仅匹配模式 · 静默';
+      pVal.className = 'v muted';
     } else if (st.state === 'nocampus' && !st.portal) {
       pKey.textContent = '门户';
       pVal.textContent = '未配置';
@@ -515,7 +687,11 @@
     if (st.state === 'failed' && st.cooldown_sec > 0) subs.push(`${st.cooldown_sec} 秒后自动重试`);
     else if (st.state === 'online') subs.push(`自动守护中 · 兜底 ${st.interval}s`);
     else if (st.state === 'paused') subs.push('点击「登录」恢复自动守护');
-    else if (st.state === 'nocampus') subs.push(st.portal ? '门户暂不可达，已静默等待' : '请先在设置中配置门户地址');
+    else if (st.state === 'silent') {
+      subs.push(st.profile_reason || (st.active_profile_name
+        ? `已匹配静默情境「${st.active_profile_name}」，离开校园网自动免打扰`
+        : '非校园网静默模式，已停止探活与认证'));
+    } else if (st.state === 'nocampus') subs.push(st.portal ? '门户暂不可达，已静默等待' : '请先在设置中配置门户地址');
     if (st.last_check_unix) subs.push(`上次检测 ${fmtTime(st.last_check_unix)}`);
     $('sStateSub').textContent = subs.join(' · ');
 
@@ -527,6 +703,10 @@
       rechk.hidden = false;
     } else if (st.state === 'reconnecting') {
       act.textContent = '连接中…';
+      act.className = 'btn ghost';
+      rechk.hidden = true;
+    } else if (st.state === 'silent') {
+      act.textContent = '重测';
       act.className = 'btn ghost';
       rechk.hidden = true;
     } else {
@@ -568,7 +748,47 @@
     }
     $('sPortalSub').textContent = pSub.join(' · ');
 
+    renderStatusProfileRow();
     renderStatusTraffic();
+  }
+
+  function renderStatusProfileRow() {
+    const netSub = $('sProfileNetSub');
+    if (!netSub) return;
+    const summary = formatNetworkSummary(state.network);
+    netSub.textContent = summary;
+    netSub.title = summary;
+
+    const st = state.status;
+    const valEl = $('sProfileVal');
+    const tagEl = $('sProfileTag');
+    if (st?.profile_silent) {
+      valEl.textContent = st.active_profile_name || '非校园网（静默）';
+      tagEl.textContent = '静默';
+      tagEl.className = 'tag xs';
+      tagEl.hidden = false;
+    } else if (st?.active_profile_id || st?.active_profile_name) {
+      valEl.textContent = st.active_profile_name || st.active_profile_id;
+      tagEl.textContent = '已匹配';
+      tagEl.className = 'tag xs ok';
+      tagEl.hidden = false;
+    } else {
+      valEl.textContent = '默认配置';
+      tagEl.hidden = true;
+    }
+    valEl.title = valEl.textContent;
+
+    const silentBtn = $('sProfileSilentBtn');
+    if (silentBtn) {
+      const matchedSilent = findMatchedSilentProfile();
+      if (matchedSilent) {
+        silentBtn.textContent = '取消静默';
+        silentBtn.dataset.mode = 'unsilent';
+      } else {
+        silentBtn.textContent = '设为静默';
+        silentBtn.dataset.mode = 'silent';
+      }
+    }
   }
 
   function renderStatusTraffic() {
@@ -1018,6 +1238,7 @@
     $('cfgRetry').value = c.login_retry_count || 3;
     $('cfgWait').value = c.post_login_wait_sec || 45;
     $('cfgNotify').checked = !!c.notify_enabled;
+    if ($('cfgProfilesOnlyMatched')) $('cfgProfilesOnlyMatched').checked = !!c.profiles_only_matched;
     syncAllBoolSegs();
     syncThemeSeg();
     syncAccentDots();
@@ -1028,6 +1249,425 @@
       $('presetCurSub').textContent = '覆盖 33 所 Dr.COM / 华为高校';
     }
     setCfgDirty(false);
+    renderProfilesSection();
+  }
+
+  // ==================== MULTI-NETWORK PROFILES ====================
+  function summarizeProfile(p) {
+    const parts = [];
+    const m = p.matcher || {};
+    if (m.ssids?.length) parts.push(`SSID ${m.ssids.join('/')}`);
+    if (m.gateways?.length) parts.push(`网关 ${m.gateways.join('/')}`);
+    if (m.subnets?.length) parts.push(`网段 ${m.subnets.join('/')}`);
+    if (m.adapters?.length) parts.push(`网卡 ${m.adapters.join('/')}`);
+    if (!p.silent) {
+      if (p.preferred_account) {
+        const acc = state.accounts.find((a) =>
+          a.full.toLowerCase() === p.preferred_account.toLowerCase()
+          || a.id.toLowerCase() === p.preferred_account.toLowerCase()
+          || a.name.toLowerCase() === p.preferred_account.toLowerCase()
+        );
+        parts.push(`首选 ${acc ? acc.name : p.preferred_account}`);
+      }
+      const ov = p.overrides || {};
+      if (ov.portal_host) parts.push(`门户 ${ov.portal_host}${ov.portal_port ? ':' + ov.portal_port : ''}`);
+      else if (ov.preset_id) parts.push(`预设 ${ov.preset_id}`);
+    }
+    return parts.length ? parts.join(' · ') : '未设置匹配条件';
+  }
+
+  function buildProfileEditor(initial, isNew) {
+    const p = cloneProfile(initial);
+    const ov = p.overrides || {};
+    const m = p.matcher || {};
+    const hasOv = !!(ov.preset_id || ov.portal_host || ov.portal_port || ov.portal_scheme || ov.protocol || ov.self_service_url);
+
+    const accOpts = ['<option value="">沿用全局默认顺序</option>'];
+    let accMatched = !p.preferred_account;
+    for (const a of state.accounts) {
+      const sel = p.preferred_account && a.full.toLowerCase() === p.preferred_account.toLowerCase();
+      if (sel) accMatched = true;
+      accOpts.push(`<option value="${esc(a.full)}" ${sel ? 'selected' : ''}>${esc(a.name)}（${esc(a.full)}）</option>`);
+    }
+    if (!accMatched && p.preferred_account) {
+      accOpts.push(`<option value="${esc(p.preferred_account)}" selected>${esc(p.preferred_account)}</option>`);
+    }
+
+    const presetOpts = ['<option value="">不指定预设（沿用主配置）</option>'];
+    let presetMatched = !ov.preset_id;
+    for (const pr of state.presets) {
+      const title = pr.campus ? `${pr.name}（${pr.campus}）` : pr.name;
+      const sel = ov.preset_id && pr.id === ov.preset_id;
+      if (sel) presetMatched = true;
+      presetOpts.push(`<option value="${esc(pr.id)}" ${sel ? 'selected' : ''}>${esc(title)} · ${esc(pr.protocol)}</option>`);
+    }
+    if (!presetMatched && ov.preset_id) {
+      presetOpts.push(`<option value="${esc(ov.preset_id)}" selected>${esc(ov.preset_id)}</option>`);
+    }
+
+    return `<div class="editor-body">
+      <div class="ed-grid">
+        <div class="ed-field">
+          <label>情境名称</label>
+          <input type="text" class="inp full" data-pf="name" value="${esc(p.name)}" placeholder="例如 宿舍 Wi-Fi / 家里网络">
+        </div>
+        <div class="ed-field">
+          <label>命中行为</label>
+          <div class="mini-seg prof-mode-seg" data-pf-mode role="radiogroup" aria-label="命中行为">
+            <button type="button" role="radio" aria-checked="${!p.silent}" data-silent="0" class="${!p.silent ? 'on' : ''}">校园网认证</button>
+            <button type="button" role="radio" aria-checked="${p.silent}" data-silent="1" class="${p.silent ? 'on' : ''}">非校园网静默</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="prof-ed-subhead">
+        <span>匹配条件（非空组须同时满足，组内多项用逗号分隔）</span>
+        <button type="button" class="btn ghost xs" data-pf-fill-net>填入当前网络</button>
+      </div>
+
+      <div class="ed-grid">
+        <div class="ed-field">
+          <label>Wi-Fi SSID</label>
+          <input type="text" class="inp full" data-pf="ssids" value="${esc((m.ssids || []).join(', '))}" placeholder="例如 TUST-WiFi">
+        </div>
+        <div class="ed-field">
+          <label>默认网关</label>
+          <input type="text" class="inp full mono" data-pf="gateways" value="${esc((m.gateways || []).join(', '))}" placeholder="例如 10.10.0.1">
+        </div>
+        <div class="ed-field">
+          <label>IP 网段 / CIDR</label>
+          <input type="text" class="inp full mono" data-pf="subnets" value="${esc((m.subnets || []).join(', '))}" placeholder="例如 10.10.0.0/24">
+        </div>
+        <div class="ed-field">
+          <label>网卡名称</label>
+          <input type="text" class="inp full" data-pf="adapters" value="${esc((m.adapters || []).join(', '))}" placeholder="可选，子串匹配，如 WLAN">
+        </div>
+      </div>
+
+      <div class="prof-campus-sec" data-pf-campus-only ${p.silent ? 'hidden' : ''}>
+        <div class="ed-field">
+          <label>首选账号</label>
+          <select class="inp full" data-pf="preferred_account">${accOpts.join('')}</select>
+        </div>
+
+        <details class="prof-ov-fold" ${hasOv ? 'open' : ''}>
+          <summary>门户覆盖（留空则沿用主配置）</summary>
+          <div class="prof-ov-body">
+            <div class="ed-field">
+              <label>高校预设（可选，选后自动填充）</label>
+              <select class="inp full" data-pf="preset_id">${presetOpts.join('')}</select>
+            </div>
+            <div class="ed-grid">
+              <div class="ed-field">
+                <label>门户地址</label>
+                <input type="text" class="inp full mono" data-pf="portal_host" value="${esc(ov.portal_host || '')}" placeholder="留空沿用主配置">
+              </div>
+              <div class="ed-field">
+                <label>端口</label>
+                <input type="number" class="inp full mono" data-pf="portal_port" min="1" max="65535" value="${ov.portal_port || ''}" placeholder="留空沿用主配置">
+              </div>
+              <div class="ed-field">
+                <label>协议方案</label>
+                <select class="inp full" data-pf="portal_scheme">
+                  <option value="" ${!ov.portal_scheme ? 'selected' : ''}>沿用主配置</option>
+                  <option value="http" ${ov.portal_scheme === 'http' ? 'selected' : ''}>http</option>
+                  <option value="https" ${ov.portal_scheme === 'https' ? 'selected' : ''}>https</option>
+                </select>
+              </div>
+              <div class="ed-field">
+                <label>认证协议</label>
+                <select class="inp full" data-pf="protocol">
+                  <option value="" ${!ov.protocol ? 'selected' : ''}>沿用主配置</option>
+                  <option value="eportal" ${ov.protocol === 'eportal' ? 'selected' : ''}>eportal</option>
+                  <option value="eportal_legacy" ${ov.protocol === 'eportal_legacy' ? 'selected' : ''}>eportal_legacy</option>
+                  <option value="acsetting" ${ov.protocol === 'acsetting' ? 'selected' : ''}>acsetting</option>
+                  <option value="drcom" ${ov.protocol === 'drcom' ? 'selected' : ''}>drcom</option>
+                </select>
+              </div>
+            </div>
+            <div class="ed-field">
+              <label>自助服务网址</label>
+              <input type="text" class="inp full mono" data-pf="self_service_url" value="${esc(ov.self_service_url || '')}" placeholder="留空沿用主配置">
+            </div>
+          </div>
+        </details>
+      </div>
+
+      <div class="ed-foot">
+        <button type="button" class="btn ghost sm" data-pf-cancel>取消</button>
+        <button type="button" class="btn primary sm" data-pf-save>${isNew ? '保存情境' : '保存更改'}</button>
+      </div>
+    </div>`;
+  }
+
+  function wireProfileEditor(container, editIdx, originalProfile) {
+    let silentMode = !!originalProfile?.silent;
+    const modeSeg = container.querySelector('[data-pf-mode]');
+    const campusSec = container.querySelector('[data-pf-campus-only]');
+
+    modeSeg?.querySelectorAll('button').forEach((b) => {
+      b.addEventListener('click', () => {
+        silentMode = b.dataset.silent === '1';
+        modeSeg.querySelectorAll('button').forEach((x) => {
+          const on = (x.dataset.silent === '1') === silentMode;
+          x.classList.toggle('on', on);
+          x.setAttribute('aria-checked', String(on));
+        });
+        if (campusSec) campusSec.hidden = silentMode;
+      });
+    });
+
+    const presetSel = container.querySelector('[data-pf="preset_id"]');
+    presetSel?.addEventListener('change', () => {
+      const pid = presetSel.value;
+      if (!pid) return;
+      const pr = state.presets.find((x) => x.id === pid);
+      if (!pr) return;
+      if (pr.portal_host) container.querySelector('[data-pf="portal_host"]').value = pr.portal_host;
+      if (pr.portal_port) container.querySelector('[data-pf="portal_port"]').value = String(pr.portal_port);
+      if (pr.portal_scheme) container.querySelector('[data-pf="portal_scheme"]').value = pr.portal_scheme;
+      if (pr.protocol) container.querySelector('[data-pf="protocol"]').value = pr.protocol;
+      if (pr.self_service_url) container.querySelector('[data-pf="self_service_url"]').value = pr.self_service_url;
+    });
+
+    container.querySelector('[data-pf-fill-net]')?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      btn.textContent = '读取中…';
+      try {
+        const net = await refreshNetworkSnapshot(false);
+        const pf = buildPrefillFromNetwork(net);
+        const hasAny = pf.matcher.ssids.length || pf.matcher.gateways.length || pf.matcher.subnets.length || pf.matcher.adapters.length;
+        if (!hasAny) {
+          toast('暂未检测到当前网络的 SSID、网关或网段');
+          return;
+        }
+        container.querySelector('[data-pf="ssids"]').value = pf.matcher.ssids.join(', ');
+        container.querySelector('[data-pf="gateways"]').value = pf.matcher.gateways.join(', ');
+        container.querySelector('[data-pf="subnets"]').value = pf.matcher.subnets.join(', ');
+        if (pf.matcher.adapters.length) {
+          container.querySelector('[data-pf="adapters"]').value = pf.matcher.adapters.join(', ');
+        }
+        const nameInp = container.querySelector('[data-pf="name"]');
+        if (nameInp && !nameInp.value.trim() && pf.name) nameInp.value = pf.name;
+        toast('已填入当前网络特征');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '填入当前网络';
+      }
+    });
+
+    container.querySelector('[data-pf-cancel]')?.addEventListener('click', () => {
+      state.profEditingIdx = -1;
+      state.profAddingNew = false;
+      $('profNewFold')?.classList.remove('open');
+      renderProfilesSection();
+    });
+
+    container.querySelector('[data-pf-save]')?.addEventListener('click', async () => {
+      const name = container.querySelector('[data-pf="name"]').value.trim();
+      if (!name) { toast('请填写情境名称'); return; }
+      const matcher = {
+        ssids: parseCsvList(container.querySelector('[data-pf="ssids"]').value),
+        gateways: parseCsvList(container.querySelector('[data-pf="gateways"]').value),
+        subnets: parseCsvList(container.querySelector('[data-pf="subnets"]').value),
+        adapters: parseCsvList(container.querySelector('[data-pf="adapters"]').value),
+      };
+      if (!matcher.ssids.length && !matcher.gateways.length && !matcher.subnets.length && !matcher.adapters.length) {
+        toast('请至少填写 1 项匹配条件');
+        return;
+      }
+
+      let preferredAccount = '';
+      let overrides = {};
+      if (!silentMode) {
+        preferredAccount = container.querySelector('[data-pf="preferred_account"]')?.value || '';
+        const baseOv = cleanOverrides(originalProfile?.overrides);
+        delete baseOv.preset_id;
+        delete baseOv.portal_host;
+        delete baseOv.portal_port;
+        delete baseOv.portal_scheme;
+        delete baseOv.protocol;
+        delete baseOv.self_service_url;
+
+        const portRaw = container.querySelector('[data-pf="portal_port"]').value.trim();
+        let portVal;
+        if (portRaw !== '') {
+          const n = Number(portRaw);
+          if (!Number.isInteger(n) || n < 1 || n > 65535) {
+            toast('门户端口须为 1–65535 的整数');
+            return;
+          }
+          portVal = n;
+        }
+        overrides = cleanOverrides({
+          ...baseOv,
+          preset_id: container.querySelector('[data-pf="preset_id"]')?.value || '',
+          portal_host: container.querySelector('[data-pf="portal_host"]')?.value || '',
+          portal_port: portVal,
+          portal_scheme: container.querySelector('[data-pf="portal_scheme"]')?.value || '',
+          protocol: container.querySelector('[data-pf="protocol"]')?.value || '',
+          self_service_url: container.querySelector('[data-pf="self_service_url"]')?.value || '',
+        });
+      }
+
+      const list = getProfiles().map(cloneProfile);
+      const id = (editIdx >= 0 && list[editIdx]?.id)
+        ? list[editIdx].id
+        : makeProfileId(name, list);
+      const nextItem = {
+        id,
+        name,
+        enabled: editIdx >= 0 ? list[editIdx].enabled : true,
+        silent: silentMode,
+        matcher,
+        preferred_account: preferredAccount,
+        overrides,
+      };
+      if (editIdx >= 0) list[editIdx] = nextItem;
+      else list.push(nextItem);
+
+      const ok = await submitProfiles(list, editIdx >= 0 ? '已更新情境规则' : '已新增情境规则');
+      if (ok) {
+        state.profEditingIdx = -1;
+        state.profAddingNew = false;
+        $('profNewFold')?.classList.remove('open');
+        renderProfilesSection();
+      }
+    });
+  }
+
+  async function submitProfiles(nextProfiles, okMsg) {
+    try {
+      await saveConfigPatch({ profiles: nextProfiles });
+      renderProfilesSection();
+      renderStatusProfileRow();
+      if (okMsg) toast(okMsg);
+      return true;
+    } catch (e) {
+      toast(e.message, 3200);
+      return false;
+    }
+  }
+
+  async function openNewProfileEditor(prefill) {
+    await ensurePresetsLoaded();
+    state.profEditingIdx = -1;
+    state.profAddingNew = true;
+    renderProfilesSection();
+    const initial = prefill ? cloneProfile(prefill) : cloneProfile({});
+    const card = $('profNewCard');
+    const fold = $('profNewFold');
+    if (card && fold) {
+      card.innerHTML = buildProfileEditor(initial, true);
+      wireProfileEditor(card, -1, initial);
+      fold.classList.add('open');
+      setTimeout(() => {
+        fold.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        card.querySelector('[data-pf="name"]')?.focus();
+      }, 60);
+    }
+  }
+
+  function renderProfilesSection() {
+    const listEl = $('profList');
+    if (!listEl) return;
+    if ($('cfgProfilesOnlyMatched')) {
+      $('cfgProfilesOnlyMatched').checked = !!state.config?.profiles_only_matched;
+      syncBoolSeg('cfgProfilesOnlyMatched');
+    }
+
+    const profiles = getProfiles();
+    const activeId = state.status?.active_profile_id || '';
+    if (!profiles.length) {
+      listEl.innerHTML = `<div class="row prof-empty-row">
+        <div class="who">
+          <div class="sub">暂无情境规则 · 可在状态页一键忽略非校园网，或点击右上角新增</div>
+        </div>
+      </div>`;
+      return;
+    }
+
+    listEl.innerHTML = profiles.map((p, i) => {
+      const enabled = p.enabled !== false;
+      const matched = activeId && activeId === p.id;
+      const editing = state.profEditingIdx === i;
+      const typeTag = p.silent
+        ? '<span class="tag xs">非校园网 · 静默</span>'
+        : '<span class="tag xs">校园网</span>';
+      const disTag = !enabled ? '<span class="tag xs warn">已禁用</span>' : '';
+      const hitTag = matched ? '<span class="tag xs ok">当前命中</span>' : '';
+      return `<div class="row prof-row ${enabled ? '' : 'disabled'}" data-prof-idx="${i}">
+        <div class="who">
+          <div class="prof-title-line">
+            <span class="prof-name">${esc(p.name || p.id)}</span>
+            ${typeTag}${disTag}${hitTag}
+          </div>
+          <div class="sub mono" title="${esc(summarizeProfile(p))}">${esc(summarizeProfile(p))}</div>
+        </div>
+        <div class="row-acts">
+          <button type="button" class="text" data-prof-toggle="${i}">${enabled ? '禁用' : '启用'}</button>
+          <button type="button" class="text ${i === 0 ? 'ghost-slot' : ''}" data-prof-up="${i}" title="上移">↑</button>
+          <button type="button" class="text ${i === profiles.length - 1 ? 'ghost-slot' : ''}" data-prof-dn="${i}" title="下移">↓</button>
+          <button type="button" class="text" data-prof-edit="${i}">${editing ? '收起' : '编辑'}</button>
+          <button type="button" class="text danger" data-prof-del="${i}">删除</button>
+        </div>
+      </div>
+      ${editing ? `<div class="inline-ed" data-prof-ed-idx="${i}">${buildProfileEditor(p, false)}</div>` : ''}`;
+    }).join('');
+
+    listEl.querySelectorAll('[data-prof-toggle]').forEach((b) => b.addEventListener('click', () => {
+      const idx = Number(b.dataset.profToggle);
+      const next = getProfiles().map(cloneProfile);
+      if (!next[idx]) return;
+      next[idx].enabled = !next[idx].enabled;
+      submitProfiles(next, next[idx].enabled ? `已启用「${next[idx].name}」` : `已禁用「${next[idx].name}」`);
+    }));
+    listEl.querySelectorAll('[data-prof-up]').forEach((b) => b.addEventListener('click', () => {
+      const idx = Number(b.dataset.profUp);
+      if (idx <= 0) return;
+      const next = getProfiles().map(cloneProfile);
+      const [item] = next.splice(idx, 1);
+      next.splice(idx - 1, 0, item);
+      state.profEditingIdx = -1;
+      submitProfiles(next, '已调整情境优先级');
+    }));
+    listEl.querySelectorAll('[data-prof-dn]').forEach((b) => b.addEventListener('click', () => {
+      const idx = Number(b.dataset.profDn);
+      const next = getProfiles().map(cloneProfile);
+      if (idx < 0 || idx >= next.length - 1) return;
+      const [item] = next.splice(idx, 1);
+      next.splice(idx + 1, 0, item);
+      state.profEditingIdx = -1;
+      submitProfiles(next, '已调整情境优先级');
+    }));
+    listEl.querySelectorAll('[data-prof-edit]').forEach((b) => b.addEventListener('click', async () => {
+      const idx = Number(b.dataset.profEdit);
+      if (state.profEditingIdx === idx) {
+        state.profEditingIdx = -1;
+        renderProfilesSection();
+        return;
+      }
+      await ensurePresetsLoaded();
+      state.profEditingIdx = idx;
+      state.profAddingNew = false;
+      $('profNewFold')?.classList.remove('open');
+      renderProfilesSection();
+    }));
+    listEl.querySelectorAll('[data-prof-del]').forEach((b) => b.addEventListener('click', () => {
+      const idx = Number(b.dataset.profDel);
+      const cur = getProfiles();
+      const target = cur[idx];
+      const next = cur.filter((_, i) => i !== idx).map(cloneProfile);
+      state.profEditingIdx = -1;
+      submitProfiles(next, target ? `已删除「${target.name}」` : '已删除情境');
+    }));
+
+    const edWrap = listEl.querySelector('.inline-ed[data-prof-ed-idx]');
+    if (edWrap) {
+      const idx = Number(edWrap.dataset.profEdIdx);
+      wireProfileEditor(edWrap, idx, profiles[idx]);
+    }
   }
 
   function setCfgDirty(dirty) {
@@ -1424,7 +2064,11 @@
         if (state.activeTab === 'selfservice' && state.config?.self_service_url) {
           await refreshSelfService();
         } else {
-          state.status = await api('/api/status?sync=1');
+          const [st] = await Promise.all([
+            api('/api/status?sync=1'),
+            refreshNetworkSnapshot(true),
+          ]);
+          state.status = st;
           renderStatusTab();
         }
       } catch (e) { toast(e.message); }
@@ -1457,6 +2101,75 @@
       $('sTrafficRow').setAttribute('aria-expanded', String(state.sparkOpen));
       $('sTrafficFold').classList.toggle('open', state.sparkOpen);
       if (state.sparkOpen) renderStatusTraffic();
+    });
+    $('sProfileSilentBtn')?.addEventListener('click', async () => {
+      const btn = $('sProfileSilentBtn');
+      btn.disabled = true;
+      try {
+        const matchedSilent = findMatchedSilentProfile();
+        if (matchedSilent) {
+          const next = getProfiles().map(cloneProfile);
+          next[matchedSilent.index].enabled = false;
+          await submitProfiles(next, `已取消「${matchedSilent.profile.name}」静默，正在恢复守护`);
+          return;
+        }
+        const net = await refreshNetworkSnapshot(true);
+        const ssids = net?.ssids?.filter(Boolean) || [];
+        const gateways = net?.gateways?.filter(Boolean) || [];
+        const ipv4s = net?.ipv4s?.filter(Boolean) || [];
+        const adapters = net?.adapters?.filter(Boolean) || [];
+        const matcher = { ssids: [], gateways: [], subnets: [], adapters: [] };
+        let label = '';
+        if (ssids.length) {
+          matcher.ssids = [ssids[0]];
+          label = ssids[0];
+        } else if (gateways.length) {
+          matcher.gateways = [gateways[0]];
+          label = `网络 ${gateways[0]}`;
+        } else if (ipv4s.length && suggestSubnetCidr(ipv4s[0])) {
+          const cidr = suggestSubnetCidr(ipv4s[0]);
+          matcher.subnets = [cidr];
+          label = `网段 ${cidr}`;
+        } else if (adapters.length) {
+          matcher.adapters = [adapters[0]];
+          label = adapters[0];
+        } else {
+          toast('暂未检测到当前网络的 SSID、网关或网段，请手动新增规则', 3000);
+          return;
+        }
+        const next = getProfiles().map(cloneProfile);
+        const sameKey = JSON.stringify(matcher).toLowerCase();
+        const existingIdx = next.findIndex((p) => p.silent && JSON.stringify(p.matcher).toLowerCase() === sameKey);
+        if (existingIdx >= 0) {
+          next[existingIdx].enabled = true;
+          await submitProfiles(next, `已重新启用静默情境「${next[existingIdx].name}」`);
+        } else {
+          const item = {
+            id: makeProfileId(`silent-${label}`, next),
+            name: label,
+            enabled: true,
+            silent: true,
+            matcher,
+            preferred_account: '',
+            overrides: {},
+          };
+          next.unshift(item);
+          await submitProfiles(next, `已将「${label}」设为静默`);
+        }
+      } finally {
+        btn.disabled = false;
+      }
+    });
+    $('sProfileCreateBtn')?.addEventListener('click', async () => {
+      const btn = $('sProfileCreateBtn');
+      btn.disabled = true;
+      try {
+        const net = await refreshNetworkSnapshot(true);
+        switchTab('settings', 'network');
+        await openNewProfileEditor(buildPrefillFromNetwork(net));
+      } finally {
+        btn.disabled = false;
+      }
     });
     $('sPortalRow').addEventListener('click', () => switchTab('settings', 'network'));
 
@@ -1541,12 +2254,45 @@
       }
     });
 
+    // Multi-network profiles instant-apply controls
+    $('cfgProfilesOnlyMatched')?.addEventListener('change', async () => {
+      const want = $('cfgProfilesOnlyMatched').checked;
+      try {
+        await saveConfigPatch({ profiles_only_matched: want });
+        renderStatusProfileRow();
+        toast(want ? '已开启仅匹配模式：未命中校园网情境将自动静默' : '已关闭仅匹配模式：未匹配网络将沿用主配置');
+      } catch (e) {
+        $('cfgProfilesOnlyMatched').checked = !want;
+        syncBoolSeg('cfgProfilesOnlyMatched');
+        toast(e.message, 3200);
+      }
+    });
+    $('profRefreshNetBtn')?.addEventListener('click', async () => {
+      const btn = $('profRefreshNetBtn');
+      btn.disabled = true;
+      btn.textContent = '刷新中…';
+      try {
+        const net = await refreshNetworkSnapshot(false);
+        toast(`当前网络：${formatNetworkSummary(net)}`, 2800);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '刷新当前网络';
+      }
+    });
+    $('profAddBtn')?.addEventListener('click', async () => {
+      if (state.profAddingNew) {
+        state.profAddingNew = false;
+        $('profNewFold')?.classList.remove('open');
+        return;
+      }
+      await openNewProfileEditor(null);
+    });
+
     // Instant-apply desktop notification toggle in Settings / General
     $('cfgNotify').addEventListener('change', async () => {
       const want = $('cfgNotify').checked;
       try {
-        const res = await api('/api/config', { method: 'POST', body: { notify_enabled: want } });
-        state.config = res.config;
+        await saveConfigPatch({ notify_enabled: want });
         toast(want ? '已开启状态变化通知' : '已关闭状态变化通知');
       } catch (e) {
         $('cfgNotify').checked = !want;
@@ -1592,17 +2338,8 @@
       finally { btn.disabled = false; }
     });
 
-    // Serialize rapid instant-apply preference patches (theme / accent / scale) so SSE never races.
-    let prefQueue = Promise.resolve();
-    const enqueuePrefPatch = (patch) => {
-      prefQueue = prefQueue.then(async () => {
-        try {
-          const res = await api('/api/config', { method: 'POST', body: patch });
-          state.config = res.config;
-        } catch (e) { toast(e.message); }
-      });
-      return prefQueue;
-    };
+    // Serialize rapid instant-apply preference patches (theme / accent / scale) via shared queue.
+    const enqueuePrefPatch = (patch) => saveConfigPatch(patch).catch((e) => toast(e.message));
 
     $('themeSeg').querySelectorAll('button').forEach((b) => {
       b.addEventListener('click', () => {
@@ -1860,6 +2597,7 @@
       state.status = b.status;
       state.session = b.session;
       state.config = b.config;
+      state.network = b.network || null;
       state.accounts = b.accounts || [];
       state.accountsWarning = b.accounts_warning || null;
       if (b.carrier_options) state.carrierOptions = b.carrier_options;
@@ -1932,10 +2670,13 @@
     if (!IS_PANEL) {
       const initialTab = qs.get('tab');
       if (initialTab && ['status', 'accounts', 'selfservice', 'settings', 'logs'].includes(initialTab)) {
-        switchTab(initialTab);
+        switchTab(initialTab, qs.get('sub'));
       }
       if (qs.get('spark') === '1') $('sTrafficRow').click();
       if (qs.get('acc') === '1') toggleStatusAcc(true);
+      if (qs.get('prof_ed') === '1' && initialTab === 'settings') {
+        openNewProfileEditor(buildPrefillFromNetwork(state.network));
+      }
     } else if (qs.get('acc') === '1') {
       togglePanelAcc(true);
     }
