@@ -9,9 +9,10 @@ use serde::{Deserialize, Serialize};
 use crate::accounts::{Account, AccountStore};
 use crate::config::Config;
 use crate::logging::Logger;
-use crate::netaddr::{tcp_reachable, NetAddrResolver};
+use crate::netaddr::{tcp_reachable, NetAddrResolver, NetworkSnapshot};
 use crate::portal::{classify, create_adapter, default_portal_agent, Adapter, FailureKind, LoginRequest};
 use crate::probe::{ProbeResult, Prober};
+use crate::profiles::{evaluate_profiles, ProfileDecision};
 use crate::util::{format_local_datetime, now_unix_secs};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,6 +23,7 @@ pub enum EngineState {
     Reconnecting,
     #[serde(rename = "nocampus")]
     NotOnCampus,
+    Silent,
     Failed,
     Paused,
 }
@@ -33,6 +35,7 @@ impl EngineState {
             Self::Online => "online",
             Self::Reconnecting => "reconnecting",
             Self::NotOnCampus => "nocampus",
+            Self::Silent => "silent",
             Self::Failed => "failed",
             Self::Paused => "paused",
         }
@@ -44,6 +47,7 @@ impl EngineState {
             Self::Online => "在线",
             Self::Reconnecting => "正在重连",
             Self::NotOnCampus => "不在校园网",
+            Self::Silent => "静默（非校园网）",
             Self::Failed => "全部账号失败（冷却中）",
             Self::Paused => "已手动下线",
         }
@@ -73,6 +77,14 @@ pub struct EngineStatus {
     pub last_attempts: Vec<AttemptRecord>,
     pub accounts: usize,
     pub paused: bool,
+    #[serde(default)]
+    pub active_profile_id: String,
+    #[serde(default)]
+    pub active_profile_name: String,
+    #[serde(default)]
+    pub profile_silent: bool,
+    #[serde(default)]
+    pub profile_reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,6 +115,16 @@ enum Command {
 
 struct Shared {
     cfg: Config,
+    effective_cfg: Config,
+    active_profile_id: String,
+    active_profile_name: String,
+    profile_silent: bool,
+    profile_reason: String,
+    preferred_account: String,
+    last_profile_key: Option<String>,
+    manual_account_override: bool,
+    pending_preferred: bool,
+    resolver_target: (String, u16, String, String),
     state: EngineState,
     pause_requested: bool,
     active_idx: usize,
@@ -151,6 +173,13 @@ impl LoginEngine {
     ) -> Self {
         cfg.normalize();
         store.set_carriers(cfg.carriers.clone());
+        let resolver_target = (
+            cfg.portal_host.clone(),
+            cfg.portal_port,
+            cfg.wlan_user_ip.clone(),
+            cfg.wlan_user_mac.clone(),
+        );
+        let effective_cfg = cfg.clone();
         let eng = Self {
             log,
             notifier,
@@ -158,6 +187,16 @@ impl LoginEngine {
             resolver,
             shared: Mutex::new(Shared {
                 cfg,
+                effective_cfg,
+                active_profile_id: String::new(),
+                active_profile_name: String::new(),
+                profile_silent: false,
+                profile_reason: String::new(),
+                preferred_account: String::new(),
+                last_profile_key: None,
+                manual_account_override: false,
+                pending_preferred: false,
+                resolver_target,
                 state: EngineState::Starting,
                 pause_requested: false,
                 active_idx: 0,
@@ -203,18 +242,59 @@ impl LoginEngine {
         self.shared.lock().unwrap().cfg.clone()
     }
 
+    pub fn effective_config(&self) -> Config {
+        self.shared.lock().unwrap().effective_cfg.clone()
+    }
+
+    pub fn network_snapshot(&self) -> NetworkSnapshot {
+        self.resolver.snapshot()
+    }
+
+    pub fn trigger_profile_reeval(&self) {
+        if self.is_paused() {
+            self.log.info("网络情境配置已更新，当前处于手动下线暂停状态，暂不自动触发检测。");
+            return;
+        }
+        self.log.info("网络情境配置已更新，立即重新评估当前网络...");
+        {
+            let mut g = self.shared.lock().unwrap();
+            g.cooldown_until = None;
+            while g.bg_cmds.len() >= 4 {
+                g.bg_cmds.pop_front();
+            }
+            g.bg_cmds.push_back(Command::NetworkEvent {
+                reason: "情境配置变更".to_string(),
+            });
+        }
+        self.wake.notify_all();
+    }
+
     pub fn reload(&self, mut cfg: Config) {
         cfg.normalize();
-        self.store.set_carriers(cfg.carriers.clone());
+        let snap = self.resolver.snapshot();
+        let eff = match evaluate_profiles(&cfg, &snap) {
+            ProfileDecision::Active { effective_cfg, .. } => effective_cfg,
+            ProfileDecision::Default { effective_cfg } => effective_cfg,
+            ProfileDecision::Silent { .. } => cfg.clone(),
+        };
+        self.store.set_carriers(eff.carriers.clone());
+        let next_target = (
+            eff.portal_host.clone(),
+            eff.portal_port,
+            eff.wlan_user_ip.clone(),
+            eff.wlan_user_mac.clone(),
+        );
         self.resolver.update(
-            cfg.portal_host.clone(),
-            cfg.portal_port,
-            cfg.wlan_user_ip.clone(),
-            cfg.wlan_user_mac.clone(),
+            next_target.0.clone(),
+            next_target.1,
+            next_target.2.clone(),
+            next_target.3.clone(),
         );
         {
             let mut g = self.shared.lock().unwrap();
             g.cfg = cfg;
+            g.effective_cfg = eff;
+            g.resolver_target = next_target;
             g.cooldown_until = None;
         }
         self.emit_status();
@@ -434,7 +514,7 @@ impl LoginEngine {
                 if g.stopped {
                     return;
                 }
-                let base = Duration::from_secs(g.cfg.interval_seconds.clamp(10, 86_400) as u64);
+                let base = Duration::from_secs(g.effective_cfg.interval_seconds.clamp(10, 86_400) as u64);
                 if let Some(cd) = g.cooldown_until {
                     let now = Instant::now();
                     if cd > now {
@@ -477,7 +557,7 @@ impl LoginEngine {
     }
 
     pub fn logout_and_pause_sync(&self) {
-        let cfg = self.config();
+        let cfg = self.effective_config();
         let status_port = self.shared.lock().unwrap().status_port;
         {
             let mut g = self.shared.lock().unwrap();
@@ -518,7 +598,7 @@ impl LoginEngine {
     }
 
     pub fn run_diag(&self) -> DiagResult {
-        let cfg = self.config();
+        let cfg = self.effective_config();
         let status_port = self.shared.lock().unwrap().status_port;
         let prober = Prober::new(cfg.probe_urls.clone(), cfg.portal_host.clone(), Some(self.probe_agent.clone()));
         let probe_results = prober.detail();
@@ -578,6 +658,27 @@ impl LoginEngine {
         }
     }
 
+    fn sync_resolver_if_needed(&self, eff: &Config) {
+        let next = (
+            eff.portal_host.clone(),
+            eff.portal_port,
+            eff.wlan_user_ip.clone(),
+            eff.wlan_user_mac.clone(),
+        );
+        let need_update = {
+            let mut g = self.shared.lock().unwrap();
+            if g.resolver_target != next {
+                g.resolver_target = next.clone();
+                true
+            } else {
+                false
+            }
+        };
+        if need_update {
+            self.resolver.update(next.0, next.1, next.2, next.3);
+        }
+    }
+
     fn cycle_once_with_token(&self, force: bool, tok: &AtomicBool) {
         if !force && self.is_paused() {
             return;
@@ -589,10 +690,124 @@ impl LoginEngine {
                 g.state = EngineState::Starting;
             }
         }
-        let cfg = self.config();
-        {
-            self.shared.lock().unwrap().last_check_unix = Some(now_unix_secs());
-        }
+
+        let base_cfg = self.config();
+        let snap = self.resolver.snapshot();
+        let decision = evaluate_profiles(&base_cfg, &snap);
+
+        let cfg = match decision {
+            ProfileDecision::Silent {
+                profile_id,
+                profile_name,
+                reason,
+            } => {
+                let changed = {
+                    let mut g = self.shared.lock().unwrap();
+                    let c = g.state != EngineState::Silent
+                        || g.active_profile_id != profile_id
+                        || g.active_profile_name != profile_name
+                        || !g.profile_silent
+                        || g.profile_reason != reason;
+                    g.active_profile_id = profile_id;
+                    g.active_profile_name = profile_name;
+                    g.profile_silent = true;
+                    g.profile_reason = reason.clone();
+                    g.preferred_account.clear();
+                    g.effective_cfg = base_cfg.clone();
+                    g.last_profile_key = None;
+                    g.manual_account_override = false;
+                    g.pending_preferred = false;
+                    g.state = EngineState::Silent;
+                    g.last_check_unix = Some(now_unix_secs());
+                    if c {
+                        g.current_name.clear();
+                        g.current_full.clear();
+                        g.last_attempts.clear();
+                        g.cooldown_until = None;
+                    }
+                    c
+                };
+                if force {
+                    self.log.warn(format!(
+                        "当前处于静默情境（{reason}），已跳过强制登录以避免向非校园网发送凭据。"
+                    ));
+                } else if changed {
+                    self.log.info(format!("进入静默模式：{reason}"));
+                }
+                self.emit_status();
+                return;
+            }
+            ProfileDecision::Active {
+                profile_id,
+                profile_name,
+                effective_cfg,
+                preferred_account,
+            } => {
+                let (profile_changed, carriers_changed) = {
+                    let mut g = self.shared.lock().unwrap();
+                    let new_key = Some(profile_id.clone());
+                    let p_changed = g.last_profile_key != new_key || g.profile_silent;
+                    let pref_changed = g.preferred_account != preferred_account;
+                    let c_changed = g.effective_cfg.carriers != effective_cfg.carriers;
+                    g.active_profile_id = profile_id;
+                    g.active_profile_name = profile_name.clone();
+                    g.profile_silent = false;
+                    g.profile_reason = format!("已匹配情境「{profile_name}」");
+                    g.preferred_account = preferred_account.clone();
+                    g.effective_cfg = effective_cfg.clone();
+                    g.last_profile_key = new_key;
+                    if p_changed || pref_changed {
+                        g.manual_account_override = false;
+                        g.pending_preferred = !preferred_account.is_empty();
+                    }
+                    if p_changed {
+                        g.cooldown_until = None;
+                    }
+                    g.last_check_unix = Some(now_unix_secs());
+                    (p_changed, c_changed)
+                };
+                if carriers_changed {
+                    self.store.set_carriers(effective_cfg.carriers.clone());
+                }
+                self.sync_resolver_if_needed(&effective_cfg);
+                if profile_changed {
+                    self.log.info(format!(
+                        "已匹配网络情境「{profile_name}」（门户={}）。",
+                        effective_cfg.portal_authority()
+                    ));
+                }
+                effective_cfg
+            }
+            ProfileDecision::Default { effective_cfg } => {
+                let (profile_changed, carriers_changed) = {
+                    let mut g = self.shared.lock().unwrap();
+                    let p_changed = g.last_profile_key.is_some() || g.profile_silent;
+                    let c_changed = g.effective_cfg.carriers != effective_cfg.carriers;
+                    g.active_profile_id.clear();
+                    g.active_profile_name.clear();
+                    g.profile_silent = false;
+                    g.profile_reason.clear();
+                    g.preferred_account.clear();
+                    g.effective_cfg = effective_cfg.clone();
+                    g.last_profile_key = None;
+                    if p_changed {
+                        g.manual_account_override = false;
+                        g.pending_preferred = false;
+                        g.cooldown_until = None;
+                    }
+                    g.last_check_unix = Some(now_unix_secs());
+                    (p_changed, c_changed)
+                };
+                if carriers_changed {
+                    self.store.set_carriers(effective_cfg.carriers.clone());
+                }
+                self.sync_resolver_if_needed(&effective_cfg);
+                if profile_changed {
+                    self.log.info("未命中自定义情境，已恢复使用默认配置。");
+                }
+                effective_cfg
+            }
+        };
         self.emit_status();
 
         if !force {
@@ -663,6 +878,15 @@ impl LoginEngine {
             let mut g = self.shared.lock().unwrap();
             if g.active_idx >= accts.len() {
                 g.active_idx = 0;
+            }
+            if !g.manual_account_override
+                && !g.preferred_account.is_empty()
+                && (g.pending_preferred || g.current_full.is_empty())
+            {
+                if let Some(pref_idx) = find_preferred_account_idx(&accts, &g.preferred_account) {
+                    g.active_idx = pref_idx;
+                }
+                g.pending_preferred = false;
             }
             (g.active_idx, g.status_port)
         };
@@ -751,7 +975,7 @@ impl LoginEngine {
     }
 
     fn switch_account_with_token(&self, index: usize, expected_full: Option<&str>, tok: &AtomicBool) {
-        let cfg = self.config();
+        let cfg = self.effective_config();
         if cfg.portal_host.is_empty() {
             self.set_not_on_campus(true);
             return;
@@ -859,6 +1083,8 @@ impl LoginEngine {
                 g.active_idx = ridx;
                 g.current_name = target.name.clone();
                 g.current_full = target.full.clone();
+                g.manual_account_override = true;
+                g.pending_preferred = false;
                 g.last_check_unix = Some(now_unix_secs());
             }
             self.safe_notify(
@@ -1238,15 +1464,32 @@ fn build_status(g: &Shared) -> EngineStatus {
         account_full: full,
         account_text,
         ip: g.current_ip.clone(),
-        portal: g.cfg.portal_authority(),
-        protocol: g.cfg.protocol.clone(),
-        interval: g.cfg.interval_seconds,
+        portal: g.effective_cfg.portal_authority(),
+        protocol: g.effective_cfg.protocol.clone(),
+        interval: g.effective_cfg.interval_seconds,
         cooldown_sec,
         last_check_unix: g.last_check_unix,
         last_attempts: g.last_attempts.clone(),
         accounts: g.loaded_accounts,
         paused: g.state == EngineState::Paused || g.pause_requested,
+        active_profile_id: g.active_profile_id.clone(),
+        active_profile_name: g.active_profile_name.clone(),
+        profile_silent: g.profile_silent,
+        profile_reason: g.profile_reason.clone(),
     }
+}
+
+fn find_preferred_account_idx(accts: &[Account], pref: &str) -> Option<usize> {
+    let target = pref.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let target_low = target.to_lowercase();
+    accts.iter().position(|a| {
+        a.full.to_lowercase() == target_low
+            || a.id.to_lowercase() == target_low
+            || a.name.to_lowercase() == target_low
+    })
 }
 
 fn is_transient_dns_reason(reason: &str) -> bool {

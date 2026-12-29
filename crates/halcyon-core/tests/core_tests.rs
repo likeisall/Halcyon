@@ -20,7 +20,7 @@ use halcyon_core::engine::{DiagResult, LoginEngine, NoopNotifier};
 use halcyon_core::ipc::{EventBus, HttpRequest, HttpResponse, IpcClient, IpcInfo, IpcServer, RequestHandler};
 use halcyon_core::logging::Logger;
 use halcyon_core::migrate::migrate_from_dir;
-use halcyon_core::netaddr::{DefaultNetInfo, NetAddrResolver};
+use halcyon_core::netaddr::{DefaultNetInfo, LocalIface, NetAddrResolver, NetInfoProvider, NetworkSnapshot};
 use halcyon_core::portal::discovery::{discover, DiscoveryOptions};
 use halcyon_core::portal::{
     classify, create_adapter, parse_legacy_response, Adapter, DrComAdapter, FailureKind,
@@ -28,6 +28,10 @@ use halcyon_core::portal::{
 };
 use halcyon_core::presets;
 use halcyon_core::probe::Prober;
+use halcyon_core::profiles::{
+    evaluate_profiles, normalize_profiles, suggest_subnet_cidr, NetworkProfile, PortalOverrides,
+    ProfileDecision, ProfileMatch,
+};
 use halcyon_core::selfservice::{is_captcha_visible, resolve_url, SelfServiceClient};
 use halcyon_core::traffic::{is_virtual_adapter, CounterReader, CounterSample, TrafficMonitor};
 use halcyon_core::update::is_newer;
@@ -824,4 +828,633 @@ fn audit_regression_fixes() {
     .unwrap();
     assert!(!r_html.ok);
     assert_eq!(r_html.ret_code, "1");
+}
+
+struct MockNetInfo {
+    ssids: Mutex<Vec<String>>,
+    gateways: Mutex<Vec<String>>,
+    ifaces: Mutex<Vec<LocalIface>>,
+    dns: Mutex<Vec<String>>,
+}
+
+impl MockNetInfo {
+    fn new(ssids: Vec<&str>, gateways: Vec<&str>, ifaces: Vec<LocalIface>, dns: Vec<&str>) -> Self {
+        Self {
+            ssids: Mutex::new(ssids.into_iter().map(String::from).collect()),
+            gateways: Mutex::new(gateways.into_iter().map(String::from).collect()),
+            ifaces: Mutex::new(ifaces),
+            dns: Mutex::new(dns.into_iter().map(String::from).collect()),
+        }
+    }
+
+    fn set(&self, ssids: Vec<&str>, gateways: Vec<&str>, ifaces: Vec<LocalIface>) {
+        *self.ssids.lock().unwrap() = ssids.into_iter().map(String::from).collect();
+        *self.gateways.lock().unwrap() = gateways.into_iter().map(String::from).collect();
+        *self.ifaces.lock().unwrap() = ifaces;
+    }
+}
+
+impl NetInfoProvider for MockNetInfo {
+    fn list_ipv4(&self) -> Vec<LocalIface> {
+        self.ifaces.lock().unwrap().clone()
+    }
+    fn default_gateways(&self) -> Vec<String> {
+        self.gateways.lock().unwrap().clone()
+    }
+    fn dns_suffixes(&self) -> Vec<String> {
+        self.dns.lock().unwrap().clone()
+    }
+    fn wifi_ssids(&self) -> Vec<String> {
+        self.ssids.lock().unwrap().clone()
+    }
+}
+
+#[test]
+fn network_snapshot_filters_virtual_and_dedups() {
+    let provider = MockNetInfo::new(
+        vec![" TUST-WiFi ", "tust-wifi", ""],
+        vec!["10.10.0.1", " 10.10.0.1 "],
+        vec![
+            LocalIface {
+                name: "WLAN".into(),
+                description: "Intel Wi-Fi 6E".into(),
+                ipv4: "10.10.12.34".into(),
+                mac: "aa:bb:cc:dd:ee:ff".into(),
+                is_virtual: false,
+            },
+            LocalIface {
+                name: "WLAN".into(),
+                description: "Intel Wi-Fi 6E".into(),
+                ipv4: "10.10.12.34".into(),
+                mac: "aa:bb:cc:dd:ee:ff".into(),
+                is_virtual: false,
+            },
+            LocalIface {
+                name: "FlClash".into(),
+                description: "Wintun Tunnel".into(),
+                ipv4: "198.18.0.1".into(),
+                mac: "00:00:00:00:00:00".into(),
+                is_virtual: true,
+            },
+            LocalIface {
+                name: "".into(),
+                description: "Realtek PCIe GbE".into(),
+                ipv4: "169.254.1.2".into(),
+                mac: "11:22:33:44:55:66".into(),
+                is_virtual: false,
+            },
+        ],
+        vec!["campus.edu", "CAMPUS.EDU"],
+    );
+    let snap = provider.snapshot();
+    assert_eq!(snap.ssids, vec!["TUST-WiFi"]);
+    assert_eq!(snap.gateways, vec!["10.10.0.1"]);
+    assert_eq!(snap.ipv4s, vec!["10.10.12.34"]);
+    assert_eq!(snap.adapters, vec!["WLAN", "Realtek PCIe GbE"]);
+    assert_eq!(snap.dns_suffixes, vec!["campus.edu"]);
+
+    assert_eq!(suggest_subnet_cidr("10.10.12.34"), Some("10.10.12.0/24".into()));
+    assert_eq!(suggest_subnet_cidr("127.0.0.1"), None);
+    assert_eq!(suggest_subnet_cidr("invalid"), None);
+}
+
+#[test]
+fn profile_matching_and_or_priority_empty_and_only_matched() {
+    let snap = NetworkSnapshot {
+        ssids: vec!["TUST-WiFi".into()],
+        gateways: vec!["10.10.0.1".into()],
+        ipv4s: vec!["10.10.12.34".into()],
+        adapters: vec!["Intel Wi-Fi 6E WLAN".into()],
+        dns_suffixes: vec![],
+    };
+
+    // Empty matcher NEVER matches.
+    let empty = ProfileMatch::default();
+    assert!(empty.is_empty());
+    assert!(!empty.matches(&snap));
+    let blank = ProfileMatch {
+        ssids: vec!["  ".into()],
+        ..Default::default()
+    };
+    assert!(blank.is_empty());
+    assert!(!blank.matches(&snap));
+
+    // SSID case-insensitive exact match (not substring).
+    assert!(ProfileMatch {
+        ssids: vec!["other".into(), "tust-wifi".into()],
+        ..Default::default()
+    }
+    .matches(&snap));
+    assert!(!ProfileMatch {
+        ssids: vec!["TUST".into()],
+        ..Default::default()
+    }
+    .matches(&snap));
+
+    // Gateway exact, CIDR, and prefix (and exact IP must not falsely prefix-match).
+    assert!(ProfileMatch {
+        gateways: vec!["10.10.0.1".into()],
+        ..Default::default()
+    }
+    .matches(&snap));
+    assert!(!ProfileMatch {
+        gateways: vec!["10.10.0.10".into()],
+        ..Default::default()
+    }
+    .matches(&snap));
+    assert!(ProfileMatch {
+        gateways: vec!["10.10.0.0/16".into()],
+        ..Default::default()
+    }
+    .matches(&snap));
+    assert!(ProfileMatch {
+        gateways: vec!["10.10.".into()],
+        ..Default::default()
+    }
+    .matches(&snap));
+
+    // Subnets: CIDR, exact, prefix.
+    assert!(ProfileMatch {
+        subnets: vec!["10.10.12.0/24".into()],
+        ..Default::default()
+    }
+    .matches(&snap));
+    assert!(ProfileMatch {
+        subnets: vec!["10.10.12.34".into()],
+        ..Default::default()
+    }
+    .matches(&snap));
+    assert!(ProfileMatch {
+        subnets: vec!["10.10.".into()],
+        ..Default::default()
+    }
+    .matches(&snap));
+    assert!(!ProfileMatch {
+        subnets: vec!["10.11.0.0/16".into()],
+        ..Default::default()
+    }
+    .matches(&snap));
+
+    // Adapters: case-insensitive substring.
+    assert!(ProfileMatch {
+        adapters: vec!["wi-fi".into()],
+        ..Default::default()
+    }
+    .matches(&snap));
+
+    // AND across non-empty groups, OR within group.
+    assert!(ProfileMatch {
+        ssids: vec!["nope".into(), "TUST-WIFI".into()],
+        gateways: vec!["10.10.0.1".into()],
+        subnets: vec!["10.10.0.0/16".into()],
+        adapters: vec!["wlan".into()],
+    }
+    .matches(&snap));
+    assert!(!ProfileMatch {
+        ssids: vec!["TUST-WIFI".into()],
+        gateways: vec!["192.168.1.1".into()],
+        ..Default::default()
+    }
+    .matches(&snap));
+
+    // Order priority: disabled & empty skipped, first matching enabled rule wins.
+    let mut cfg = Config::default();
+    cfg.portal_host = "10.0.0.1".into();
+    cfg.profiles = vec![
+        NetworkProfile {
+            id: "disabled-first".into(),
+            name: "禁用优先".into(),
+            enabled: false,
+            silent: true,
+            matcher: ProfileMatch { ssids: vec!["TUST-WiFi".into()], ..Default::default() },
+            ..Default::default()
+        },
+        NetworkProfile {
+            id: "empty-matcher".into(),
+            name: "空规则".into(),
+            enabled: true,
+            silent: true,
+            matcher: ProfileMatch::default(),
+            ..Default::default()
+        },
+        NetworkProfile {
+            id: "dorm-win".into(),
+            name: "宿舍网".into(),
+            enabled: true,
+            silent: false,
+            matcher: ProfileMatch { ssids: vec!["tust-wifi".into()], ..Default::default() },
+            preferred_account: "acct2".into(),
+            overrides: PortalOverrides {
+                portal_host: Some("10.10.10.10".into()),
+                ..Default::default()
+            },
+        },
+        NetworkProfile {
+            id: "second-silent".into(),
+            name: "后面静默".into(),
+            enabled: true,
+            silent: true,
+            matcher: ProfileMatch { gateways: vec!["10.10.0.1".into()], ..Default::default() },
+            ..Default::default()
+        },
+    ];
+    match evaluate_profiles(&cfg, &snap) {
+        ProfileDecision::Active { profile_id, effective_cfg, preferred_account, .. } => {
+            assert_eq!(profile_id, "dorm-win");
+            assert_eq!(effective_cfg.portal_host, "10.10.10.10");
+            assert_eq!(preferred_account, "acct2");
+        }
+        other => panic!("expected Active, got {other:?}"),
+    }
+
+    // Unmatched snapshot with profiles_only_matched = false vs true.
+    let home_snap = NetworkSnapshot {
+        ssids: vec!["Home-5G".into()],
+        gateways: vec!["192.168.1.1".into()],
+        ipv4s: vec!["192.168.1.50".into()],
+        adapters: vec!["WLAN".into()],
+        dns_suffixes: vec![],
+    };
+    cfg.profiles_only_matched = false;
+    match evaluate_profiles(&cfg, &home_snap) {
+        ProfileDecision::Default { effective_cfg } => {
+            assert_eq!(effective_cfg.portal_host, "10.0.0.1");
+        }
+        other => panic!("expected Default, got {other:?}"),
+    }
+    cfg.profiles_only_matched = true;
+    match evaluate_profiles(&cfg, &home_snap) {
+        ProfileDecision::Silent { profile_id, reason, .. } => {
+            assert!(profile_id.is_empty());
+            assert!(reason.contains("仅匹配模式"));
+        }
+        other => panic!("expected Silent, got {other:?}"),
+    }
+
+    // Normalization fills missing ids uniquely, fills empty names, trims & dedups.
+    let mut list = vec![
+        NetworkProfile {
+            id: "  ".into(),
+            name: "  ".into(),
+            matcher: ProfileMatch {
+                ssids: vec![" Dorm ".into(), "dorm".into(), "".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        NetworkProfile {
+            id: "".into(),
+            name: "宿舍".into(),
+            matcher: ProfileMatch { gateways: vec!["10.1.0.1".into()], ..Default::default() },
+            ..Default::default()
+        },
+        NetworkProfile {
+            id: "".into(),
+            name: "宿舍".into(),
+            matcher: ProfileMatch { gateways: vec!["10.2.0.1".into()], ..Default::default() },
+            ..Default::default()
+        },
+    ];
+    normalize_profiles(&mut list);
+    assert_eq!(list.len(), 3);
+    assert_eq!(list[0].name, "Dorm");
+    assert_eq!(list[0].matcher.ssids, vec!["Dorm"]);
+    assert_eq!(list[0].id, "dorm");
+    assert!(!list[1].id.is_empty() && !list[2].id.is_empty() && list[1].id != list[2].id);
+}
+
+#[test]
+fn portal_overrides_preset_merge_and_legacy_config_compat() {
+    let dir = temp_dir("prof_cfg");
+    let p = dir.join("config.json");
+    // Legacy config.json without profiles / profiles_only_matched must deserialize cleanly.
+    fs::write(&p, r#"{"portal_host":"10.1.2.3","portal_port":801}"#).unwrap();
+    let (mut cfg, err) = Config::load(&p);
+    assert!(err.is_none());
+    assert!(cfg.profiles.is_empty());
+    assert!(!cfg.profiles_only_matched);
+
+    // Preset + partial overrides: apply preset first, then explicit non-None fields, then normalize.
+    let ov = PortalOverrides {
+        preset_id: Some("njupt".into()),
+        portal_host: Some("10.99.0.1".into()),
+        portal_port: Some(8443),
+        account_prefix: Some("".into()),
+        wlan_ac_ip: Some("10.99.0.2".into()),
+        wlan_ac_name: Some("AC-NJ".into()),
+        self_service_url: Some("10.99.0.3:8080/Self/".into()),
+        ..Default::default()
+    };
+    let eff = ov.apply_to(&cfg);
+    assert_eq!(eff.preset_id, "njupt");
+    assert_eq!(eff.portal_scheme, "https"); // from njupt preset
+    assert!(eff.insecure_tls); // from njupt preset
+    assert_eq!(eff.portal_host, "10.99.0.1"); // overridden
+    assert_eq!(eff.portal_port, 8443); // overridden
+    assert_eq!(eff.account_prefix, ""); // explicitly overridden to empty
+    assert_eq!(eff.wlan_ac_ip, "10.99.0.2");
+    assert_eq!(eff.wlan_ac_name, "AC-NJ");
+    assert_eq!(eff.self_service_url, "http://10.99.0.3:8080/Self");
+
+    // ConfigPatch updates profiles & profiles_only_matched and round-trips through save/load.
+    let patch = ConfigPatch {
+        profiles: Some(vec![NetworkProfile {
+            id: "".into(),
+            name: "家里".into(),
+            enabled: true,
+            silent: true,
+            matcher: ProfileMatch { ssids: vec!["MyHome".into()], ..Default::default() },
+            preferred_account: "".into(),
+            overrides: PortalOverrides::default(),
+        }]),
+        profiles_only_matched: Some(true),
+        ..Default::default()
+    };
+    patch.apply(&mut cfg);
+    assert_eq!(cfg.profiles.len(), 1);
+    assert!(cfg.profiles_only_matched);
+    cfg.save(&p).unwrap();
+    let (reloaded, err2) = Config::load(&p);
+    assert!(err2.is_none());
+    assert_eq!(reloaded.profiles.len(), 1);
+    assert!(reloaded.profiles[0].silent);
+    assert!(reloaded.profiles_only_matched);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn engine_silent_zero_traffic_and_switch_to_campus_profile_with_override_and_preferred_account() {
+    let probe_hits = Arc::new(AtomicUsize::new(0));
+    let probe_hits_bg = probe_hits.clone();
+    let base_login_hits = Arc::new(AtomicUsize::new(0));
+    let base_login_hits_bg = base_login_hits.clone();
+    let override_login_hits = Arc::new(AtomicUsize::new(0));
+    let override_login_hits_bg = override_login_hits.clone();
+    let last_login_target = Arc::new(Mutex::new(String::new()));
+    let last_login_target_bg = last_login_target.clone();
+    let online = Arc::new(AtomicBool::new(false));
+    let online_bg = online.clone();
+
+    // Base portal + probe server
+    let base_srv = MockHttp::start(move |_, target, _| {
+        if target == "/probe" {
+            probe_hits_bg.fetch_add(1, Ordering::SeqCst);
+            if online_bg.load(Ordering::SeqCst) {
+                return "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_string();
+            }
+            return "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1/login\r\nConnection: close\r\n\r\n".to_string();
+        }
+        if target.starts_with("/eportal/portal/login") {
+            base_login_hits_bg.fetch_add(1, Ordering::SeqCst);
+            return http_ok(r#"{"result":1,"msg":"ok"}"#);
+        }
+        "HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n".to_string()
+    });
+
+    // Override portal server (different port)
+    let online_ov = online.clone();
+    let override_srv = MockHttp::start(move |_, target, _| {
+        if target.starts_with("/eportal/portal/login") {
+            override_login_hits_bg.fetch_add(1, Ordering::SeqCst);
+            *last_login_target_bg.lock().unwrap() = target.to_string();
+            online_ov.store(true, Ordering::SeqCst);
+            return http_ok(r#"{"result":1,"msg":"ok"}"#);
+        }
+        if target.starts_with("/eportal/portal/logout") || target.starts_with("/drcom/logout") {
+            online_ov.store(false, Ordering::SeqCst);
+            return http_ok(r#"{"result":1,"msg":"ok"}"#);
+        }
+        "HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n".to_string()
+    });
+
+    let dir = temp_dir("eng_prof");
+    let store = Arc::new(AccountStore::new(dir.join("accounts.txt"), Arc::new(PlaintextProtector), None));
+    store
+        .save_accounts(&[
+            Account { line_no: 1, name: "主号".into(), id: "20230001".into(), carrier: "校园网".into(), full: "20230001".into(), password: "p1".into(), preserved_ciphertext: None },
+            Account { line_no: 2, name: "宿舍专用".into(), id: "20230002".into(), carrier: "中国联通".into(), full: "20230002@unicom".into(), password: "p2".into(), preserved_ciphertext: None },
+        ])
+        .unwrap();
+
+    let mut cfg = Config::default();
+    cfg.portal_host = "127.0.0.1".into();
+    cfg.portal_port = base_srv.port;
+    cfg.account_prefix = String::new();
+    cfg.wlan_user_ip = "10.10.12.34".into();
+    cfg.probe_urls = vec![format!("http://127.0.0.1:{}/probe", base_srv.port)];
+    cfg.post_login_poll_sec = 1;
+    cfg.post_login_wait_sec = 5;
+    cfg.profiles = vec![
+        NetworkProfile {
+            id: "home-silent".into(),
+            name: "家里 Wi-Fi".into(),
+            enabled: true,
+            silent: true,
+            matcher: ProfileMatch { ssids: vec!["Home-5G".into()], ..Default::default() },
+            preferred_account: String::new(),
+            overrides: PortalOverrides::default(),
+        },
+        NetworkProfile {
+            id: "dorm-campus".into(),
+            name: "宿舍校园网".into(),
+            enabled: true,
+            silent: false,
+            matcher: ProfileMatch {
+                ssids: vec!["Campus-Dorm".into()],
+                subnets: vec!["10.10.12.0/24".into()],
+                ..Default::default()
+            },
+            preferred_account: "宿舍专用".into(),
+            overrides: PortalOverrides {
+                portal_host: Some("127.0.0.1".into()),
+                portal_port: Some(override_srv.port),
+                ..Default::default()
+            },
+        },
+    ];
+
+    let net = Arc::new(MockNetInfo::new(
+        vec!["Home-5G"],
+        vec!["192.168.1.1"],
+        vec![LocalIface {
+            name: "WLAN".into(),
+            description: "Wi-Fi".into(),
+            ipv4: "192.168.1.50".into(),
+            mac: "aa:bb:cc:dd:ee:ff".into(),
+            is_virtual: false,
+        }],
+        vec![],
+    ));
+    let resolver = Arc::new(NetAddrResolver::new(
+        "127.0.0.1".into(),
+        base_srv.port,
+        "10.10.12.34".into(),
+        String::new(),
+        net.clone(),
+    ));
+    let eng = LoginEngine::new(cfg, store, resolver, Arc::new(Logger::new(None)), Arc::new(NoopNotifier));
+    eng.set_tuning(Duration::from_millis(10), Duration::from_millis(10), override_srv.port);
+
+    // 1. On Home-5G -> Silent: ZERO probe hits, ZERO login hits (even with force=true).
+    eng.cycle_once(false);
+    let st = eng.status();
+    assert_eq!(st.state, "silent");
+    assert!(st.profile_silent);
+    assert_eq!(st.active_profile_id, "home-silent");
+    assert_eq!(st.active_profile_name, "家里 Wi-Fi");
+    assert_eq!(probe_hits.load(Ordering::SeqCst), 0, "silent mode must issue 0 probes");
+    assert_eq!(base_login_hits.load(Ordering::SeqCst), 0, "silent mode must issue 0 base logins");
+    assert_eq!(override_login_hits.load(Ordering::SeqCst), 0, "silent mode must issue 0 override logins");
+
+    eng.cycle_once(true);
+    assert_eq!(eng.status().state, "silent");
+    assert_eq!(probe_hits.load(Ordering::SeqCst), 0, "force in silent mode must not send credentials");
+    assert_eq!(base_login_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(override_login_hits.load(Ordering::SeqCst), 0);
+
+    // 2. Switch network to Campus-Dorm -> uses override portal & preferred account (index 1: 20230002@unicom).
+    net.set(
+        vec!["Campus-Dorm"],
+        vec!["10.10.12.1"],
+        vec![LocalIface {
+            name: "WLAN".into(),
+            description: "Wi-Fi".into(),
+            ipv4: "10.10.12.34".into(),
+            mac: "aa:bb:cc:dd:ee:ff".into(),
+            is_virtual: false,
+        }],
+    );
+    assert_eq!(eng.network_snapshot().ssids, vec!["Campus-Dorm"]);
+
+    eng.cycle_once(false);
+    let st2 = eng.status();
+    assert_eq!(st2.state, "online");
+    assert!(!st2.profile_silent);
+    assert_eq!(st2.active_profile_id, "dorm-campus");
+    assert_eq!(st2.active_profile_name, "宿舍校园网");
+    assert_eq!(st2.portal, format!("127.0.0.1:{}", override_srv.port));
+    assert_eq!(st2.account_full, "20230002@unicom");
+    assert_eq!(eng.effective_config().portal_port, override_srv.port);
+    assert_eq!(base_login_hits.load(Ordering::SeqCst), 0, "must hit override portal, not base portal");
+    assert_eq!(override_login_hits.load(Ordering::SeqCst), 1);
+    assert!(last_login_target.lock().unwrap().contains("20230002%40unicom"));
+
+    // 3. Manual switch within the SAME profile must stick across reconnects.
+    eng.switch_account_sync(0, Some("20230001"));
+    assert_eq!(eng.status().account_full, "20230001");
+    online.store(false, Ordering::SeqCst);
+    eng.cycle_once(false);
+    assert_eq!(eng.status().account_full, "20230001");
+    assert!(last_login_target.lock().unwrap().contains("20230001"));
+
+    // 4. Leave to Silent and return to Campus-Dorm -> preferred account applies again.
+    net.set(vec!["Home-5G"], vec!["192.168.1.1"], vec![]);
+    eng.cycle_once(false);
+    assert_eq!(eng.status().state, "silent");
+    online.store(false, Ordering::SeqCst);
+    net.set(
+        vec!["Campus-Dorm"],
+        vec!["10.10.12.1"],
+        vec![LocalIface {
+            name: "WLAN".into(),
+            description: "Wi-Fi".into(),
+            ipv4: "10.10.12.34".into(),
+            mac: "aa:bb:cc:dd:ee:ff".into(),
+            is_virtual: false,
+        }],
+    );
+    eng.cycle_once(false);
+    assert_eq!(eng.status().state, "online");
+    assert_eq!(eng.status().account_full, "20230002@unicom");
+
+    // 5. trigger_profile_reeval smoke: queues background re-eval without panicking.
+    eng.trigger_profile_reeval();
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn diag_bundle_redacts_profile_secrets_and_uses_effective_portal() {
+    let mut cfg = Config::default();
+    cfg.portal_host = "10.22.33.44".into();
+    cfg.portal_port = 801;
+    cfg.profiles_only_matched = true;
+    cfg.profiles = vec![NetworkProfile {
+        id: "secret-dorm".into(),
+        name: "MyHome-SSID-Secret 宿舍".into(),
+        enabled: true,
+        silent: false,
+        matcher: ProfileMatch {
+            ssids: vec!["MyHome-SSID-Secret".into()],
+            gateways: vec!["10.77.88.1".into()],
+            subnets: vec!["10.77.88.0/24".into()],
+            adapters: vec!["WLAN".into()],
+        },
+        preferred_account: "20998877@cmcc".into(),
+        overrides: PortalOverrides {
+            portal_host: Some("10.88.99.11".into()),
+            portal_port: Some(802),
+            wlan_ac_ip: Some("10.66.55.44".into()),
+            wlan_ac_name: Some("AC-SECRET-09".into()),
+            ..Default::default()
+        },
+    }];
+
+    let net = Arc::new(MockNetInfo::new(
+        vec!["MyHome-SSID-Secret"],
+        vec!["10.77.88.1"],
+        vec![LocalIface {
+            name: "WLAN".into(),
+            description: "Wi-Fi".into(),
+            ipv4: "10.77.88.23".into(),
+            mac: "aa:bb:cc:dd:ee:ff".into(),
+            is_virtual: false,
+        }],
+        vec![],
+    ));
+    let store = Arc::new(AccountStore::new(temp_dir("diag_prof").join("a.txt"), Arc::new(PlaintextProtector), None));
+    let eng = LoginEngine::new(
+        cfg.clone(),
+        store,
+        Arc::new(NetAddrResolver::new("10.22.33.44".into(), 801, "".into(), "".into(), net)),
+        Arc::new(Logger::new(None)),
+        Arc::new(NoopNotifier),
+    );
+    // Run reload so effective_cfg reflects override portal, then synthesize matching status fields.
+    eng.reload(cfg.clone());
+    let mut st = eng.status();
+    st.active_profile_id = "secret-dorm".into();
+    st.active_profile_name = "MyHome-SSID-Secret 宿舍".into();
+    st.profile_reason = "已匹配情境「MyHome-SSID-Secret 宿舍」 gw=10.77.88.1".into();
+
+    let logs = vec![
+        "matched ssid=MyHome-SSID-Secret gw=10.77.88.1 subnet=10.77.88.0/24".to_string(),
+        "override portal=10.88.99.11 ac=10.66.55.44 acname=AC-SECRET-09 pref=20998877@cmcc".to_string(),
+    ];
+    let bundle = build_bundle(
+        "3.1.0",
+        "user",
+        &cfg,
+        &[],
+        st,
+        DiagResult { probe_results: vec![], portal_ok: false, self_check: vec![], accounts: 0, online: false },
+        None,
+        &logs,
+    );
+    assert_eq!(bundle.config.profiles_count, 1);
+    assert!(bundle.config.profiles_only_matched);
+    assert_eq!(bundle.status.portal, "10.88.*.*:802");
+
+    let json = serde_json::to_string(&bundle).unwrap();
+    for forbidden in [
+        "MyHome-SSID-Secret",
+        "10.77.88.1",
+        "10.77.88.0/24",
+        "10.88.99.11",
+        "10.66.55.44",
+        "AC-SECRET-09",
+        "20998877@cmcc",
+    ] {
+        assert!(!json.contains(forbidden), "leaked {forbidden} in {json}");
+    }
 }

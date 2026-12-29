@@ -8,6 +8,7 @@ use serde_json::Value;
 use url::Url;
 
 use crate::presets::Preset;
+use crate::profiles::{normalize_profiles, NetworkProfile};
 use crate::util::atomic_write;
 
 pub const PROTO_EPORTAL: &str = "eportal";
@@ -59,6 +60,11 @@ pub struct Config {
 
     pub self_service_url: String,
 
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profiles: Vec<NetworkProfile>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub profiles_only_matched: bool,
+
     #[serde(skip_serializing_if = "String::is_empty")]
     pub ui_theme: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -107,6 +113,8 @@ impl Default for Config {
             hard_fail_patterns: default_hard_fail_patterns(),
             notify_enabled: true,
             self_service_url: String::new(),
+            profiles: Vec::new(),
+            profiles_only_matched: false,
             ui_theme: "light".to_string(),
             ui_accent: "mono".to_string(),
             ui_font_scale: 100,
@@ -187,6 +195,8 @@ pub struct ConfigPatch {
     pub hard_fail_patterns: Option<Vec<String>>,
     pub notify_enabled: Option<bool>,
     pub self_service_url: Option<String>,
+    pub profiles: Option<Vec<NetworkProfile>>,
+    pub profiles_only_matched: Option<bool>,
     pub ui_theme: Option<String>,
     pub ui_accent: Option<String>,
     pub ui_font_scale: Option<u16>,
@@ -230,6 +240,8 @@ impl ConfigPatch {
         set_if!(hard_fail_patterns);
         set_if!(notify_enabled);
         set_if!(self_service_url);
+        set_if!(profiles);
+        set_if!(profiles_only_matched);
         set_if!(ui_theme);
         set_if!(ui_accent);
         set_if!(ui_font_scale);
@@ -349,6 +361,7 @@ impl Config {
         self.wlan_ac_ip = self.wlan_ac_ip.trim().to_string();
         self.wlan_ac_name = self.wlan_ac_name.trim().to_string();
         self.self_service_url = normalize_self_service_url(&self.self_service_url);
+        normalize_profiles(&mut self.profiles);
         self.ui_theme = normalize_choice(&self.ui_theme, &["light", "dark", "system"], "light");
         self.ui_accent = normalize_choice(
             &self.ui_accent,

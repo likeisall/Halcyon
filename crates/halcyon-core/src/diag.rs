@@ -28,6 +28,8 @@ pub struct RedactedConfig {
     pub login_retry_count: i32,
     pub post_login_wait_sec: i32,
     pub has_self_service_url: bool,
+    pub profiles_count: usize,
+    pub profiles_only_matched: bool,
     pub ui_theme: String,
 }
 
@@ -107,8 +109,59 @@ pub fn build_bundle(
     if !cfg.wlan_user_mac.is_empty() {
         secrets.push(cfg.wlan_user_mac.clone());
     }
+    if !cfg.wlan_ac_ip.is_empty() {
+        secrets.push(cfg.wlan_ac_ip.clone());
+    }
+    if !cfg.wlan_ac_name.is_empty() {
+        secrets.push(cfg.wlan_ac_name.clone());
+    }
+    for p in &cfg.profiles {
+        for s in &p.matcher.ssids {
+            if !s.trim().is_empty() {
+                secrets.push(s.trim().to_string());
+            }
+        }
+        for s in &p.matcher.gateways {
+            if !s.trim().is_empty() {
+                secrets.push(s.trim().to_string());
+            }
+        }
+        for s in &p.matcher.subnets {
+            if !s.trim().is_empty() {
+                secrets.push(s.trim().to_string());
+            }
+        }
+        if let Some(ref h) = p.overrides.portal_host {
+            if !h.trim().is_empty() {
+                secrets.push(h.trim().to_string());
+            }
+        }
+        if let Some(ref ip) = p.overrides.wlan_ac_ip {
+            if !ip.trim().is_empty() {
+                secrets.push(ip.trim().to_string());
+            }
+        }
+        if let Some(ref name) = p.overrides.wlan_ac_name {
+            if !name.trim().is_empty() {
+                secrets.push(name.trim().to_string());
+            }
+        }
+        if !p.preferred_account.trim().is_empty() {
+            let pref = p.preferred_account.trim();
+            secrets.push(pref.to_string());
+            let enc: String = url::form_urlencoded::byte_serialize(pref.as_bytes()).collect();
+            if enc != pref {
+                secrets.push(enc);
+            }
+        }
+    }
     if !status.ip.is_empty() {
         secrets.push(status.ip.clone());
+    }
+    if let Some(portal_host) = extract_authority_host(&status.portal) {
+        if !portal_host.is_empty() {
+            secrets.push(portal_host);
+        }
     }
     if let Some(ref d) = discovery {
         if !d.wlan_ac_ip.is_empty() {
@@ -152,11 +205,9 @@ pub fn build_bundle(
     status.account_full = redact(&status.account_full);
     status.account_text = redact(&status.account_text);
     status.ip = mask_ip(&status.ip);
-    status.portal = if cfg.portal_host.is_empty() {
-        String::new()
-    } else {
-        format!("{}:{}", mask_host(&cfg.portal_host), cfg.portal_port)
-    };
+    status.portal = mask_authority(&status.portal);
+    status.active_profile_name = redact(&status.active_profile_name);
+    status.profile_reason = redact(&status.profile_reason);
     for att in &mut status.last_attempts {
         att.name = redact(&att.name);
         att.full = "***".to_string();
@@ -239,6 +290,8 @@ pub fn build_bundle(
             login_retry_count: cfg.login_retry_count,
             post_login_wait_sec: cfg.post_login_wait_sec,
             has_self_service_url: !cfg.self_service_url.is_empty(),
+            profiles_count: cfg.profiles.len(),
+            profiles_only_matched: cfg.profiles_only_matched,
             ui_theme: cfg.ui_theme.clone(),
         },
         accounts: acct_summary,
@@ -274,4 +327,40 @@ fn mask_host(host: &str) -> String {
         return format!("***.{}", parts[parts.len() - 1]);
     }
     "***".to_string()
+}
+
+fn extract_authority_host(auth: &str) -> Option<String> {
+    let t = auth.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Some(rest) = t.strip_prefix('[') {
+        if let Some((host, _)) = rest.split_once(']') {
+            return Some(host.to_string());
+        }
+    }
+    if let Some((host, port)) = t.rsplit_once(':') {
+        if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(host.to_string());
+        }
+    }
+    Some(t.to_string())
+}
+
+fn mask_authority(auth: &str) -> String {
+    let t = auth.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = t.strip_prefix('[') {
+        if let Some((host, tail)) = rest.split_once(']') {
+            return format!("{}{}", mask_host(host), tail);
+        }
+    }
+    if let Some((host, port)) = t.rsplit_once(':') {
+        if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
+            return format!("{}:{}", mask_host(host), port);
+        }
+    }
+    mask_host(t)
 }

@@ -9,6 +9,7 @@ pub mod netaddr;
 pub mod portal;
 pub mod presets;
 pub mod probe;
+pub mod profiles;
 pub mod selfservice;
 pub mod traffic;
 pub mod update;

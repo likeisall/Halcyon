@@ -1,8 +1,21 @@
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 use crate::util::normalize_mac;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct NetworkSnapshot {
+    pub ssids: Vec<String>,
+    pub gateways: Vec<String>,
+    pub ipv4s: Vec<String>,
+    pub adapters: Vec<String>,
+    pub dns_suffixes: Vec<String>,
+}
 
 #[derive(Debug, Clone)]
 pub struct LocalIface {
@@ -23,6 +36,57 @@ pub trait NetInfoProvider: Send + Sync {
     fn dns_suffixes(&self) -> Vec<String> {
         Vec::new()
     }
+    fn wifi_ssids(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn snapshot(&self) -> NetworkSnapshot {
+        let ssids = dedup_trimmed(self.wifi_ssids());
+        let gateways = dedup_trimmed(self.default_gateways());
+        let dns_suffixes = dedup_trimmed(self.dns_suffixes());
+
+        let mut ipv4s = Vec::new();
+        let mut seen_ip = HashSet::new();
+        let mut adapters = Vec::new();
+        let mut seen_adapter = HashSet::new();
+
+        for ifc in self.list_ipv4() {
+            if ifc.is_virtual {
+                continue;
+            }
+            let ip = ifc.ipv4.trim();
+            if is_usable_ipv4(ip) && seen_ip.insert(ip.to_string()) {
+                ipv4s.push(ip.to_string());
+            }
+            let adapter_label = if !ifc.name.trim().is_empty() {
+                ifc.name.trim()
+            } else {
+                ifc.description.trim()
+            };
+            if !adapter_label.is_empty() && seen_adapter.insert(adapter_label.to_lowercase()) {
+                adapters.push(adapter_label.to_string());
+            }
+        }
+
+        NetworkSnapshot {
+            ssids,
+            gateways,
+            ipv4s,
+            adapters,
+            dns_suffixes,
+        }
+    }
+}
+
+fn dedup_trimmed(items: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let t = item.trim();
+        if !t.is_empty() && seen.insert(t.to_lowercase()) {
+            out.push(t.to_string());
+        }
+    }
+    out
 }
 
 pub struct DefaultNetInfo;
@@ -81,6 +145,10 @@ impl NetAddrResolver {
         g.cached_ip.clear();
         g.cached_mac.clear();
         g.generation = g.generation.wrapping_add(1);
+    }
+
+    pub fn snapshot(&self) -> NetworkSnapshot {
+        self.provider.snapshot()
     }
 
     pub fn resolve(&self) -> Result<(String, String), String> {
