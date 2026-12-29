@@ -817,11 +817,19 @@
     $('sStateText').textContent = stateLabel;
     const sideDot = $('sideDot');
     const sideTxt = $('sideStatusText');
+    const sideIp = $('sideStatusIp');
+    const sideBtn = $('sideStatusBtn');
     if (sideDot) sideDot.dataset.state = st.state;
-    if (sideTxt) {
-      sideTxt.textContent = st.state === 'online' && st.ip
-        ? `${stateLabel} · ${st.ip}`
-        : stateLabel;
+    if (sideTxt) sideTxt.textContent = stateLabel;
+    if (sideIp) {
+      const showIp = st.state === 'online' && !!st.ip;
+      sideIp.hidden = !showIp;
+      sideIp.textContent = showIp ? st.ip : '';
+    }
+    if (sideBtn) {
+      sideBtn.title = st.state === 'online' && st.ip
+        ? `${stateLabel} · ${st.ip}（点击返回状态页）`
+        : `${stateLabel}（点击返回状态页）`;
     }
 
     const subs = [];

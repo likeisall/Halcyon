@@ -138,9 +138,12 @@
         <svg class="chev-r" viewBox="0 0 12 12" width="11" height="11" aria-hidden="true"><path d="M4.5 3 7.5 6l-3 3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
       </button>
       <button type="button" class="side-status" id="sideStatusBtn" title="点击返回状态页">
-        <span class="dot sm" id="sideDot" data-state="starting" aria-hidden="true"></span>
-        <span class="side-status-txt mono" id="sideStatusText">启动中…</span>
-        <span class="tag xs" id="wModeBadge" hidden>服务</span>
+        <span class="side-status-row">
+          <span class="dot sm" id="sideDot" data-state="starting" aria-hidden="true"></span>
+          <span class="side-status-txt" id="sideStatusText">启动中…</span>
+          <span class="tag xs" id="wModeBadge" hidden>服务</span>
+        </span>
+        <span class="side-status-ip mono" id="sideStatusIp" hidden></span>
       </button>
     </div>
   </aside>
