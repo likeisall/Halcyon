@@ -1153,7 +1153,6 @@
   function renderSelfServiceHistory(info, localIps) {
     const histList = $('ssHistoryList');
     const histCount = $('ssHistoryCount');
-    const histFoot = $('ssHistoryFoot');
     const seg = $('ssHistorySeg');
     if (!histList || !histCount) return;
 
@@ -1226,16 +1225,6 @@
             ${metrics ? `<span class="val mono">${esc(metrics)}</span>` : ''}
           </div>`;
         }).join('');
-      }
-    }
-
-    if (histFoot) {
-      if (src === 'dashboard') {
-        histFoot.textContent = '数据来自自助服务「近期登录记录」，按 MAC 自动合并去重（同一设备多次登录合并显示）。';
-      } else if (src === 'bill') {
-        histFoot.textContent = '数据来自自助服务近 30 天「上网详单」（最多拉取最近 50 条），按 MAC 自动合并去重。';
-      } else {
-        histFoot.textContent = '当前高校自助服务未开放历史登录接口，以下仅包含当前在线设备。';
       }
     }
   }
@@ -1547,9 +1536,9 @@
     syncScaleSeg();
     syncHooksAllowedUi();
     if (c.preset_id) {
-      $('presetCurSub').textContent = `当前预设：${c.preset_id}（可随时搜索切换）`;
+      $('presetCurSub').textContent = `当前：${c.preset_id}`;
     } else {
-      $('presetCurSub').textContent = '覆盖 Dr.COM / 华为 / 深澜 / 锐捷及外部自定义预设';
+      $('presetCurSub').textContent = '';
     }
     setCfgDirty(false);
     renderProfilesSection();
@@ -2394,11 +2383,11 @@
         countEl.textContent = `${meta.total_count} 条预设`;
       }
       if (subEl) {
-        const warnPart = meta.warnings && meta.warnings.length ? ` · ${meta.warnings.length} 条加载警告` : '';
+        const warnPart = meta.warnings && meta.warnings.length ? ` · ${meta.warnings.length} 条警告` : '';
         if (meta.external_count > 0) {
-          subEl.textContent = `已热加载 ${meta.external_count} 条外部预设（覆盖内置 ${meta.override_count} 条）${warnPart}`;
+          subEl.textContent = `已加载 ${meta.external_count} 条外部预设${warnPart}`;
         } else {
-          subEl.textContent = `支持从 presets/ 热加载、JSON 校验导入与纯净导出分享${warnPart}`;
+          subEl.textContent = warnPart ? `${meta.warnings.length} 条加载警告` : '';
         }
       }
     } else if (state.presets.length) {
@@ -3626,7 +3615,7 @@
           ? 'Linux 无头版'
           : '便携版';
     if (!r) {
-      sub.textContent = `当前版本 v${state.version}（${kindLabel}）· 仅手动查询 GitHub Releases`;
+      sub.textContent = `当前版本 v${state.version}（${kindLabel}）`;
       openBtn.hidden = true;
       instBtn.hidden = true;
       if (!keepBox) box.hidden = true;
