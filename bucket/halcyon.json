@@ -1,12 +1,12 @@
 {
-    "version": "3.2.0",
+    "version": "3.3.0",
     "description": "Lightweight Rust campus network auto-login daemon & WebView2 client (Dr.COM / Huawei ePortal)",
     "homepage": "https://github.com/likeisall/Halcyon",
     "license": "MIT",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/likeisall/Halcyon/releases/download/v3.2.0/Halcyon-3.2.0-win-x64-portable.zip",
-            "hash": "b355b515591a63c0435695eee6b2fdf9429262366053de82db431e732e71f99e"
+            "url": "https://github.com/likeisall/Halcyon/releases/download/v3.3.0/Halcyon-3.3.0-win-x64-portable.zip",
+            "hash": "b23af96030457c547ce1d8281791c16f61db2e0ea4de450456c7c8b47554f3d5"
         }
     },
     "bin": [
