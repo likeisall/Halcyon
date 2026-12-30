@@ -3831,18 +3831,23 @@
         btn.textContent = origText;
       }
     });
+    window.__cnOpenUrlResult = (r) => {
+      if (r && !r.ok && r.error) toast(r.error);
+    };
     $('updateOpenBtn').addEventListener('click', async () => {
-      if (!state.updateUrl) return;
-      if (state.webPanel) {
-        if (/^https?:\/\//i.test(state.updateUrl)) {
-          window.open(state.updateUrl, '_blank', 'noopener,noreferrer');
-        } else {
-          toast('不支持的下载链接协议');
-        }
+      const url = state.updateUrl;
+      if (!url) return;
+      if (!/^https?:\/\//i.test(url)) {
+        toast('不支持的下载链接协议');
         return;
       }
-      try { await api('/api/open-url', { method: 'POST', body: { url: state.updateUrl } }); }
-      catch (e) { toast(e.message); }
+      if (postHost(`open-url:${url}`)) return;
+      if (state.webPanel || state.mode === 'service') {
+        window.open(url, '_blank', 'noopener,noreferrer');
+        return;
+      }
+      try { await api('/api/open-url', { method: 'POST', body: { url } }); }
+      catch (_) { window.open(url, '_blank', 'noopener,noreferrer'); }
     });
 
     // Logs
@@ -3895,10 +3900,12 @@
       return;
     }
     if (!r.ok) {
-      sub.textContent = r.error || '检查更新失败';
-      openBtn.hidden = true;
+      sub.textContent = `检查更新失败（当前 v${state.version} · ${kindLabel}）`;
+      state.updateUrl = r.release_url || 'https://github.com/likeisall/Halcyon/releases';
+      openBtn.hidden = false;
       instBtn.hidden = true;
-      if (!keepBox) box.hidden = true;
+      box.hidden = false;
+      box.textContent = `${r.error || '网络请求失败'}（若本机开启了代理请确认代理可用，或点击「前往下载 ↗」手动查看 Releases）`;
       return;
     }
     if (r.has_update) {

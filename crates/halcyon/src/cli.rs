@@ -2691,7 +2691,7 @@ fn cmd_update(args: &[String], data_dir: &Path, exe_path: &Path, flags: &Flags) 
     }
 
     let kind = platform::detect_install_kind(exe_path);
-    let proxy = platform::system_proxy_url();
+    let proxy = platform::system_proxy_url_for_data_dir(data_dir);
     let res = update::check_latest(VERSION, proxy.as_deref());
     if !res.ok {
         if flags.json {

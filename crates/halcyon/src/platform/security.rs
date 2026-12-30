@@ -27,7 +27,7 @@ use windows_sys::Win32::System::Console::{
 };
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
-    KEY_QUERY_VALUE, REG_DWORD, REG_SZ,
+    HKEY_USERS, KEY_QUERY_VALUE, REG_DWORD, REG_SZ,
 };
 use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
 use windows_sys::Win32::System::Threading::{
@@ -220,69 +220,120 @@ pub fn is_dark_apps() -> bool {
     .is_some_and(|v| v == 0)
 }
 
-pub fn get_system_proxy() -> Option<String> {
-    let enabled = read_hkcu_dword(
-        r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
-        "ProxyEnable",
-    )?;
+const INTERNET_SETTINGS_SUBKEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+
+/// Reads the Windows system HTTP/HTTPS proxy.
+///
+/// Checks `HKEY_CURRENT_USER` first; when running inside a Windows service (`LocalSystem`),
+/// `HKCU` maps to `.DEFAULT` rather than the interactive desktop user, so falls back to
+/// `HKEY_USERS\<owner_sid>` when a valid service-owner SID is provided.
+pub fn get_system_proxy_for_owner_sid(owner_sid: Option<&str>) -> Option<String> {
+    if let Some(p) = read_system_proxy_from_hive(HKEY_CURRENT_USER, INTERNET_SETTINGS_SUBKEY) {
+        return Some(p);
+    }
+    let sid = owner_sid.map(str::trim).filter(|s| {
+        !s.is_empty() && !s.eq_ignore_ascii_case("S-1-5-18") && is_valid_windows_sid(s)
+    })?;
+    let user_subkey = format!(r"{sid}\{INTERNET_SETTINGS_SUBKEY}");
+    read_system_proxy_from_hive(HKEY_USERS, &user_subkey)
+}
+
+fn read_system_proxy_from_hive(root: HKEY, subkey: &str) -> Option<String> {
+    let enabled = read_reg_dword(root, subkey, "ProxyEnable")?;
     if enabled == 0 {
         return None;
     }
-    let server = read_hkcu_string(
-        r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
-        "ProxyServer",
-    )?;
-    let s = server.trim();
+    let server = read_reg_string(root, subkey, "ProxyServer")?;
+    parse_windows_proxy_server(&server)
+}
+
+fn is_valid_windows_sid(s: &str) -> bool {
+    if s.len() > 128 {
+        return false;
+    }
+    let mut parts = s.split('-');
+    if parts.next() != Some("S") {
+        return false;
+    }
+    let mut count = 0usize;
+    for seg in parts {
+        if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 3
+}
+
+fn normalize_http_proxy_addr(raw: &str) -> Option<String> {
+    let addr = raw.trim();
+    if addr.is_empty() {
+        return None;
+    }
+    if let Some((scheme, rest)) = addr.split_once("://") {
+        if rest.trim().is_empty() {
+            return None;
+        }
+        if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+            return Some(addr.to_string());
+        }
+        return None;
+    }
+    Some(format!("http://{addr}"))
+}
+
+fn parse_windows_proxy_server(raw: &str) -> Option<String> {
+    let s = raw.trim();
     if s.is_empty() {
         return None;
     }
-    if s.contains("://") {
-        Some(s.to_string())
-    } else if s.contains('=') {
-        // Per-scheme format: `http=127.0.0.1:7890;https=127.0.0.1:7890`
+    if s.contains("://") && !s.contains('=') {
+        return normalize_http_proxy_addr(s);
+    }
+    if s.contains('=') {
+        // Per-scheme format: `http=127.0.0.1:7890;https=127.0.0.1:7890;socks=127.0.0.1:7891`
         let mut http_fallback: Option<String> = None;
         for part in s.split(';') {
             let p = part.trim();
             if let Some(rest) = halcyon_core::util::strip_prefix_ascii_ci(p, "https=") {
-                let addr = rest.trim();
-                if !addr.is_empty() {
-                    return Some(if addr.contains("://") {
-                        addr.to_string()
-                    } else {
-                        format!("http://{addr}")
-                    });
+                if let Some(url) = normalize_http_proxy_addr(rest) {
+                    return Some(url);
                 }
             } else if http_fallback.is_none() {
                 if let Some(rest) = halcyon_core::util::strip_prefix_ascii_ci(p, "http=") {
-                    let addr = rest.trim();
-                    if !addr.is_empty() {
-                        http_fallback = Some(if addr.contains("://") {
-                            addr.to_string()
-                        } else {
-                            format!("http://{addr}")
-                        });
-                    }
+                    http_fallback = normalize_http_proxy_addr(rest);
                 }
             }
         }
-        http_fallback
-    } else {
-        Some(format!("http://{s}"))
+        return http_fallback;
     }
+    normalize_http_proxy_addr(s)
 }
 
 pub fn read_hkcu_dword(subkey: &str, name: &str) -> Option<u32> {
+    read_reg_dword(HKEY_CURRENT_USER, subkey, name)
+}
+
+fn read_reg_dword(root: HKEY, subkey: &str, name: &str) -> Option<u32> {
     unsafe {
         let mut hkey: HKEY = ptr::null_mut();
         let sk = to_wide(subkey);
-        if RegOpenKeyExW(HKEY_CURRENT_USER, sk.as_ptr(), 0, KEY_QUERY_VALUE, &mut hkey) != 0 {
+        if RegOpenKeyExW(root, sk.as_ptr(), 0, KEY_QUERY_VALUE, &mut hkey) != 0 {
             return None;
         }
         let vn = to_wide(name);
         let mut ty = 0u32;
         let mut val = 0u32;
         let mut len = 4u32;
-        let rc = RegQueryValueExW(hkey, vn.as_ptr(), ptr::null_mut(), &mut ty, &mut val as *mut _ as _, &mut len);
+        let rc = RegQueryValueExW(
+            hkey,
+            vn.as_ptr(),
+            ptr::null_mut(),
+            &mut ty,
+            &mut val as *mut _ as _,
+            &mut len,
+        );
         RegCloseKey(hkey);
         if rc == 0 && ty == REG_DWORD {
             Some(val)
@@ -547,4 +598,51 @@ fn apply_dacl(path: &Path, sids: &[(Vec<u8>, bool)]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_proxy_parser_handles_plain_per_scheme_and_filters_unsupported() {
+        assert_eq!(
+            parse_windows_proxy_server("127.0.0.1:7890").as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http://127.0.0.1:7890").as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http=127.0.0.1:7890;https=127.0.0.1:7891;socks=127.0.0.1:7892")
+                .as_deref(),
+            Some("http://127.0.0.1:7891")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("socks=127.0.0.1:7892;http=127.0.0.1:7890").as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(parse_windows_proxy_server("socks=127.0.0.1:7892"), None);
+        assert_eq!(parse_windows_proxy_server("socks5://127.0.0.1:7892"), None);
+        assert_eq!(parse_windows_proxy_server("   "), None);
+    }
+
+    #[test]
+    fn windows_sid_validator_rejects_registry_injection_and_matches_current_user() {
+        assert!(is_valid_windows_sid("S-1-5-21-1234567890-123456789-123456789-1001"));
+        assert!(!is_valid_windows_sid(""));
+        assert!(!is_valid_windows_sid("S-1-5"));
+        assert!(!is_valid_windows_sid(r"S-1-5-21-1001\..\.DEFAULT"));
+        assert!(!is_valid_windows_sid("S-1-5-21-abc"));
+
+        let cur_sid = current_user_sid_string().expect("current user SID should be readable");
+        assert!(is_valid_windows_sid(&cur_sid));
+        let hkcu_proxy = read_system_proxy_from_hive(HKEY_CURRENT_USER, INTERNET_SETTINGS_SUBKEY);
+        let hku_proxy = read_system_proxy_from_hive(
+            HKEY_USERS,
+            &format!(r"{cur_sid}\{INTERNET_SETTINGS_SUBKEY}"),
+        );
+        assert_eq!(hku_proxy, hkcu_proxy);
+    }
 }

@@ -828,7 +828,7 @@ fn build_update_check_response(s: &AppState, res: &UpdateCheckResult, is_remote_
     } else if is_remote_web {
         "远程 Web 面板不支持拉起安装器升级，请在本机操作".to_string()
     } else if s.mode == "service" {
-        "Windows 系统服务模式禁止自动执行安装程序，请前往 Releases 页面手动升级".to_string()
+        "Windows 系统服务模式禁止自动执行安装程序，请点击「前往下载 ↗」或使用 CLI `Halcyon update --download` 校验下载后手动运行安装器".to_string()
     } else if kind == platform::InstallKind::Scoop {
         "当前通过 Scoop 安装，请在终端执行 scoop update halcyon 更新".to_string()
     } else if !cfg!(windows) {
@@ -1876,7 +1876,7 @@ impl RequestHandler for ApiHandler {
             }
 
             ("GET" | "POST", "/api/update/check") => {
-                let proxy = platform::system_proxy_url();
+                let proxy = platform::system_proxy_url_for_data_dir(&s.data_dir);
                 let res = update::check_latest(VERSION, proxy.as_deref());
                 *s.last_update.lock().unwrap() = Some((res.clone(), Instant::now()));
                 HttpResponse::ok_json(&build_update_check_response(s, &res, req.is_remote_web))
@@ -1928,7 +1928,7 @@ impl RequestHandler for ApiHandler {
                 }
                 let _guard = ResetFlag(&s.update_installing);
 
-                let proxy = platform::system_proxy_url();
+                let proxy = platform::system_proxy_url_for_data_dir(&s.data_dir);
                 let cached = s.last_update.lock().unwrap().clone();
                 let check = match cached {
                     Some((ref c, checked_at))
@@ -2117,6 +2117,12 @@ impl RequestHandler for ApiHandler {
                     return HttpResponse::err_json(
                         403,
                         "远程 Web 面板禁止在守护进程所在主机打开链接",
+                    );
+                }
+                if s.mode == "service" || platform::is_local_system() {
+                    return HttpResponse::err_json(
+                        403,
+                        "Windows 系统服务模式禁止以服务权限打开外部链接，请在桌面端或浏览器直接访问",
                     );
                 }
                 #[derive(Deserialize)]
@@ -3199,6 +3205,15 @@ mod tests {
         assert_eq!(resp.status, 403);
         let body: Value = serde_json::from_slice(&resp.body).unwrap();
         assert_eq!(body.get("ok").and_then(|v| v.as_bool()), Some(false));
+
+        let open_resp = handler.handle(&make_req(
+            "POST",
+            "/api/open-url",
+            json!({ "url": "https://github.com/likeisall/Halcyon/releases" }),
+        ));
+        assert_eq!(open_resp.status, 403);
+        let open_body: Value = serde_json::from_slice(&open_resp.body).unwrap();
+        assert_eq!(open_body.get("ok").and_then(|v| v.as_bool()), Some(false));
         let _ = fs::remove_dir_all(dir);
     }
 

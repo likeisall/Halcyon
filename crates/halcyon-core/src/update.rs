@@ -336,12 +336,26 @@ fn resolve_proxy(proxy_url: Option<&str>) -> Option<String> {
         .or_else(|| std::env::var("http_proxy").ok().filter(|s| !s.trim().is_empty()))
 }
 
+enum HttpFetchError {
+    Policy(String),
+    Status(String),
+    Transport(String),
+}
+
+impl HttpFetchError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Policy(s) | Self::Status(s) | Self::Transport(s) => s,
+        }
+    }
+}
+
 fn http_get_follow(
     agent: &ureq::Agent,
     initial_url: &str,
     accept: Option<&str>,
     allow_local_http: bool,
-) -> Result<ureq::Response, String> {
+) -> Result<ureq::Response, HttpFetchError> {
     let mut current = initial_url.trim().to_string();
     for hop in 0..=MAX_REDIRECTS {
         let allowed = if hop == 0 {
@@ -351,7 +365,9 @@ fn http_get_follow(
                 || (allow_local_http && is_loopback_http_url(&current))
         };
         if !allowed {
-            return Err(format!("拒绝访问不受信任的下载地址：{current}"));
+            return Err(HttpFetchError::Policy(format!(
+                "拒绝访问不受信任的下载地址：{current}"
+            )));
         }
 
         let mut req = agent.get(&current);
@@ -361,31 +377,62 @@ fn http_get_follow(
         let resp = match req.call() {
             Ok(r) => r,
             Err(ureq::Error::Status(code, _)) => {
-                return Err(format!("服务器返回 HTTP {code}"));
+                return Err(HttpFetchError::Status(format!("服务器返回 HTTP {code}")));
             }
-            Err(e) => return Err(format!("网络请求失败：{e}")),
+            Err(e) => return Err(HttpFetchError::Transport(format!("网络请求失败：{e}"))),
         };
         let status = resp.status();
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             if hop == MAX_REDIRECTS {
-                return Err("重定向次数过多".to_string());
+                return Err(HttpFetchError::Policy("重定向次数过多".to_string()));
             }
             let Some(loc) = resp.header("Location") else {
-                return Err(format!("HTTP {status} 响应缺少 Location 头"));
+                return Err(HttpFetchError::Status(format!(
+                    "HTTP {status} 响应缺少 Location 头"
+                )));
             };
-            let base = Url::parse(&current).map_err(|e| format!("解析当前地址失败：{e}"))?;
+            let base = Url::parse(&current)
+                .map_err(|e| HttpFetchError::Policy(format!("解析当前地址失败：{e}")))?;
             let next = base
                 .join(loc.trim())
-                .map_err(|e| format!("解析跳转地址失败：{e}"))?;
+                .map_err(|e| HttpFetchError::Policy(format!("解析跳转地址失败：{e}")))?;
             current = next.to_string();
             continue;
         }
         if !(200..300).contains(&status) {
-            return Err(format!("服务器返回异常状态码 HTTP {status}"));
+            return Err(HttpFetchError::Status(format!(
+                "服务器返回异常状态码 HTTP {status}"
+            )));
         }
         return Ok(resp);
     }
-    Err("重定向次数过多".to_string())
+    Err(HttpFetchError::Policy("重定向次数过多".to_string()))
+}
+
+fn http_get_with_proxy_fallback(
+    timeout: Duration,
+    connect_timeout: Duration,
+    initial_url: &str,
+    accept: Option<&str>,
+    proxy: Option<&str>,
+    allow_local_http: bool,
+) -> Result<ureq::Response, String> {
+    if let Some(p) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
+        let proxy_agent = build_http_agent(timeout, connect_timeout, false, Some(p), false);
+        match http_get_follow(&proxy_agent, initial_url, accept, allow_local_http) {
+            Ok(resp) => return Ok(resp),
+            Err(HttpFetchError::Policy(msg) | HttpFetchError::Status(msg)) => return Err(msg),
+            Err(HttpFetchError::Transport(_)) => {
+                // Proxy may be stale or closed; retry direct once without leaking proxy credentials.
+                let direct_agent = build_http_agent(timeout, connect_timeout, false, None, false);
+                return http_get_follow(&direct_agent, initial_url, accept, allow_local_http)
+                    .map_err(|e| format!("经代理连接失败，直连亦失败（{}）", e.into_message()));
+            }
+        }
+    }
+    let direct_agent = build_http_agent(timeout, connect_timeout, false, None, false);
+    http_get_follow(&direct_agent, initial_url, accept, allow_local_http)
+        .map_err(HttpFetchError::into_message)
 }
 
 /// Manually checks GitHub Releases for a newer version. Never downloads or overwrites binaries.
@@ -428,17 +475,12 @@ fn check_url_inner(
     };
     let env_proxy = resolve_proxy(proxy_url);
     let allow_local_http = allow_local_http && is_loopback_http_url(api_url);
-    let agent = build_http_agent(
+    let resp = match http_get_with_proxy_fallback(
         Duration::from_secs(12),
         Duration::from_secs(6),
-        false,
-        env_proxy.as_deref(),
-        false,
-    );
-    let resp = match http_get_follow(
-        &agent,
         api_url,
         Some("application/vnd.github+json"),
+        env_proxy.as_deref(),
         allow_local_http,
     ) {
         Ok(r) => r,
@@ -629,15 +671,15 @@ fn download_and_verify_asset_inner(
     }
 
     let env_proxy = resolve_proxy(proxy_url);
-    let sums_agent = build_http_agent(
+    let sums_resp = http_get_with_proxy_fallback(
         Duration::from_secs(20),
         Duration::from_secs(8),
-        false,
+        checksums_url,
+        None,
         env_proxy.as_deref(),
-        false,
-    );
-    let sums_resp = http_get_follow(&sums_agent, checksums_url, None, allow_local_http)
-        .map_err(|e| format!("下载 SHA256SUMS.txt 失败：{e}"))?;
+        allow_local_http,
+    )
+    .map_err(|e| format!("下载 SHA256SUMS.txt 失败：{e}"))?;
     let mut sums_buf = Vec::new();
     let mut sums_reader = sums_resp.into_reader().take(MAX_CHECKSUMS_BYTES + 1);
     sums_reader
@@ -663,17 +705,12 @@ fn download_and_verify_asset_inner(
     let part_path = dest_dir.join(format!(".halcyon-dl-{}.part", random_hex(8)));
     let mut guard = TempFileGuard::new(part_path.clone());
 
-    let dl_agent = build_http_agent(
+    let resp = http_get_with_proxy_fallback(
         Duration::from_secs(180),
         Duration::from_secs(15),
-        false,
-        env_proxy.as_deref(),
-        false,
-    );
-    let resp = http_get_follow(
-        &dl_agent,
         &asset.url,
         Some("application/octet-stream"),
+        env_proxy.as_deref(),
         allow_local_http,
     )
     .map_err(|e| format!("下载更新包失败：{e}"))?;
@@ -831,5 +868,54 @@ mod tests {
         assert_eq!(linux_asset_name_for_arch("3.2.0", "riscv64"), None);
         assert_eq!(linux_asset_name_for_arch("3.2.0", "mips"), None);
         assert_eq!(linux_asset_name_for_arch("3.2.0", "x86"), None);
+    }
+
+    #[test]
+    fn check_url_falls_back_to_direct_when_proxy_is_unreachable() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        let dead_port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let body = r#"{"tag_name":"v3.3.1","html_url":"https://github.com/likeisall/Halcyon/releases/tag/v3.3.1","published_at":"2026-12-30T08:00:00Z","body":"ok","assets":[]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let api_url = format!("http://{addr}/releases/latest");
+        let dead_proxy = format!("http://127.0.0.1:{dead_port}");
+        let res = check_url_for_test(&api_url, "3.3.0", Some(&dead_proxy));
+        let _ = srv.join();
+        assert!(res.ok, "expected direct fallback to succeed: {}", res.error);
+        assert!(res.has_update);
+        assert_eq!(res.latest_version, "3.3.1");
+    }
+
+    #[test]
+    fn check_url_does_not_bypass_policy_when_proxy_is_set() {
+        let res = check_url(
+            "https://evil.example.com/releases/latest",
+            "3.3.0",
+            Some("http://127.0.0.1:1"),
+        );
+        assert!(!res.ok);
+        assert!(
+            res.error.contains("不受信任"),
+            "unexpected error message: {}",
+            res.error
+        );
     }
 }

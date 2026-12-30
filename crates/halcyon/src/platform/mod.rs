@@ -333,13 +333,18 @@ pub fn open_url(url: &str) -> Result<(), String> {
     }
 }
 
-pub fn system_proxy_url() -> Option<String> {
+pub fn system_proxy_url_for_data_dir(data_dir: &Path) -> Option<String> {
     #[cfg(windows)]
     {
-        security::get_system_proxy()
+        let owner_sid = std::fs::read_to_string(data_dir.join("service-owner.sid"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        security::get_system_proxy_for_owner_sid(owner_sid.as_deref())
     }
     #[cfg(not(windows))]
     {
+        let _ = data_dir;
         None
     }
 }

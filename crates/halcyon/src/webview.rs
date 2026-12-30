@@ -245,6 +245,19 @@ pub fn run_window(
                         "window.__cnAutostartResult && window.__cnAutostartResult({arg});"
                     )));
                 }
+            } else if let Some(url_str) = body.strip_prefix("open-url:") {
+                let u = url_str.trim().to_string();
+                let p = proxy_ipc.clone();
+                let _ = std::thread::spawn(move || {
+                    if let Err(e) = platform::open_url(&u) {
+                        let payload = serde_json::json!({ "ok": false, "error": e });
+                        if let Ok(arg) = serde_json::to_string(&payload) {
+                            let _ = p.send_event(WinCmd::EvalJs(format!(
+                                "window.__cnOpenUrlResult && window.__cnOpenUrlResult({arg});"
+                            )));
+                        }
+                    }
+                });
             }
         })
         .build(&window)
