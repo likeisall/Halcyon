@@ -53,7 +53,7 @@
 - **双模式运行**：默认随当前用户登录自启（零管理员权限）；可选安装 Windows 系统服务（`HalcyonService`），开机进入桌面即联网。
 - **全主流协议与社区预设外置化**：内置 38 条预设（33 所高校 + 5 项通用模板），原生覆盖 `eportal`、`eportal_legacy`、`acsetting`、`drcom`、**深澜（Srun）** 与 **锐捷（Ruijie ePortal）**，并支持声明式 `custom` 自定义规则与数据目录 `presets/` 外部预设热加载、导入校验与纯净导出（详见 [社区适配指南](docs/ADAPTATION_GUIDE.md)）。
 - **安全与隐私**：密码通过 Windows DPAPI 本地加密，接口与命令行永不回显明文；校园网认证与自助查询显式直连不走系统代理；诊断包自动抹除学号、密码、姓名与 IP；更新坚持手动触发并强制核对 `SHA256SUMS.txt`。
-- **跨平台核心**：核心库 `halcyon-core` 零 Windows 依赖，可在 Linux 或路由器直接编译为无头守护与 CLI。
+- **Linux 与路由器无头版**：提供 `x86_64` / `aarch64` / `armv7` 全静态 `musl` 单文件发行包，原生支持 `AF_NETLINK` 零轮询断网监听、`systemd` / OpenWrt `procd` 一键部署，并内置带口令鉴权与防 RCE 边界的轻量局域网 Web 管理面板（详见 [Linux 与路由器部署指南](docs/LINUX_ROUTER_GUIDE.md)）。
 
 ---
 
@@ -68,7 +68,7 @@
 | **安装版（推荐）** | `Halcyon-<version>-win-x64-setup.exe` | 安装至 `%LocalAppData%\Programs\Halcyon`（无需管理员权限），自动创建快捷方式并支持系统「设置 → 应用」卸载；可在应用内「检查更新 → 校验并升级」核对 SHA256 后原地覆盖升级并保留配置与账号。 |
 | **Scoop（本仓库 Bucket）** | `bucket/halcyon.json` | 通过包管理器安装与升级，配置与账号自动持久化在 `persist/halcyon/data`，升级无损保留。 |
 | **便携免安装版** | `Halcyon-<version>-win-x64-portable.zip` | 解压到**普通权限的固定目录**（如 `D:\Apps\Halcyon\`，勿放临时或低权限沙箱目录），保持 `Halcyon.exe`、`Halcyon.com`、`WebView2Loader.dll` 同目录，双击 `Halcyon.exe` 运行。 |
-| **Linux 无头版** | `halcyon-<version>-linux-x64.tar.gz` | 解压后直接通过 `./halcyon daemon --headless` 与 CLI 使用。 |
+| **Linux / 路由器无头版** | `halcyon-<version>-linux-{x64,arm64,armv7}.tar.gz` | 全静态 `musl` 单文件，内附 `deploy/` 一键安装脚本（`systemd` / OpenWrt `procd`），支持局域网鉴权 Web 管理面板，详见 [Linux 与路由器部署指南](docs/LINUX_ROUTER_GUIDE.md)。 |
 
 **通过 Scoop 安装与升级（推荐终端用户）**：
 
@@ -85,7 +85,7 @@ scoop update halcyon
 > **SmartScreen 放行**：个人开源发行包未购买商业签名证书，首次运行如遇系统拦截，可先核对 Release 附带的 `SHA256SUMS.txt`：
 >
 > ```powershell
-> Get-FileHash .\Halcyon-3.2.0-win-x64-setup.exe -Algorithm SHA256
+> Get-FileHash .\Halcyon-3.3.0-win-x64-setup.exe -Algorithm SHA256
 > Get-Content .\SHA256SUMS.txt
 > ```
 >
@@ -228,6 +228,8 @@ Halcyon 内置 **38 条预设**（33 项高校精准预设 + 5 项通用模板�
   diag [--export [文件]]              网络诊断 / 导出脱敏诊断包
   install / uninstall                 开启 / 关闭当前用户开机自启
   service <status|install|uninstall>  管理 Windows 系统服务
+  web [status|passwd|enable|disable|revoke]
+                                      管理无头/路由器局域网 Web 面板与访问口令
   update [--install|--download [目录]] 手动检查更新 / SHA256 校验后升级或下载
   daemon [--headless] [--open-ui]     启动后台守护
   ui / panel                          独立打开主窗口 / 托盘轻量面板
@@ -251,6 +253,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 构建产物输出至 `dist/`（含 `Halcyon\`、`Halcyon-<version>-win-x64-setup.exe`（需 Inno Setup 6）、`Halcyon-<version>-win-x64-portable.zip` 与 `SHA256SUMS.txt`）。
 
 ### Linux 与路由器无头版
+
+如需直接在 Linux 服务器、软路由或 OpenWrt 路由器上部署预编译的全静态 `musl` 发行包与局域网 Web 管理面板，请参考 [Linux 与路由器部署指南](docs/LINUX_ROUTER_GUIDE.md)；如需本地源码编译：
 
 ```bash
 cargo build --release --bin halcyon

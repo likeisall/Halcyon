@@ -4,6 +4,21 @@
 
 ---
 
+## v3.3.0 (2026-12-30)
+
+Linux 无头与宿舍路由器成熟化大版本：原生接入 Linux 内核网络事件监听与安全单实例机制，推出带口令鉴权与防 RCE 边界的轻量局域网 Web 管理面板，提供 `systemd` / OpenWrt `procd` 一键部署脚本，并将官方发行包扩展至 `x86_64` / `aarch64` / `armv7` 三架构全静态 `musl` 单文件。
+
+### 新增功能
+- **Linux 与 OpenWrt 原生底层能力**：复用 `libc` 零新增重依赖，实现 `getifaddrs` / `/sys/class/net` / `AF_PACKET` 网卡与 MAC 枚举、`AF_NETLINK`（`NETLINK_ROUTE`）零轮询链路/IP/路由变动监听与 1.2s 防抖重连、`SIGINT`/`SIGTERM` 优雅退出、`flock + O_NOFOLLOW + 0600` 单实例锁，以及 `root` 态 `/etc/halcyon` 与普通用户 `$XDG_CONFIG_HOME/halcyon` 默认数据目录识别。
+- **鉴权局域网 Web 管理面板与 `halcyon web` CLI**：复用现有纯静态前端页面，支持通过 `halcyon web [status|passwd|enable|disable|revoke]` 管理远程面板启停、口令与活跃会话，亦支持在面板内在线修改密码与注销会话；桌面端体验保持零回归，远程访问自动隐藏 Windows 专属选项。
+- **三架构全静态 `musl` 发行包与一键部署模板**：官方 Release 新增 `linux-x64`（`x86_64-unknown-linux-musl`）、`linux-arm64`（`aarch64-unknown-linux-musl`）与 `linux-armv7`（`armv7-unknown-linux-musleabihf`）全静态单文件压缩包，内附 `deploy/` 模板（`halcyon.service`、`halcyon.init`、`install-linux.sh`、`install-openwrt.sh`）及完整 [Linux 与路由器部署指南](https://github.com/likeisall/Halcyon/blob/HEAD/docs/LINUX_ROUTER_GUIDE.md)；Linux 无头端检查更新同步支持按架构自动匹配发行包。
+
+### 安全加固与质量保障
+- **双端口隔离与纯 Rust 鉴权防线**：本地控制端口继续严格绑定 `127.0.0.1`，远程 Web 端口独立监听且未设口令拒绝启用；内置零堆分配 PBKDF2-HMAC-SHA256 口令哈希、并发串行防爆破与锁死保护、独立登录页与 `HttpOnly; SameSite=Strict` 会话 Cookie、双重 CSRF 校验、10s 读写超时防 Slowloris、按需限体防 OOM，以及 SSE 连接上限（8）与 250ms 实时吊销断流。
+- **防 RCE 边界与全量脱敏**：远程 Web 接口以 `403` 严格拦截本地脚本 Hook 修改/测试、`quit`、`open-url`、服务端落盘诊断、`update/install` 与旧版目录迁移等高危操作，所有接口响应零口令哈希下发；Unix 配置与凭据统一采用 `0600` 原子落盘，诊断包与日志新增 Web 鉴权凭据全量脱敏；全工作区 **90/90 测试通过** 并接入三架构静态链接（无 `PT_INTERP`）与脚本 LF/`sh -n` 自动化校验。
+
+---
+
 ## v3.2.0 (2026-12-29)
 
 协议生态与社区共创大版本：零新增依赖原生补齐 **深澜（Srun）** 与 **锐捷（Ruijie ePortal）** 两大主流校园网协议，并推出 **声明式自定义规则协议（`custom`）** 与 **高校预设外置化热加载机制**。

@@ -223,7 +223,7 @@
   }
 
   const state = {
-    version: '3.2.0',
+    version: '3.3.0',
     mode: 'user',
     isWindows: true,
     webPanel: false,
@@ -3934,7 +3934,7 @@
   async function bootstrap() {
     try {
       const b = await api('/api/bootstrap');
-      state.version = b.version || '3.2.0';
+      state.version = b.version || '3.3.0';
       state.mode = b.mode || 'user';
       state.installKind = b.install_kind || 'portable';
       state.lastUpdate = b.last_update || null;
