@@ -137,9 +137,64 @@ fn http_ok(body: &str) -> String {
 }
 
 #[test]
-fn presets_cover_all_33_schools_and_tust_host_is_empty() {
+fn presets_cover_all_100_schools_and_tust_host_is_empty() {
     let all = presets::all();
-    assert_eq!(all.len(), 38, "expected 5 generic + 33 school presets");
+    assert_eq!(all.len(), 282, "expected 5 generic + 277 school presets");
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut seen_name_campus = std::collections::HashSet::new();
+    for p in &all {
+        assert!(
+            presets::validate_preset(p).is_ok(),
+            "builtin preset {} failed validation: {:?}",
+            p.id,
+            presets::validate_preset(p)
+        );
+        assert!(
+            seen_ids.insert(p.id.to_ascii_lowercase()),
+            "duplicate builtin preset id: {}",
+            p.id
+        );
+        assert!(
+            seen_name_campus.insert((p.name.trim().to_string(), p.campus.trim().to_string())),
+            "duplicate builtin preset (name, campus): ({}, {}) [{}]",
+            p.name,
+            p.campus,
+            p.id
+        );
+    }
+    let school_srun = all
+        .iter()
+        .filter(|p| !p.id.starts_with("generic-") && p.protocol == halcyon_core::config::PROTO_SRUN)
+        .count();
+    let school_ruijie = all
+        .iter()
+        .filter(|p| !p.id.starts_with("generic-") && p.protocol == halcyon_core::config::PROTO_RUIJIE)
+        .count();
+    let school_drcom = all
+        .iter()
+        .filter(|p| {
+            !p.id.starts_with("generic-")
+                && p.protocol != halcyon_core::config::PROTO_SRUN
+                && p.protocol != halcyon_core::config::PROTO_RUIJIE
+        })
+        .count();
+    assert_eq!(school_drcom, 105, "expected 105 Dr.COM/Huawei school presets");
+    assert_eq!(school_srun, 91, "expected 91 Srun school presets");
+    assert_eq!(school_ruijie, 81, "expected 81 Ruijie school presets");
+    let ucas = presets::find("ucas").unwrap();
+    assert_eq!(ucas.protocol, halcyon_core::config::PROTO_SRUN);
+    assert_eq!(ucas.portal_host, "portal.ucas.ac.cn");
+    let hhu = presets::find("hhu").unwrap();
+    assert_eq!(hhu.protocol, halcyon_core::config::PROTO_RUIJIE);
+    assert_eq!(hhu.portal_scheme, "https");
+    assert_eq!(hhu.portal_host, "eportal.hhu.edu.cn");
+    let bjtu = presets::find("bjtu").unwrap();
+    assert_eq!(bjtu.portal_scheme, "https");
+    assert_eq!(bjtu.portal_port, 802);
+    assert!(bjtu.insecure_tls);
+    let nankai = presets::find("nankai").unwrap();
+    assert_eq!(nankai.portal_scheme, "https");
+    assert_eq!(nankai.portal_port, 804);
     let srun_http = presets::find("generic-srun").unwrap();
     assert_eq!(srun_http.protocol, halcyon_core::config::PROTO_SRUN);
     assert_eq!(srun_http.portal_port, 80);
@@ -159,6 +214,26 @@ fn presets_cover_all_33_schools_and_tust_host_is_empty() {
     assert!(tust.portal_host.is_empty(), "TUST portal_host must stay empty");
     let szu = presets::find("szu-dorm").unwrap();
     assert_eq!(szu.account_prefix, ",1,");
+    let szu_edu = presets::find("szu-edu").unwrap();
+    assert_eq!(szu_edu.protocol, halcyon_core::config::PROTO_SRUN);
+    assert_eq!(szu_edu.portal_host, "net.szu.edu.cn");
+    let tsinghua = presets::find("tsinghua").unwrap();
+    assert_eq!(tsinghua.protocol, halcyon_core::config::PROTO_SRUN);
+    assert_eq!(tsinghua.portal_scheme, "https");
+    assert_eq!(tsinghua.portal_host, "auth4.tsinghua.edu.cn");
+    let buaa = presets::find("buaa").unwrap();
+    assert_eq!(buaa.protocol, halcyon_core::config::PROTO_SRUN);
+    assert_eq!(buaa.portal_host, "gw.buaa.edu.cn");
+    let xidian = presets::find("xidian").unwrap();
+    assert_eq!(xidian.protocol, halcyon_core::config::PROTO_SRUN);
+    assert_eq!(xidian.carriers.get("中国电信").map(String::as_str), Some("@dx"));
+    let hust = presets::find("hust").unwrap();
+    assert_eq!(hust.protocol, halcyon_core::config::PROTO_RUIJIE);
+    assert_eq!(hust.portal_host, "eportal.hust.edu.cn");
+    let whu = presets::find("whu").unwrap();
+    assert_eq!(whu.protocol, halcyon_core::config::PROTO_RUIJIE);
+    let scu = presets::find("scu").unwrap();
+    assert_eq!(scu.protocol, halcyon_core::config::PROTO_RUIJIE);
     let njupt = presets::find("njupt").unwrap();
     assert_eq!(njupt.portal_scheme, "https");
     assert_eq!(njupt.portal_port, 802);
@@ -3429,10 +3504,10 @@ fn external_presets_registry_hot_merge_override_import_remove_and_export() {
 
     let mut reg = PresetRegistry::with_external_dir(&dir);
     let rep = reg.report();
-    assert_eq!(rep.builtin_count, 38);
+    assert_eq!(rep.builtin_count, 282);
     assert_eq!(rep.external_count, 2);
     assert_eq!(rep.override_count, 1);
-    assert_eq!(rep.total_count, 39);
+    assert_eq!(rep.total_count, 283);
     assert_eq!(rep.warnings.len(), 1);
     assert!(rep.warnings[0].contains("99-broken.json"));
 
@@ -3551,7 +3626,7 @@ fn diag_bundle_includes_presets_summary_and_custom_rule_flag_without_leaks() {
     );
     assert!(bundle.config.has_custom_rule);
     assert_eq!(bundle.config.preset_origin, "builtin");
-    assert_eq!(bundle.presets.builtin_count, 38);
+    assert_eq!(bundle.presets.builtin_count, 282);
     let dumped = serde_json::to_string(&bundle).unwrap();
     assert!(!dumped.contains("198.51.100.42"));
 }
