@@ -1332,30 +1332,13 @@ select.inp {
   margin-top: 0;
 }
 
-/* LAN Monitor */
-.lan-kpi-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  border-top: 1px solid var(--line-2);
-  background: var(--card-2);
-}
-.lan-kpi {
-  padding: 10px 14px;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  min-width: 0;
-}
-.lan-kpi + .lan-kpi { border-left: 1px solid var(--line-2); }
-.lan-kpi-lbl { font-size: 0.8rem; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.lan-kpi-val { font-size: 1.02rem; font-weight: 600; color: var(--fg); }
-
+/* LAN Monitor (Magpie monochrome list) */
 .lan-iface-bar {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
-  padding: 10px 16px;
+  padding: 9px 18px;
   border-top: 1px solid var(--line-2);
   background: var(--card);
 }
@@ -1396,7 +1379,7 @@ select.inp {
   gap: 12px;
   padding: 11px 18px;
 }
-.lan-dev-row.offline { opacity: .62; }
+.lan-dev-row.offline { opacity: .55; }
 .lan-dev-head {
   display: flex;
   align-items: center;
@@ -1410,21 +1393,21 @@ select.inp {
   flex: none;
 }
 .lan-rtt-spark {
-  width: 68px;
-  height: 22px;
+  width: 64px;
+  height: 20px;
   display: block;
   flex: none;
 }
 .lan-rtt-spark polyline {
   fill: none;
-  stroke: var(--accent);
-  stroke-width: 1.5;
+  stroke: var(--fg-2);
+  stroke-width: 1.35;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
 .lan-rtt-spark .spark-base { stroke: var(--line); stroke-width: 1; }
 .lan-rtt-col {
-  min-width: 72px;
+  min-width: 66px;
   text-align: right;
   display: flex;
   flex-direction: column;
@@ -1432,13 +1415,16 @@ select.inp {
 }
 .lan-rtt-val { font-size: 0.88rem; font-weight: 500; color: var(--fg); }
 .lan-rtt-val.warn { color: var(--amber); }
-.lan-rtt-val.err { color: var(--red); }
+.lan-rtt-val.err { color: var(--muted); }
 .lan-rtt-loss { font-size: 0.76rem; color: var(--muted); }
+.lan-alias-btn { opacity: 0; transition: opacity .12s; }
+.lan-dev-row:hover .lan-alias-btn,
+.lan-dev-row:focus-within .lan-alias-btn { opacity: 1; }
 
 .lan-node-strip {
   margin: 0 18px 10px 38px;
-  padding: 7px 11px;
-  border-radius: 8px;
+  padding: 6px 10px;
+  border-radius: 7px;
   background: var(--card-2);
   border: 1px solid var(--line-2);
   display: flex;
@@ -1455,20 +1441,30 @@ select.inp {
   gap: 8px;
   padding: 8px 18px 11px 38px;
   background: var(--card-2);
-  border-top: 1px dashed var(--line-2);
+  border-top: 1px solid var(--line-2);
 }
 .lan-alias-ed .inp { flex: 1; min-width: 0; }
 
-.tag.ics { background: var(--green-soft); color: var(--green); }
-.tag.nat { background: var(--accent-soft); color: var(--accent); }
-.tag.node { background: var(--accent-soft); color: var(--accent); font-weight: 500; }
+.lan-adv-card { margin-top: 14px; }
+#lanAdvFold > .fold-inner > .row,
+#lanNodesList > .row {
+  position: relative;
+}
+#lanAdvFold > .fold-inner > .row::before,
+#lanNodesList > .row::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 18px;
+  right: 18px;
+  height: 1px;
+  background: var(--line-2);
+}
 
 @media (max-width: 740px) {
-  .lan-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .lan-kpi:nth-child(3) { border-left: 0; border-top: 1px solid var(--line-2); }
-  .lan-kpi:nth-child(4) { border-top: 1px solid var(--line-2); }
   .lan-dev-row { flex-wrap: wrap; }
   .lan-dev-metrics { width: 100%; justify-content: flex-end; }
+  .lan-alias-btn { opacity: 1; }
   .profile-status-row { flex-wrap: wrap; row-gap: 7px; }
   .profile-status-row .who { flex: 1 1 160px; }
   .profile-acts { width: 100%; justify-content: flex-end; }

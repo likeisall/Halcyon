@@ -3152,7 +3152,7 @@
       toast(e.message || '扫描网段失败', 3200);
     } finally {
       state.lanScanning = false;
-      if (btn) { btn.disabled = false; btn.textContent = '扫描网段'; }
+      if (btn) { btn.disabled = false; btn.textContent = '扫描'; }
     }
   }
 
@@ -3165,7 +3165,7 @@
     if (sub) {
       const url = state.config?.lan_master_url || '';
       sub.hidden = !(state.config?.lan_follow_master && url);
-      sub.textContent = url ? `已跟随 ${url}` : '';
+      sub.textContent = url ? url : '';
     }
   }
 
@@ -3186,11 +3186,10 @@
         ? '留空保持原口令'
         : '上位机口令';
     }
-    const card = $('lanFollowCard');
-    const head = $('lanFollowHead');
-    if (card) card.hidden = !!state.webPanel;
-    if (head) head.hidden = !!state.webPanel;
-    syncLanFollowBody();
+    const row = $('lanFollowRow');
+    if (row) row.hidden = !!state.webPanel;
+    if (state.webPanel && $('lanFollowBody')) $('lanFollowBody').hidden = true;
+    else syncLanFollowBody();
   }
 
   function renderLanDevicesList() {
@@ -3208,11 +3207,10 @@
       const key = d.mac || d.ip;
       const title = d.alias || d.hostname || d.ip;
       const tags = [];
-      if (d.iface_role === 'ics') tags.push(`<span class="tag xs ics">ICS</span>`);
-      else if (d.iface_role === 'nat') tags.push(`<span class="tag xs nat">NAT</span>`);
-      else if (d.iface_role === 'lan') tags.push(`<span class="tag xs">局域网</span>`);
+      if (d.iface_role === 'ics') tags.push(`<span class="tag xs">ICS</span>`);
+      else if (d.iface_role === 'nat') tags.push(`<span class="tag xs">NAT</span>`);
       if (d.is_gateway) tags.push(`<span class="tag xs">网关</span>`);
-      if (d.halcyon_node) tags.push(`<span class="tag xs node">下位机</span>`);
+      if (d.halcyon_node) tags.push(`<span class="tag xs">下位机</span>`);
 
       const meta = [d.ip];
       if (d.mac) meta.push(d.mac);
@@ -3277,7 +3275,7 @@
               <span class="lan-rtt-val mono ${rttCls}">${esc(rttText)}</span>
               <span class="lan-rtt-loss mono">${esc(lossText)}</span>
             </div>
-            <button type="button" class="btn ghost xs" data-lan-alias="${esc(key)}">备注</button>
+            <button type="button" class="btn ghost xs lan-alias-btn" data-lan-alias="${esc(key)}">备注</button>
           </div>
         </div>
         ${nodeHtml}
@@ -3304,26 +3302,34 @@
           ? `下位机 · ${snap.host_name || state.hostname || '本机'}`
           : `上位机 · ${snap.host_name || state.hostname || '本机'}`;
       }
+      const sum = snap.summary || {};
       const subParts = [];
       if (snap.campus_state_text) subParts.push(snap.campus_state_text);
       if (snap.campus_ip) subParts.push(snap.campus_ip);
+      subParts.push(`${sum.online_devices ?? 0} 台在线`);
+      if (typeof sum.avg_rtt_ms === 'number') subParts.push(`均延迟 ${sum.avg_rtt_ms.toFixed(1)} ms`);
       if (hostSub) hostSub.textContent = subParts.join(' · ');
 
-      const sum = snap.summary || {};
-      if ($('lanKpiOnline')) $('lanKpiOnline').textContent = `${sum.online_devices ?? 0} / ${sum.total_devices ?? 0}`;
-      if ($('lanKpiShared')) $('lanKpiShared').textContent = String(sum.shared_devices ?? 0);
-      if ($('lanKpiNodes')) $('lanKpiNodes').textContent = `${sum.halcyon_nodes_online ?? 0} / ${sum.halcyon_nodes_total ?? 0}`;
-      if ($('lanKpiRtt')) $('lanKpiRtt').textContent = typeof sum.avg_rtt_ms === 'number' ? `${sum.avg_rtt_ms.toFixed(1)} ms` : '—';
+      // Collaboration summary for collapsed card
+      const activeListen = snap.web_listen_active || '';
+      const nodes = snap.nodes || [];
+      const advSummary = $('lanAdvSummary');
+      if (advSummary) {
+        const parts = [];
+        if (isFollow) parts.push('跟随上位机');
+        if (activeListen) parts.push('协作运行中');
+        if (nodes.length) parts.push(`${sum.halcyon_nodes_online ?? 0}/${nodes.length} 下位机`);
+        advSummary.textContent = parts.length ? parts.join(' · ') : '未开启';
+      }
 
       // Collaboration WebServer status row
       const collabSub = $('lanCollabSub');
       const collabTag = $('lanCollabTag');
       const collabBtn = $('lanCollabBtn');
       const disableBtn = $('lanCollabDisableBtn');
-      const activeListen = snap.web_listen_active || '';
       if (activeListen) {
         if (collabSub) { collabSub.hidden = false; collabSub.textContent = `http://${activeListen}/`; }
-        if (collabTag) { collabTag.textContent = '运行中'; collabTag.className = 'tag xs ok'; }
+        if (collabTag) { collabTag.textContent = '运行中'; collabTag.className = 'tag xs'; }
         if (disableBtn) disableBtn.hidden = false;
       } else {
         if (collabSub) { collabSub.hidden = true; collabSub.textContent = ''; }
@@ -3374,7 +3380,6 @@
       }
 
       // Halcyon subordinate nodes section
-      const nodes = snap.nodes || [];
       if ($('lanNodesCount')) $('lanNodesCount').textContent = String(nodes.length);
       if ($('lanNodeAddBtn')) $('lanNodeAddBtn').hidden = !!state.webPanel;
       const nList = $('lanNodesList');
@@ -4269,6 +4274,11 @@
     });
 
     // LAN Monitor events
+    $('lanAdvToggle').addEventListener('click', () => {
+      const fold = $('lanAdvFold');
+      const open = fold.classList.toggle('open');
+      $('lanAdvToggle').setAttribute('aria-expanded', String(open));
+    });
     $('lanRefreshBtn').addEventListener('click', () => fetchLanStatus(true));
     $('lanScanBtn').addEventListener('click', () => triggerLanScan());
     $('lanHideOfflineBtn').addEventListener('click', () => {

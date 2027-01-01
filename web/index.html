@@ -838,7 +838,7 @@
       </div>
     </main>
 
-    <!-- TAB 4: LAN MONITOR (Master / ICS / NAT / Subordinate Nodes) -->
+    <!-- TAB 4: LAN MONITOR (Magpie monochrome list) -->
     <main class="view" id="tab-lan" role="tabpanel" hidden>
       <div class="page-col">
         <div class="list" id="lanHeroCard">
@@ -850,61 +850,10 @@
             </div>
             <div class="row-acts">
               <button type="button" class="btn ghost sm" id="lanRefreshBtn">刷新</button>
-              <button type="button" class="btn primary sm" id="lanScanBtn">扫描网段</button>
+              <button type="button" class="btn primary sm" id="lanScanBtn">扫描</button>
             </div>
           </div>
-
-          <div class="lan-kpi-grid">
-            <div class="lan-kpi">
-              <span class="lan-kpi-lbl">在线设备</span>
-              <span class="lan-kpi-val mono" id="lanKpiOnline">0 / 0</span>
-            </div>
-            <div class="lan-kpi">
-              <span class="lan-kpi-lbl">共享下挂</span>
-              <span class="lan-kpi-val mono" id="lanKpiShared">0</span>
-            </div>
-            <div class="lan-kpi">
-              <span class="lan-kpi-lbl">下位机</span>
-              <span class="lan-kpi-val mono" id="lanKpiNodes">0 / 0</span>
-            </div>
-            <div class="lan-kpi">
-              <span class="lan-kpi-lbl">平均延迟</span>
-              <span class="lan-kpi-val mono" id="lanKpiRtt">—</span>
-            </div>
-          </div>
-
           <div class="lan-iface-bar" id="lanIfaceBar"></div>
-
-          <div class="row" id="lanCollabRow">
-            <div class="who">
-              <div class="name">局域网协作服务</div>
-              <div class="sub mono" id="lanCollabSub" hidden></div>
-            </div>
-            <span class="tag xs" id="lanCollabTag">未开启</span>
-            <button type="button" class="btn ghost sm" id="lanCollabBtn">配置</button>
-          </div>
-          <div class="fold" id="lanCollabFold">
-            <div class="fold-inner">
-              <div class="editor-body">
-                <div class="ed-grid">
-                  <div class="ed-field">
-                    <label for="lanCollabListen">监听地址</label>
-                    <input type="text" id="lanCollabListen" class="inp sm mono" placeholder="0.0.0.0:17921" autocomplete="off" spellcheck="false">
-                  </div>
-                  <div class="ed-field">
-                    <label for="lanCollabPass">管理口令（≥ 8 位）</label>
-                    <input type="password" id="lanCollabPass" class="inp sm" placeholder="留空沿用已有口令" autocomplete="new-password">
-                  </div>
-                </div>
-                <div class="sub" id="lanCollabMsg"></div>
-                <div class="ed-foot">
-                  <button type="button" class="btn ghost sm" id="lanCollabDisableBtn" hidden>停用</button>
-                  <button type="button" class="btn ghost sm" id="lanCollabCancelBtn">收起</button>
-                  <button type="button" class="btn primary sm" id="lanCollabEnableBtn">开启</button>
-                </div>
-              </div>
-            </div>
-          </div>
         </div>
 
         <div class="sec-head">
@@ -918,70 +867,105 @@
           <div class="row"><div class="who"><div class="name muted-name">读取中…</div></div></div>
         </div>
 
-        <div class="sec-head" id="lanNodesHead">
-          <span class="sec-label">Halcyon 下位机 · <span class="mono" id="lanNodesCount">0</span></span>
-          <button type="button" class="btn ghost sm" id="lanNodeAddBtn">+ 添加</button>
-        </div>
-        <div class="fold" id="lanNodeEditorFold">
-          <div class="fold-inner">
-            <div class="list editor-card">
-              <div class="editor-body">
+        <div class="list lan-adv-card" id="lanAdvCard">
+          <button type="button" class="row row-btn" id="lanAdvToggle" aria-expanded="false" aria-controls="lanAdvFold">
+            <div class="who"><div class="name">节点协作</div></div>
+            <span class="val" id="lanAdvSummary">未开启</span>
+            <svg class="chev" viewBox="0 0 12 12" width="11" height="11" aria-hidden="true"><path d="M3 4.5 6 7.5l3-3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+          <div class="fold" id="lanAdvFold">
+            <div class="fold-inner">
+              <div class="row" id="lanCollabRow">
+                <div class="who">
+                  <div class="name">局域网协作服务</div>
+                  <div class="sub mono" id="lanCollabSub" hidden></div>
+                </div>
+                <span class="tag xs" id="lanCollabTag">未开启</span>
+                <button type="button" class="btn ghost sm" id="lanCollabBtn">配置</button>
+              </div>
+              <div class="fold" id="lanCollabFold">
+                <div class="fold-inner">
+                  <div class="editor-body">
+                    <div class="ed-grid">
+                      <div class="ed-field">
+                        <label for="lanCollabListen">监听地址</label>
+                        <input type="text" id="lanCollabListen" class="inp sm mono" placeholder="0.0.0.0:17921" autocomplete="off" spellcheck="false">
+                      </div>
+                      <div class="ed-field">
+                        <label for="lanCollabPass">管理口令（≥ 8 位）</label>
+                        <input type="password" id="lanCollabPass" class="inp sm" placeholder="留空沿用已有口令" autocomplete="new-password">
+                      </div>
+                    </div>
+                    <div class="sub" id="lanCollabMsg"></div>
+                    <div class="ed-foot">
+                      <button type="button" class="btn ghost sm" id="lanCollabDisableBtn" hidden>停用</button>
+                      <button type="button" class="btn ghost sm" id="lanCollabCancelBtn">收起</button>
+                      <button type="button" class="btn primary sm" id="lanCollabEnableBtn">开启</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="row" id="lanNodesHead">
+                <div class="who"><div class="name">Halcyon 下位机 · <span class="mono" id="lanNodesCount">0</span></div></div>
+                <button type="button" class="btn ghost sm" id="lanNodeAddBtn">+ 添加</button>
+              </div>
+              <div class="fold" id="lanNodeEditorFold">
+                <div class="fold-inner">
+                  <div class="editor-body">
+                    <div class="ed-grid">
+                      <div class="ed-field">
+                        <label for="lanNodeName">名称</label>
+                        <input type="text" id="lanNodeName" class="inp sm" placeholder="副机 / 树莓派" autocomplete="off">
+                      </div>
+                      <div class="ed-field">
+                        <label for="lanNodeUrl">局域网地址</label>
+                        <input type="text" id="lanNodeUrl" class="inp sm mono" placeholder="http://192.168.137.42:17921" autocomplete="off" spellcheck="false">
+                      </div>
+                    </div>
+                    <div class="ed-field">
+                      <label for="lanNodePass">管理口令</label>
+                      <input type="password" id="lanNodePass" class="inp sm" placeholder="对端 Halcyon 口令" autocomplete="new-password">
+                    </div>
+                    <div class="sub" id="lanNodeTestMsg"></div>
+                    <div class="ed-foot">
+                      <button type="button" class="btn ghost sm" id="lanNodeTestBtn">测试</button>
+                      <button type="button" class="btn ghost sm" id="lanNodeCancelBtn">取消</button>
+                      <button type="button" class="btn primary sm" id="lanNodeSaveBtn">保存</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div id="lanNodesList" hidden></div>
+
+              <div class="row pref" id="lanFollowRow">
+                <div class="who">
+                  <div class="name">本机作为下位机</div>
+                  <div class="sub mono" id="lanFollowSub" hidden></div>
+                </div>
+                <div class="bool-seg" data-for="lanFollowEnabled" role="radiogroup" aria-label="跟随上位机">
+                  <input type="checkbox" id="lanFollowEnabled" hidden>
+                  <button type="button" role="radio" aria-checked="false" data-val="0">关闭</button>
+                  <button type="button" role="radio" aria-checked="false" data-val="1">开启</button>
+                </div>
+              </div>
+              <div class="editor-body" id="lanFollowBody" hidden>
                 <div class="ed-grid">
                   <div class="ed-field">
-                    <label for="lanNodeName">名称</label>
-                    <input type="text" id="lanNodeName" class="inp sm" placeholder="副机 / 树莓派" autocomplete="off">
+                    <label for="lanFollowUrl">上位机地址</label>
+                    <input type="text" id="lanFollowUrl" class="inp sm mono" placeholder="http://192.168.137.1:17921" autocomplete="off" spellcheck="false">
                   </div>
                   <div class="ed-field">
-                    <label for="lanNodeUrl">局域网地址</label>
-                    <input type="text" id="lanNodeUrl" class="inp sm mono" placeholder="http://192.168.137.42:17921" autocomplete="off" spellcheck="false">
+                    <label for="lanFollowPass">管理口令</label>
+                    <input type="password" id="lanFollowPass" class="inp sm" placeholder="上位机口令" autocomplete="new-password">
                   </div>
                 </div>
-                <div class="ed-field">
-                  <label for="lanNodePass">管理口令</label>
-                  <input type="password" id="lanNodePass" class="inp sm" placeholder="对端 Halcyon 口令" autocomplete="new-password">
-                </div>
-                <div class="sub" id="lanNodeTestMsg"></div>
+                <div class="sub" id="lanFollowMsg"></div>
                 <div class="ed-foot">
-                  <button type="button" class="btn ghost sm" id="lanNodeTestBtn">测试</button>
-                  <button type="button" class="btn ghost sm" id="lanNodeCancelBtn">取消</button>
-                  <button type="button" class="btn primary sm" id="lanNodeSaveBtn">保存</button>
+                  <button type="button" class="btn ghost sm" id="lanFollowTestBtn">测试</button>
+                  <button type="button" class="btn primary sm" id="lanFollowSaveBtn">保存</button>
                 </div>
               </div>
-            </div>
-          </div>
-        </div>
-        <div class="list" id="lanNodesList" hidden></div>
-
-        <div class="sec-head" id="lanFollowHead">
-          <span class="sec-label">跟随上位机</span>
-        </div>
-        <div class="list" id="lanFollowCard">
-          <div class="row pref">
-            <div class="who">
-              <div class="name">本机作为下位机</div>
-              <div class="sub" id="lanFollowSub" hidden></div>
-            </div>
-            <div class="bool-seg" data-for="lanFollowEnabled" role="radiogroup" aria-label="跟随上位机">
-              <input type="checkbox" id="lanFollowEnabled" hidden>
-              <button type="button" role="radio" aria-checked="false" data-val="0">关闭</button>
-              <button type="button" role="radio" aria-checked="false" data-val="1">开启</button>
-            </div>
-          </div>
-          <div class="editor-body" id="lanFollowBody" hidden>
-            <div class="ed-grid">
-              <div class="ed-field">
-                <label for="lanFollowUrl">上位机地址</label>
-                <input type="text" id="lanFollowUrl" class="inp sm mono" placeholder="http://192.168.137.1:17921" autocomplete="off" spellcheck="false">
-              </div>
-              <div class="ed-field">
-                <label for="lanFollowPass">管理口令</label>
-                <input type="password" id="lanFollowPass" class="inp sm" placeholder="上位机口令" autocomplete="new-password">
-              </div>
-            </div>
-            <div class="sub" id="lanFollowMsg"></div>
-            <div class="ed-foot">
-              <button type="button" class="btn ghost sm" id="lanFollowTestBtn">测试</button>
-              <button type="button" class="btn primary sm" id="lanFollowSaveBtn">保存</button>
             </div>
           </div>
         </div>
