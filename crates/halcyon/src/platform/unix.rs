@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
@@ -10,12 +10,12 @@ use std::process::{Command, Stdio};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::thread;
+use std::time::{Duration, Instant};
 
 #[cfg(any(target_os = "linux", test))]
 use std::sync::{Arc, Condvar, Mutex};
-#[cfg(any(target_os = "linux", test))]
-use std::time::{Duration, Instant};
 
+use halcyon_core::lan::{ArpNeighbor, LanPlatform, RawLanIface};
 use halcyon_core::netaddr::{LocalIface, NetInfoProvider};
 use halcyon_core::traffic::{is_virtual_adapter, CounterReader, CounterSample};
 use halcyon_core::util::normalize_mac;
@@ -604,6 +604,46 @@ fn parse_proc_net_route_gateways(content: &str) -> Vec<String> {
     out
 }
 
+fn parse_proc_net_route_iface_gateways(content: &str) -> HashMap<String, String> {
+    let mut best: HashMap<String, (u32, String)> = HashMap::new();
+    for line in content.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        let iface = cols[0];
+        if cols[1] != "00000000" {
+            continue;
+        }
+        let Ok(flags) = u32::from_str_radix(cols[3], 16) else {
+            continue;
+        };
+        // RTF_UP (0x1) | RTF_GATEWAY (0x2)
+        if (flags & 0x3) != 0x3 {
+            continue;
+        }
+        let Ok(raw_gw) = u32::from_str_radix(cols[2], 16) else {
+            continue;
+        };
+        if raw_gw == 0 {
+            continue;
+        }
+        let metric = cols
+            .get(6)
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(u32::MAX);
+        let b = raw_gw.to_ne_bytes();
+        let ip = Ipv4Addr::new(b[0], b[1], b[2], b[3]).to_string();
+        match best.get(iface) {
+            Some((prev_metric, _)) if *prev_metric <= metric => {}
+            _ => {
+                best.insert(iface.to_string(), (metric, ip));
+            }
+        }
+    }
+    best.into_iter().map(|(k, (_, v))| (k, v)).collect()
+}
+
 fn parse_resolv_conf_suffixes(content: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
@@ -845,6 +885,192 @@ pub fn start_linux_net_watcher<F: Fn(String) + Send + Sync + 'static>(on_event: 
     }
 }
 
+pub struct UnixLanPlatform;
+
+impl LanPlatform for UnixLanPlatform {
+    fn list_lan_ifaces(&self) -> Vec<RawLanIface> {
+        let mut ifap: *mut libc::ifaddrs = ptr::null_mut();
+        if unsafe { libc::getifaddrs(&mut ifap) } != 0 || ifap.is_null() {
+            return Vec::new();
+        }
+        let _guard = IfAddrsGuard(ifap);
+        let mut out = Vec::new();
+        let mut link_macs: HashMap<String, String> = HashMap::new();
+        let mut raw_v4: Vec<(u32, String, Ipv4Addr, u8)> = Vec::new();
+
+        unsafe {
+            let mut cur = ifap;
+            while !cur.is_null() {
+                let ifa = &*cur;
+                if !ifa.ifa_name.is_null() && !ifa.ifa_addr.is_null() {
+                    let name = CStr::from_ptr(ifa.ifa_name).to_string_lossy().into_owned();
+                    let family = (*ifa.ifa_addr).sa_family as libc::c_int;
+                    #[cfg(target_os = "linux")]
+                    if family == libc::AF_PACKET {
+                        let sll = ptr::read_unaligned(ifa.ifa_addr.cast::<libc::sockaddr_ll>());
+                        if sll.sll_halen == 6 {
+                            if let Some(mac) = format_mac_6(&sll.sll_addr[..6]) {
+                                link_macs.entry(name.clone()).or_insert(mac);
+                            }
+                        }
+                    }
+                    let is_up = (ifa.ifa_flags & (libc::IFF_UP as libc::c_uint)) != 0;
+                    let is_loopback = (ifa.ifa_flags & (libc::IFF_LOOPBACK as libc::c_uint)) != 0;
+                    if family == libc::AF_INET && is_up && !is_loopback && name != "lo" {
+                        let sin = ptr::read_unaligned(ifa.ifa_addr.cast::<libc::sockaddr_in>());
+                        let ip = Ipv4Addr::from(sin.sin_addr.s_addr.to_ne_bytes());
+                        let prefix_len = if !ifa.ifa_netmask.is_null() {
+                            let mask_sin = ptr::read_unaligned(ifa.ifa_netmask.cast::<libc::sockaddr_in>());
+                            u32::from_be(mask_sin.sin_addr.s_addr).count_ones() as u8
+                        } else {
+                            24
+                        };
+                        let idx = libc::if_nametoindex(ifa.ifa_name);
+                        raw_v4.push((idx, name, ip, prefix_len));
+                    }
+                }
+                cur = ifa.ifa_next;
+            }
+        }
+        let iface_gateways = fs::read_to_string("/proc/net/route")
+            .map(|c| parse_proc_net_route_iface_gateways(&c))
+            .unwrap_or_default();
+        for (if_index, name, ipv4, prefix_len) in raw_v4 {
+            #[cfg(target_os = "linux")]
+            let mac = read_linux_sysfs_mac(&name)
+                .or_else(|| link_macs.get(&name).cloned())
+                .unwrap_or_default();
+            #[cfg(not(target_os = "linux"))]
+            let mac = link_macs.get(&name).cloned().unwrap_or_default();
+            let gateway = iface_gateways
+                .get(&name)
+                .or_else(|| name.split(':').next().and_then(|base| iface_gateways.get(base)))
+                .cloned()
+                .unwrap_or_default();
+            out.push(RawLanIface {
+                if_index,
+                description: name.clone(),
+                name,
+                ipv4,
+                prefix_len,
+                mac,
+                gateway,
+            });
+        }
+        out
+    }
+
+    fn read_arp_table(&self) -> Vec<ArpNeighbor> {
+        let Ok(content) = fs::read_to_string("/proc/net/arp") else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for line in content.lines().skip(1) {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() < 6 {
+                continue;
+            }
+            let Ok(ip) = cols[0].parse::<Ipv4Addr>() else {
+                continue;
+            };
+            let flags = u32::from_str_radix(cols[2].trim_start_matches("0x"), 16).unwrap_or(0);
+            if flags == 0 {
+                continue;
+            }
+            let mac = cols[3].to_ascii_lowercase();
+            if mac == "00:00:00:00:00:00" || mac == "ff:ff:ff:ff:ff:ff" {
+                continue;
+            }
+            let if_index = std::ffi::CString::new(cols[5])
+                .ok()
+                .map(|c| unsafe { libc::if_nametoindex(c.as_ptr()) })
+                .unwrap_or(0);
+            let state = if (flags & 0x4) != 0 {
+                "permanent"
+            } else if (flags & 0x2) != 0 {
+                "reachable"
+            } else {
+                "stale"
+            };
+            out.push(ArpNeighbor {
+                ip,
+                mac,
+                if_index,
+                state: state.to_string(),
+            });
+        }
+        out
+    }
+
+    fn arp_probe(&self, ip: Ipv4Addr, _src_ip: Option<Ipv4Addr>) -> Option<String> {
+        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+            let _ = sock.send_to(b"\0", SocketAddr::from((ip, 9)));
+        }
+        thread::sleep(Duration::from_millis(40));
+        self.read_arp_table()
+            .into_iter()
+            .find(|n| n.ip == ip)
+            .map(|n| n.mac)
+    }
+
+    fn ping_rtt_ms(&self, ip: Ipv4Addr, timeout: Duration) -> Option<f64> {
+        // Unprivileged TCP connect/RST RTT probe (ECONNREFUSED proves the host actively replied).
+        for port in [17921u16, 80, 443, 22, 445, 53] {
+            let addr = SocketAddr::from((ip, port));
+            let started = Instant::now();
+            match TcpStream::connect_timeout(&addr, timeout) {
+                Ok(_) => return Some((started.elapsed().as_secs_f64() * 1000.0).max(0.1)),
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                    return Some((started.elapsed().as_secs_f64() * 1000.0).max(0.1));
+                }
+                Err(_) => continue,
+            }
+        }
+        None
+    }
+
+    fn resolve_hostname(&self, ip: Ipv4Addr) -> Option<String> {
+        let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        sa.sin_family = libc::AF_INET as libc::sa_family_t;
+        sa.sin_addr = libc::in_addr {
+            s_addr: u32::from_ne_bytes(ip.octets()),
+        };
+        let mut buf = [0 as libc::c_char; 256];
+        let rc = unsafe {
+            libc::getnameinfo(
+                (&sa as *const libc::sockaddr_in).cast::<libc::sockaddr>(),
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                buf.as_mut_ptr(),
+                buf.len() as libc::socklen_t,
+                ptr::null_mut(),
+                0,
+                libc::NI_NAMEREQD,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        let name = unsafe { CStr::from_ptr(buf.as_ptr()) }
+            .to_string_lossy()
+            .trim()
+            .to_string();
+        if name.is_empty() || name == ip.to_string() {
+            None
+        } else {
+            Some(name)
+        }
+    }
+
+    fn local_hostname(&self) -> String {
+        fs::read_to_string("/etc/hostname")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| std::env::var("HOSTNAME").ok())
+            .unwrap_or_else(|| "Halcyon".to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -937,6 +1163,11 @@ mod tests {
         );
         let gws = parse_proc_net_route_gateways(&content);
         assert_eq!(gws, vec!["10.10.0.1".to_string(), "192.168.1.1".to_string()]);
+
+        let per_iface = parse_proc_net_route_iface_gateways(&content);
+        assert_eq!(per_iface.get("eth0").map(String::as_str), Some("10.10.0.1"));
+        assert_eq!(per_iface.get("br-lan").map(String::as_str), Some("192.168.1.1"));
+        assert!(!per_iface.contains_key("wlan0"));
     }
 
     #[test]

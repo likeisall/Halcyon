@@ -57,6 +57,10 @@ pub struct RedactedConfig {
     pub web_panel_enabled: bool,
     #[serde(default)]
     pub web_password_set: bool,
+    #[serde(default)]
+    pub lan_follow_master: bool,
+    #[serde(default)]
+    pub lan_nodes_count: usize,
     pub ui_theme: String,
 }
 
@@ -156,6 +160,16 @@ pub fn build_bundle(
     if !cfg.web_listen.trim().is_empty() {
         secrets.push(cfg.web_listen.trim().to_string());
     }
+    if !cfg.lan_master_password.trim().is_empty() {
+        secrets.push(cfg.lan_master_password.trim().to_string());
+    }
+    push_url_and_host(&mut secrets, &cfg.lan_master_url);
+    for node in &cfg.lan_nodes {
+        if !node.password.trim().is_empty() {
+            secrets.push(node.password.trim().to_string());
+        }
+        push_url_and_host(&mut secrets, &node.url);
+    }
     for w in &cfg.quiet_windows {
         let wn = w.name.trim();
         if wn.chars().count() >= 2 {
@@ -228,6 +242,10 @@ pub fn build_bundle(
     }
     if !status.ip.is_empty() {
         secrets.push(status.ip.clone());
+    }
+    push_url_and_host(&mut secrets, &status.follow_master_url);
+    if !status.follow_master_host.trim().is_empty() {
+        secrets.push(status.follow_master_host.trim().to_string());
     }
     if let Some(portal_host) = extract_authority_host(&status.portal) {
         if !portal_host.is_empty() {
@@ -327,6 +345,11 @@ pub fn build_bundle(
     }
     status.profile_reason = redact(&status.profile_reason);
     status.quiet_reason = redact(&status.quiet_reason);
+    status.follow_master_url = redact(&status.follow_master_url);
+    if !status.follow_master_host.is_empty() {
+        status.follow_master_host = "***".to_string();
+    }
+    status.follow_master_text = redact(&status.follow_master_text);
     for att in &mut status.last_attempts {
         att.name = redact(&att.name);
         att.full = "***".to_string();
@@ -450,6 +473,8 @@ pub fn build_bundle(
             has_hook_on_offline: !cfg.hook_on_offline.trim().is_empty(),
             web_panel_enabled: !cfg.web_listen.trim().is_empty(),
             web_password_set: crate::webauth::is_valid_password_hash(&cfg.web_password_hash),
+            lan_follow_master: cfg.lan_follow_master,
+            lan_nodes_count: cfg.lan_nodes.len(),
             ui_theme: cfg.ui_theme.clone(),
         },
         presets: PresetDiagSummary {
@@ -472,10 +497,27 @@ fn push_url_and_host(secrets: &mut Vec<String>, raw: &str) {
         return;
     }
     secrets.push(t.to_string());
-    if let Ok(u) = url::Url::parse(t) {
+    let parsed = url::Url::parse(t)
+        .ok()
+        .filter(|u| u.host_str().is_some())
+        .or_else(|| {
+            if t.contains("://") {
+                None
+            } else {
+                url::Url::parse(&format!("http://{t}")).ok()
+            }
+        });
+    if let Some(u) = parsed {
         if let Some(h) = u.host_str() {
             if !h.is_empty() {
                 secrets.push(h.to_string());
+                let bare = h.trim_matches(['[', ']']);
+                if !bare.is_empty() && bare != h {
+                    secrets.push(bare.to_string());
+                }
+                if let Some(port) = u.port() {
+                    secrets.push(format!("{h}:{port}"));
+                }
             }
         }
     }

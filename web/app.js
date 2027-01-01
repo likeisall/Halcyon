@@ -32,6 +32,7 @@
     if (authRedirecting) return;
     authRedirecting = true;
     if (trafficTimer) { clearInterval(trafficTimer); trafficTimer = null; }
+    if (lanTimer) { clearInterval(lanTimer); lanTimer = null; }
     if (cdTimer) { clearInterval(cdTimer); cdTimer = null; }
     if (es) { try { es.close(); } catch (_) {} es = null; }
     location.replace('/login');
@@ -231,6 +232,16 @@
     webPasswordSet: false,
     webActiveSessions: 0,
     webPasswdOpen: false,
+    hostname: '',
+    lanSnap: null,
+    lanNodes: [],
+    lanSelectedIface: null,
+    lanHideOffline: false,
+    lanEditingAliasKey: '',
+    lanEditingNodeId: '',
+    lanFollowPasswordSet: false,
+    lanFollowDirty: false,
+    lanScanning: false,
     status: null,
     session: null,
     config: null,
@@ -508,6 +519,22 @@
       clearInterval(trafficTimer);
       trafficTimer = null;
     }
+    syncLanTimer();
+  }
+
+  let lanTimer = null;
+  let lanFetching = false;
+  let lanReqSeq = 0;
+  let lanPendingRefetch = false;
+  function syncLanTimer() {
+    const shouldPoll = !IS_PANEL && !document.hidden && state.activeTab === 'lan';
+    if (shouldPoll && !lanTimer) {
+      fetchLanStatus(false);
+      lanTimer = setInterval(() => fetchLanStatus(false), 3000);
+    } else if (!shouldPoll && lanTimer) {
+      clearInterval(lanTimer);
+      lanTimer = null;
+    }
   }
 
   // ==================== SSE REAL-TIME STREAM ====================
@@ -557,6 +584,7 @@
           }
           if (state.profEditingIdx < 0 && !state.profAddingNew) renderProfilesSection();
           if (state.quietEditingIdx < 0 && !state.quietAddingNew) renderQuietWindowsSection();
+          if (!state.lanFollowDirty) renderLanFollowForm();
         }
         renderAllStatus();
         if (!IS_PANEL) renderSelfService();
@@ -598,6 +626,9 @@
       } catch (_) {}
     });
     es.addEventListener('shutdown', () => {
+      if (trafficTimer) { clearInterval(trafficTimer); trafficTimer = null; }
+      if (lanTimer) { clearInterval(lanTimer); lanTimer = null; }
+      if (cdTimer) { clearInterval(cdTimer); cdTimer = null; }
       if (state.webPanel) toast('后台守护进程已停止', 4000);
       postHost('close');
     });
@@ -729,22 +760,31 @@
   function renderPanel() {
     const st = state.status;
     if (!st) return;
-    $('pDot').dataset.state = st.state;
-    $('pStateText').textContent = shortStateWord(st);
+    $('pDot').dataset.state = (st.state === 'following' && st.follow_local_online === false)
+      ? 'following-warn'
+      : st.state;
+    $('pStateText').textContent = st.state === 'following' ? (st.state_text || '跟随上位机') : shortStateWord(st);
     const subParts = [];
     if (st.state === 'failed' && st.cooldown_sec > 0) subParts.push(`${st.cooldown_sec}s 后重试`);
     else if (st.state === 'online' && state.session?.session_duration_sec > 0) subParts.push(`已在线 ${fmtDuration(state.session.session_duration_sec)}`);
-    else if (st.state === 'paused') subParts.push('已暂停自动守护');
+    else if (st.state === 'following') {
+      subParts.push(st.follow_master_host ? `上位机 ${st.follow_master_host}` : '共享上位机出口');
+      if (st.follow_local_online === true) subParts.push('外网畅通');
+      else if (st.follow_local_online === false) subParts.push('外网异常');
+    } else if (st.state === 'paused') subParts.push('已暂停自动守护');
     else if (st.state === 'silent') subParts.push('非校园网自动免打扰');
     else if (st.state === 'quiet') {
       subParts.push(st.quiet_resume_unix ? `预计 ${fmtHm(st.quiet_resume_unix)} 复网重连` : (st.quiet_reason || '定时断网免打扰中'));
     }
-    if (st.state !== 'silent' && st.active_profile_name) subParts.push(st.active_profile_name);
+    if (st.state !== 'silent' && st.state !== 'following' && st.active_profile_name) subParts.push(st.active_profile_name);
     $('pStateSub').textContent = subParts.join(' · ');
 
     const btn = $('pActionBtn');
     if (st.state === 'online') {
       btn.textContent = '下线';
+      btn.className = 'btn ghost sm';
+    } else if (st.state === 'following') {
+      btn.textContent = '刷新';
       btn.className = 'btn ghost sm';
     } else if (st.state === 'reconnecting') {
       btn.textContent = '连接中…';
@@ -848,17 +888,20 @@
   function renderStatusTab() {
     const st = state.status;
     if (!st) return;
-    $('sDot').dataset.state = st.state;
+    const dotState = (st.state === 'following' && st.follow_local_online === false)
+      ? 'following-warn'
+      : st.state;
+    $('sDot').dataset.state = dotState;
     const stateLabel = st.state_text || (st.state === 'quiet' ? '免打扰（定时断网）' : '启动中');
     $('sStateText').textContent = stateLabel;
     const sideDot = $('sideDot');
     const sideTxt = $('sideStatusText');
     const sideIp = $('sideStatusIp');
     const sideBtn = $('sideStatusBtn');
-    if (sideDot) sideDot.dataset.state = st.state;
+    if (sideDot) sideDot.dataset.state = dotState;
     if (sideTxt) sideTxt.textContent = stateLabel;
     if (sideIp) {
-      const showIp = st.state === 'online' && !!st.ip;
+      const showIp = (st.state === 'online' || st.state === 'following') && !!st.ip;
       sideIp.hidden = !showIp;
       sideIp.textContent = showIp ? st.ip : '';
     }
@@ -871,7 +914,12 @@
     const subs = [];
     if (st.state === 'failed' && st.cooldown_sec > 0) subs.push(`${st.cooldown_sec} 秒后自动重试`);
     else if (st.state === 'online') subs.push(`自动守护中 · 兜底 ${st.interval}s`);
-    else if (st.state === 'paused') subs.push('点击「登录」恢复自动守护');
+    else if (st.state === 'following') {
+      const host = st.follow_master_host || st.follow_master_url || '未配置上位机';
+      subs.push(`已暂停本机拨号 · 共用上位机「${host}」认证出口`);
+      if (st.follow_local_online === true) subs.push('本机外网畅通');
+      else if (st.follow_local_online === false) subs.push('本机外网不可达');
+    } else if (st.state === 'paused') subs.push('点击「登录」恢复自动守护');
     else if (st.state === 'silent') {
       subs.push(st.profile_reason || (st.active_profile_name
         ? `已匹配静默情境「${st.active_profile_name}」，离开校园网自动免打扰`
@@ -892,6 +940,10 @@
       act.textContent = '下线';
       act.className = 'btn ghost';
       rechk.hidden = false;
+    } else if (st.state === 'following') {
+      act.textContent = '刷新状态';
+      act.className = 'btn ghost';
+      rechk.hidden = true;
     } else if (st.state === 'reconnecting') {
       act.textContent = '连接中…';
       act.className = 'btn ghost';
@@ -3013,8 +3065,348 @@
     if (atBottom) pre.scrollTop = pre.scrollHeight;
   }
 
+  // ==================== LAN MONITOR TAB ====================
+  function buildRttSparkSvg(history) {
+    if (!Array.isArray(history) || history.length === 0) return '';
+    const valid = history.filter((v) => typeof v === 'number' && Number.isFinite(v));
+    if (!valid.length) return '';
+    const maxV = Math.max(10, ...valid);
+    const w = 68;
+    const h = 22;
+    const step = history.length > 1 ? w / (history.length - 1) : 0;
+    const pts = [];
+    history.forEach((v, i) => {
+      if (typeof v === 'number' && Number.isFinite(v)) {
+        const x = history.length > 1 ? (i * step) : w / 2;
+        const y = h - 2 - ((v / maxV) * (h - 5));
+        pts.push(`${x.toFixed(1)},${y.toFixed(1)}`);
+      }
+    });
+    if (pts.length === 1) {
+      const [x, y] = pts[0].split(',');
+      return `<svg class="lan-rtt-spark" viewBox="0 0 ${w} ${h}" aria-hidden="true"><line x1="0" y1="${h - 1}" x2="${w}" y2="${h - 1}" class="spark-base"/><circle cx="${x}" cy="${y}" r="2" fill="var(--accent)"/></svg>`;
+    }
+    return `<svg class="lan-rtt-spark" viewBox="0 0 ${w} ${h}" aria-hidden="true"><line x1="0" y1="${h - 1}" x2="${w}" y2="${h - 1}" class="spark-base"/><polyline points="${pts.join(' ')}"/></svg>`;
+  }
+
+  async function fetchLanStatus(force = false) {
+    if (IS_PANEL) return;
+    if (lanFetching) {
+      if (force) {
+        lanPendingRefetch = true;
+        lanReqSeq += 1;
+      }
+      return;
+    }
+    lanFetching = true;
+    lanPendingRefetch = false;
+    const seq = ++lanReqSeq;
+    try {
+      const q = state.lanSelectedIface ? `?iface=${encodeURIComponent(state.lanSelectedIface)}` : '';
+      const snap = await api(`/api/lan/status${q}`);
+      if (seq !== lanReqSeq) return;
+      state.lanSnap = snap;
+      if (Array.isArray(snap.nodes)) state.lanNodes = snap.nodes;
+      renderLanTab();
+    } catch (e) {
+      if (seq !== lanReqSeq) return;
+      if (state.activeTab === 'lan' && !state.lanSnap) {
+        const list = $('lanDevicesList');
+        if (list) list.innerHTML = `<div class="empty-state"><b>无法读取局域网状态</b>${esc(e.message)}</div>`;
+      }
+    } finally {
+      lanFetching = false;
+      if (lanPendingRefetch) {
+        lanPendingRefetch = false;
+        fetchLanStatus(true);
+      }
+    }
+  }
+
+  async function triggerLanScan() {
+    if (state.lanScanning) return;
+    const btn = $('lanScanBtn');
+    state.lanScanning = true;
+    if (btn) { btn.disabled = true; btn.textContent = '扫描中…'; }
+    try {
+      const body = state.lanSelectedIface ? { iface_index: state.lanSelectedIface } : {};
+      const snap = await api('/api/lan/scan', { method: 'POST', body });
+      lanReqSeq += 1;
+      state.lanSnap = snap;
+      if (Array.isArray(snap.nodes)) state.lanNodes = snap.nodes;
+      renderLanTab();
+      toast(`扫描完成，发现 ${snap.summary?.online_devices ?? 0} 台在线设备`);
+    } catch (e) {
+      toast(e.message || '扫描网段失败', 3200);
+    } finally {
+      state.lanScanning = false;
+      if (btn) { btn.disabled = false; btn.textContent = '扫描网段'; }
+    }
+  }
+
+  function renderLanFollowForm() {
+    const cfg = state.config || {};
+    const chk = $('lanFollowEnabled');
+    if (chk) {
+      chk.checked = !!cfg.lan_follow_master;
+      syncBoolSeg('lanFollowEnabled');
+    }
+    const urlInp = $('lanFollowUrl');
+    if (urlInp && document.activeElement !== urlInp) {
+      urlInp.value = cfg.lan_master_url || '';
+    }
+    const pwInp = $('lanFollowPass');
+    if (pwInp) {
+      pwInp.placeholder = state.lanFollowPasswordSet
+        ? '已保存口令（留空保持不变）'
+        : '填写上位机局域网管理口令';
+    }
+    const card = $('lanFollowCard');
+    const head = $('lanFollowHead');
+    if (card) card.hidden = !!state.webPanel;
+    if (head) head.hidden = !!state.webPanel;
+  }
+
+  function renderLanDevicesList() {
+    const snap = state.lanSnap;
+    const list = $('lanDevicesList');
+    if (!snap || !list) return;
+    const allDevs = snap.devices || [];
+    const devs = state.lanHideOffline ? allDevs.filter((d) => d.online) : allDevs;
+    if ($('lanDevicesCount')) $('lanDevicesCount').textContent = `${devs.length}`;
+    if (!devs.length) {
+      list.innerHTML = `<div class="empty-state"><b>暂未发现活跃设备</b>点击右上角「扫描网段」主动探测当前 ICS / NAT 局域网下的在线设备</div>`;
+      return;
+    }
+    list.innerHTML = devs.map((d) => {
+      const key = d.mac || d.ip;
+      const title = d.alias || d.hostname || d.ip;
+      const tags = [];
+      if (d.iface_role === 'ics') tags.push(`<span class="tag xs ics">ICS</span>`);
+      else if (d.iface_role === 'nat') tags.push(`<span class="tag xs nat">NAT</span>`);
+      else if (d.iface_role === 'lan') tags.push(`<span class="tag xs">局域网</span>`);
+      if (d.is_gateway) tags.push(`<span class="tag xs">网关</span>`);
+      if (d.halcyon_node) tags.push(`<span class="tag xs node">Halcyon 下位机</span>`);
+
+      const meta = [d.ip];
+      if (d.mac) meta.push(d.mac);
+      if (d.vendor) meta.push(d.vendor);
+      if (d.alias && d.hostname && d.hostname !== d.alias) meta.push(d.hostname);
+      if (d.iface_name) meta.push(d.iface_name);
+
+      const rttText = !d.online
+        ? '离线'
+        : (typeof d.rtt_ms === 'number' ? `${d.rtt_ms.toFixed(1)} ms` : 'ARP 在线');
+      const rttCls = !d.online
+        ? 'err'
+        : (typeof d.rtt_ms === 'number' && d.rtt_ms >= 50 ? 'warn' : '');
+      const lossText = d.probes_sent > 0 ? `丢包 ${Number(d.loss_pct || 0).toFixed(0)}%` : (d.arp_state || '');
+      const spark = buildRttSparkSvg(d.rtt_history);
+
+      let nodeHtml = '';
+      if (d.halcyon_node) {
+        const hn = d.halcyon_node;
+        if (hn.reachable && hn.telemetry) {
+          const t = hn.telemetry;
+          const tr = t.traffic || {};
+          const down = fmtRate(tr.down_bps || 0);
+          const up = fmtRate(tr.up_bps || 0);
+          const sess = `${fmtBytes(tr.session_down_bytes || 0)} / ${fmtBytes(tr.session_up_bytes || 0)}`;
+          const stBadge = t.follow_master
+            ? (t.follow_local_online ? '跟随上位机 · 外网畅通' : '跟随上位机 · 外网异常')
+            : (t.state_text || t.state);
+          nodeHtml = `<div class="lan-node-strip">
+            <span><b>${esc(hn.name || t.hostname)}</b> · ${esc(stBadge)}</span>
+            <span class="mono">↓ ${esc(down)} · ↑ ${esc(up)} · 会话 ${esc(sess)}</span>
+          </div>`;
+        } else {
+          nodeHtml = `<div class="lan-node-strip">
+            <span><b>${esc(hn.name)}</b> · 下位机遥测暂不可达</span>
+            <span class="err-text">${esc(hn.error || '连接失败')}</span>
+          </div>`;
+        }
+      }
+
+      const editing = state.lanEditingAliasKey === key;
+      const aliasEd = editing
+        ? `<div class="lan-alias-ed" data-alias-key="${esc(key)}">
+            <input type="text" class="inp sm lan-alias-inp" value="${esc(d.alias || '')}" placeholder="输入设备备注（按 MAC 持久化，留空清除）" maxlength="48">
+            <button type="button" class="btn ghost sm" data-alias-cancel="1">取消</button>
+            <button type="button" class="btn primary sm" data-alias-save="${esc(key)}">保存</button>
+          </div>`
+        : '';
+
+      return `<div class="lan-dev-wrap">
+        <div class="lan-dev-row ${d.online ? '' : 'offline'}">
+          <span class="dot sm" data-state="${d.online ? 'online' : 'offline'}" aria-hidden="true"></span>
+          <div class="who">
+            <div class="lan-dev-head">
+              <span class="name">${esc(title)}</span>
+              ${tags.join('')}
+            </div>
+            <div class="sub mono">${esc(meta.join(' · '))}</div>
+          </div>
+          <div class="lan-dev-metrics">
+            ${spark}
+            <div class="lan-rtt-col">
+              <span class="lan-rtt-val mono ${rttCls}">${esc(rttText)}</span>
+              <span class="lan-rtt-loss mono">${esc(lossText)}</span>
+            </div>
+            <button type="button" class="btn ghost xs" data-lan-alias="${esc(key)}">备注</button>
+          </div>
+        </div>
+        ${nodeHtml}
+        ${aliasEd}
+      </div>`;
+    }).join('');
+  }
+
+  function renderLanTab() {
+    const snap = state.lanSnap;
+    const st = state.status;
+
+    const hostDot = $('lanHostDot');
+    const hostTitle = $('lanHostTitle');
+    const hostSub = $('lanHostSub');
+    if (snap) {
+      const isFollow = !!snap.follow_master;
+      const dotSt = isFollow
+        ? (st?.follow_local_online === false ? 'following-warn' : 'following')
+        : (snap.campus_online ? 'online' : (snap.campus_state || 'starting'));
+      if (hostDot) hostDot.dataset.state = dotSt;
+      if (hostTitle) {
+        hostTitle.textContent = isFollow
+          ? `下位机 · ${snap.host_name || state.hostname || '本机'}`
+          : `上位机 · ${snap.host_name || state.hostname || '本机'}`;
+      }
+      const subParts = [];
+      subParts.push(`出口：${snap.campus_state_text || '未知'}`);
+      if (snap.campus_ip) subParts.push(snap.campus_ip);
+      if (snap.last_scan_unix) subParts.push(`上次扫描 ${fmtTime(snap.last_scan_unix)}`);
+      subParts.push('按需探测（3s）');
+      if (hostSub) hostSub.textContent = subParts.join(' · ');
+
+      const sum = snap.summary || {};
+      if ($('lanKpiOnline')) $('lanKpiOnline').textContent = `${sum.online_devices ?? 0} / ${sum.total_devices ?? 0}`;
+      if ($('lanKpiShared')) $('lanKpiShared').textContent = String(sum.shared_devices ?? 0);
+      if ($('lanKpiNodes')) $('lanKpiNodes').textContent = `${sum.halcyon_nodes_online ?? 0} / ${sum.halcyon_nodes_total ?? 0}`;
+      if ($('lanKpiRtt')) $('lanKpiRtt').textContent = typeof sum.avg_rtt_ms === 'number' ? `${sum.avg_rtt_ms.toFixed(1)} ms` : '—';
+
+      // Collaboration WebServer status row
+      const collabSub = $('lanCollabSub');
+      const collabTag = $('lanCollabTag');
+      const collabBtn = $('lanCollabBtn');
+      const disableBtn = $('lanCollabDisableBtn');
+      const activeListen = snap.web_listen_active || '';
+      if (activeListen) {
+        if (collabSub) collabSub.textContent = `已监听 http://${activeListen}/ · 下位机可连本机同步校园网状态`;
+        if (collabTag) { collabTag.textContent = '运行中'; collabTag.className = 'tag xs ok'; }
+        if (disableBtn) disableBtn.hidden = false;
+      } else {
+        if (collabSub) collabSub.textContent = '未开启 · 开启后可作为上位机供下位机同步状态，或被其他上位机监控';
+        if (collabTag) { collabTag.textContent = '未开启'; collabTag.className = 'tag xs'; }
+        if (disableBtn) disableBtn.hidden = true;
+      }
+      if (collabBtn) collabBtn.hidden = !!state.webPanel;
+      const listenInp = $('lanCollabListen');
+      if (listenInp && !listenInp.value) listenInp.value = state.config?.web_listen || '0.0.0.0:17921';
+
+      // Interface filter bar
+      const bar = $('lanIfaceBar');
+      if (bar) {
+        const ifaces = snap.ifaces || [];
+        const allCount = ifaces.reduce((acc, x) => acc + (x.device_count || 0), 0);
+        const pills = [
+          `<button type="button" class="lan-pill ${state.lanSelectedIface === null ? 'on' : ''}" data-lan-iface=""><span>全部网段</span><span class="lp-sub mono">${allCount}</span></button>`,
+        ];
+        ifaces.forEach((ifc) => {
+          const active = state.lanSelectedIface === ifc.if_index;
+          const tip = ifc.scannable
+            ? `${ifc.description || ifc.name} · ${ifc.ipv4}/${ifc.prefix_len}（支持扫描）`
+            : `${ifc.description || ifc.name} · ${ifc.ipv4}/${ifc.prefix_len}（大网段仅读 ARP）`;
+          pills.push(
+            `<button type="button" class="lan-pill ${active ? 'on' : ''}" data-lan-iface="${ifc.if_index}" title="${esc(tip)}"><span>${esc(ifc.role_label)}</span><span class="lp-sub mono">${esc(ifc.cidr)} · ${ifc.device_count || 0}</span></button>`
+          );
+        });
+        bar.innerHTML = pills.join('');
+      }
+
+      // Scan button state
+      const scanBtn = $('lanScanBtn');
+      if (scanBtn && !state.lanScanning) {
+        const sel = (snap.ifaces || []).find((i) => i.if_index === state.lanSelectedIface);
+        const canScan = sel ? !!sel.scannable : (snap.ifaces || []).some((i) => i.scannable);
+        scanBtn.disabled = !canScan;
+        scanBtn.title = canScan
+          ? '对当前选中的 ICS / NAT / /24 局域网网段执行并发 ARP + 延迟扫描'
+          : '当前选中网段为校园网大网段（< /24），为防扫爆已禁用全段扫描';
+      }
+
+      // Devices list
+      const allDevs = snap.devices || [];
+      const devs = state.lanHideOffline ? allDevs.filter((d) => d.online) : allDevs;
+      if ($('lanDevicesCount')) $('lanDevicesCount').textContent = `${devs.length}`;
+      const list = $('lanDevicesList');
+      const aliasEditingInDom = !!(state.lanEditingAliasKey && list && list.querySelector('.lan-alias-inp'));
+      if (!aliasEditingInDom) {
+        renderLanDevicesList();
+      }
+
+      // Halcyon subordinate nodes section
+      const nodes = snap.nodes || [];
+      if ($('lanNodesCount')) $('lanNodesCount').textContent = String(nodes.length);
+      if ($('lanNodeAddBtn')) $('lanNodeAddBtn').hidden = !!state.webPanel;
+      const nList = $('lanNodesList');
+      if (nList) {
+        if (!nodes.length) {
+          nList.innerHTML = `<div class="empty-state"><b>尚未添加 Halcyon 下位机节点</b>如果局域网内的副机、树莓派或路由器也安装了 Halcyon，添加后可在此实时监控其网速与外网状态</div>`;
+        } else {
+          nList.innerHTML = nodes.map((n) => {
+            const t = n.telemetry;
+            const sub = n.reachable && t
+              ? `${n.url} · ${t.os}/${t.arch} · v${t.version} · ${t.state_text} · 运行 ${fmtDuration(t.uptime_secs)}`
+              : `${n.url} · ${n.error || '未连接'}`;
+            const rate = n.reachable && t && t.traffic
+              ? `↓ ${fmtRate(t.traffic.down_bps)} · ↑ ${fmtRate(t.traffic.up_bps)}`
+              : (n.reachable ? '在线' : '离线');
+            const acts = state.webPanel ? '' : `
+              <button type="button" class="btn ghost xs" data-node-edit="${esc(n.id)}">编辑</button>
+              <button type="button" class="btn ghost xs danger" data-node-del="${esc(n.id)}">删除</button>
+            `;
+            return `<div class="row">
+              <span class="dot sm" data-state="${n.reachable ? 'online' : 'offline'}" aria-hidden="true"></span>
+              <div class="who">
+                <div class="name">${esc(n.name || n.host_ip)}</div>
+                <div class="sub mono">${esc(sub)}</div>
+              </div>
+              <span class="val mono">${esc(rate)}</span>
+              <div class="row-acts">${acts}</div>
+            </div>`;
+          }).join('');
+        }
+      }
+    }
+  }
+
+  function openLanNodeEditor(node) {
+    state.lanEditingNodeId = node ? node.id : '';
+    $('lanNodeName').value = node ? (node.name || '') : '';
+    $('lanNodeUrl').value = node ? (node.url || '') : '';
+    $('lanNodePass').value = '';
+    $('lanNodePass').placeholder = node && node.has_password
+      ? '已保存口令（留空保持不变）'
+      : '填写对端 Halcyon 的局域网管理口令';
+    $('lanNodeTestMsg').textContent = '';
+    $('lanNodeEditorFold').classList.add('open');
+  }
+
+  function closeLanNodeEditor() {
+    state.lanEditingNodeId = '';
+    $('lanNodeEditorFold').classList.remove('open');
+  }
+
   // ==================== NAVIGATION & BREADCRUMB ====================
-  const TAB_TITLES = { status: '状态', accounts: '账号', selfservice: '自助服务', logs: '日志', settings: '设置' };
+  const TAB_TITLES = { status: '状态', accounts: '账号', selfservice: '自助服务', lan: '局域网', logs: '日志', settings: '设置' };
   const SUB_TITLES = { general: '常规', network: '网络与门户', system: '迁移与诊断' };
 
   function updateCrumb() {
@@ -3065,12 +3457,16 @@
       setBtn.classList.toggle('on', on);
       setBtn.setAttribute('aria-pressed', String(on));
     }
-    ['status', 'accounts', 'selfservice', 'settings', 'logs'].forEach((t) => {
+    ['status', 'accounts', 'selfservice', 'lan', 'settings', 'logs'].forEach((t) => {
       $(`tab-${t}`).hidden = t !== tab;
     });
     const subNav = $('settingsSubNav');
     if (subNav) subNav.hidden = tab !== 'settings';
     if (tab === 'logs') renderLogsTab();
+    if (tab === 'lan') {
+      if (!state.lanFollowDirty) renderLanFollowForm();
+      renderLanTab();
+    }
     if (tab === 'selfservice') {
       renderSelfService();
       if (state.config?.self_service_url && !isSilentNow() && !state.selfService && !state.ssLoading) {
@@ -3091,7 +3487,7 @@
   function bindPanelEvents() {
     $('pActionBtn').addEventListener('click', async () => {
       const online = state.status?.state === 'online';
-      const force = state.status?.state === 'quiet';
+      const force = state.status?.state === 'quiet' || state.status?.state === 'following';
       try {
         await api(online ? '/api/logout' : '/api/login', { method: 'POST', body: online ? {} : { force } });
       } catch (e) { toast(e.message); }
@@ -3217,6 +3613,8 @@
       try {
         if (state.activeTab === 'selfservice' && state.config?.self_service_url && !isSilentNow()) {
           await refreshSelfService();
+        } else if (state.activeTab === 'lan') {
+          await fetchLanStatus(true);
         } else {
           const [st] = await Promise.all([
             api('/api/status?sync=1'),
@@ -3231,7 +3629,7 @@
 
     $('sActionBtn').addEventListener('click', async () => {
       const online = state.status?.state === 'online';
-      const force = state.status?.state === 'quiet';
+      const force = state.status?.state === 'quiet' || state.status?.state === 'following';
       try {
         await api(online ? '/api/logout' : '/api/login', { method: 'POST', body: online ? {} : { force } });
       } catch (e) { toast(e.message); }
@@ -3850,6 +4248,211 @@
       catch (_) { window.open(url, '_blank', 'noopener,noreferrer'); }
     });
 
+    // LAN Monitor events
+    $('lanRefreshBtn').addEventListener('click', () => fetchLanStatus(true));
+    $('lanScanBtn').addEventListener('click', () => triggerLanScan());
+    $('lanHideOfflineBtn').addEventListener('click', () => {
+      state.lanHideOffline = !state.lanHideOffline;
+      const b = $('lanHideOfflineBtn');
+      b.setAttribute('aria-pressed', String(state.lanHideOffline));
+      b.textContent = state.lanHideOffline ? '显示离线' : '隐藏离线';
+      renderLanTab();
+    });
+    $('lanClearOfflineBtn').addEventListener('click', async () => {
+      try {
+        const r = await api('/api/lan/clear-offline', { method: 'POST', body: {} });
+        toast(`已清理 ${r.removed || 0} 条离线设备缓存`);
+        fetchLanStatus(true);
+      } catch (e) { toast(e.message || '清理失败'); }
+    });
+    $('lanIfaceBar').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-lan-iface]');
+      if (!btn) return;
+      const raw = btn.dataset.lanIface;
+      const nextIface = raw ? Number(raw) : null;
+      if (state.lanSelectedIface !== nextIface) {
+        state.lanSelectedIface = nextIface;
+        state.lanEditingAliasKey = '';
+      }
+      $('lanIfaceBar').querySelectorAll('button[data-lan-iface]').forEach((b) => {
+        b.classList.toggle('on', b === btn);
+      });
+      fetchLanStatus(true);
+    });
+    $('lanDevicesList').addEventListener('click', async (e) => {
+      const editBtn = e.target.closest('button[data-lan-alias]');
+      if (editBtn) {
+        const key = editBtn.dataset.lanAlias;
+        state.lanEditingAliasKey = state.lanEditingAliasKey === key ? '' : key;
+        renderLanDevicesList();
+        if (state.lanEditingAliasKey) {
+          const inp = $('lanDevicesList').querySelector('.lan-alias-inp');
+          if (inp) { inp.focus(); inp.select(); }
+        }
+        return;
+      }
+      if (e.target.closest('button[data-alias-cancel]')) {
+        state.lanEditingAliasKey = '';
+        renderLanDevicesList();
+        return;
+      }
+      const saveBtn = e.target.closest('button[data-alias-save]');
+      if (saveBtn) {
+        const key = saveBtn.dataset.aliasSave;
+        const wrap = saveBtn.closest('.lan-alias-ed');
+        const inp = wrap ? wrap.querySelector('.lan-alias-inp') : null;
+        try {
+          await api('/api/lan/alias', { method: 'POST', body: { key, alias: inp ? inp.value.trim() : '' } });
+          state.lanEditingAliasKey = '';
+          renderLanDevicesList();
+          toast('设备备注已保存');
+          fetchLanStatus(true);
+        } catch (err) { toast(err.message || '保存备注失败'); }
+      }
+    });
+    $('lanCollabBtn').addEventListener('click', () => {
+      $('lanCollabFold').classList.toggle('open');
+      $('lanCollabMsg').textContent = '';
+    });
+    $('lanCollabCancelBtn').addEventListener('click', () => {
+      $('lanCollabFold').classList.remove('open');
+    });
+    $('lanCollabEnableBtn').addEventListener('click', async () => {
+      const listen = $('lanCollabListen').value.trim() || '0.0.0.0:17921';
+      const password = $('lanCollabPass').value;
+      const msg = $('lanCollabMsg');
+      msg.textContent = '正在启动局域网协作服务…';
+      try {
+        const r = await api('/api/web/toggle', { method: 'POST', body: { enabled: true, listen, password } });
+        state.webListen = r.active_listen || r.web_listen || listen;
+        state.webPasswordSet = !!r.web_password_set;
+        $('lanCollabPass').value = '';
+        msg.textContent = `已启动：http://${state.webListen}/`;
+        toast('局域网协作服务已开启');
+        fetchLanStatus(true);
+      } catch (err) {
+        msg.textContent = err.message || '开启失败';
+      }
+    });
+    $('lanCollabDisableBtn').addEventListener('click', async () => {
+      try {
+        await api('/api/web/toggle', { method: 'POST', body: { enabled: false } });
+        state.webListen = '';
+        $('lanCollabFold').classList.remove('open');
+        toast('局域网协作服务已停用');
+        fetchLanStatus(true);
+      } catch (err) { toast(err.message || '停用失败'); }
+    });
+    $('lanNodeAddBtn').addEventListener('click', () => openLanNodeEditor(null));
+    $('lanNodeCancelBtn').addEventListener('click', () => closeLanNodeEditor());
+    $('lanNodeTestBtn').addEventListener('click', async () => {
+      const msg = $('lanNodeTestMsg');
+      msg.textContent = '正在连接下位机测试…';
+      try {
+        const r = await api('/api/lan/nodes/test', {
+          method: 'POST',
+          body: {
+            node_id: state.lanEditingNodeId,
+            url: $('lanNodeUrl').value.trim(),
+            password: $('lanNodePass').value,
+            mode: 'telemetry',
+          },
+        });
+        const t = r.telemetry || {};
+        const tr = t.traffic || {};
+        msg.textContent = `连接成功：${t.hostname || '节点'}（v${t.version || '?'} · ${t.state_text || t.state} · ↓ ${fmtRate(tr.down_bps)} / ↑ ${fmtRate(tr.up_bps)}）`;
+      } catch (err) {
+        msg.textContent = `测试失败：${err.message || '无法连接'}`;
+      }
+    });
+    $('lanNodeSaveBtn').addEventListener('click', async () => {
+      try {
+        await api('/api/lan/nodes', {
+          method: 'POST',
+          body: {
+            id: state.lanEditingNodeId,
+            name: $('lanNodeName').value.trim(),
+            url: $('lanNodeUrl').value.trim(),
+            password: $('lanNodePass').value,
+            enabled: true,
+          },
+        });
+        closeLanNodeEditor();
+        toast('下位机节点已保存');
+        fetchLanStatus(true);
+      } catch (err) {
+        $('lanNodeTestMsg').textContent = err.message || '保存节点失败';
+      }
+    });
+    $('lanNodesList').addEventListener('click', async (e) => {
+      const editBtn = e.target.closest('button[data-node-edit]');
+      if (editBtn) {
+        const node = (state.lanNodes || []).find((n) => n.id === editBtn.dataset.nodeEdit);
+        if (node) openLanNodeEditor(node);
+        return;
+      }
+      const delBtn = e.target.closest('button[data-node-del]');
+      if (delBtn) {
+        try {
+          await api('/api/lan/nodes/delete', { method: 'POST', body: { id: delBtn.dataset.nodeDel } });
+          toast('已删除下位机节点');
+          fetchLanStatus(true);
+        } catch (err) { toast(err.message || '删除失败'); }
+      }
+    });
+    ['lanFollowEnabled', 'lanFollowUrl', 'lanFollowPass'].forEach((id) => {
+      const el = $(id);
+      if (!el) return;
+      el.addEventListener('input', () => { state.lanFollowDirty = true; });
+      el.addEventListener('change', () => { state.lanFollowDirty = true; });
+    });
+    $('lanFollowTestBtn').addEventListener('click', async () => {
+      const msg = $('lanFollowMsg');
+      msg.textContent = '正在探测上位机状态…';
+      try {
+        const r = await api('/api/lan/nodes/test', {
+          method: 'POST',
+          body: {
+            url: $('lanFollowUrl').value.trim(),
+            password: $('lanFollowPass').value,
+            mode: 'master',
+          },
+        });
+        const m = r.master || {};
+        msg.textContent = `上位机可达：${m.hostname || '上位机'}（v${m.version || '?'} · ${m.state_text || m.state}）`;
+      } catch (err) {
+        msg.textContent = `连接上位机失败：${err.message || '无法连接'}`;
+      }
+    });
+    $('lanFollowSaveBtn').addEventListener('click', async () => {
+      const msg = $('lanFollowMsg');
+      try {
+        const r = await api('/api/lan/follow', {
+          method: 'POST',
+          body: {
+            enabled: $('lanFollowEnabled').checked,
+            master_url: $('lanFollowUrl').value.trim(),
+            master_password: $('lanFollowPass').value,
+          },
+        });
+        state.lanFollowPasswordSet = !!r.lan_follow_master_password_set;
+        if (state.config) {
+          state.config.lan_follow_master = !!r.lan_follow_master;
+          state.config.lan_master_url = r.lan_master_url || '';
+        }
+        $('lanFollowPass').value = '';
+        state.lanFollowDirty = false;
+        renderLanFollowForm();
+        msg.textContent = r.lan_follow_master
+          ? `已切换至跟随上位机模式（${r.lan_master_url}），本机已停止独立拨号`
+          : '已关闭跟随模式，恢复本机独立校园网守护';
+        toast('跟随上位机设置已生效');
+        fetchLanStatus(true);
+      } catch (err) {
+        msg.textContent = err.message || '保存失败';
+      }
+    });
+
     // Logs
     $('logFilterSeg').querySelectorAll('button').forEach((b) => {
       b.addEventListener('click', () => {
@@ -3950,6 +4553,9 @@
       state.webListen = typeof b.web_listen === 'string' ? b.web_listen : '';
       state.webPasswordSet = !!b.web_password_set;
       state.webActiveSessions = Number(b.web_active_sessions) || 0;
+      state.hostname = b.hostname || '';
+      state.lanNodes = Array.isArray(b.lan_nodes) ? b.lan_nodes : [];
+      state.lanFollowPasswordSet = !!b.lan_follow_master_password_set;
       state.status = b.status;
       state.session = b.session;
       state.config = b.config;
@@ -3994,6 +4600,8 @@
         renderSelfService();
         renderAccountsTab();
         fillConfigForm();
+        state.lanFollowDirty = false;
+        renderLanFollowForm();
         renderSystemSettings();
         renderLowBalanceUi();
         if (state.mode === 'service') {
@@ -4027,6 +4635,7 @@
   document.addEventListener('visibilitychange', () => { syncTrafficTimer(); syncCooldownTimer(); });
   window.addEventListener('pagehide', () => {
     if (trafficTimer) { clearInterval(trafficTimer); trafficTimer = null; }
+    if (lanTimer) { clearInterval(lanTimer); lanTimer = null; }
     if (cdTimer) { clearInterval(cdTimer); cdTimer = null; }
     if (es) { try { es.close(); } catch (_) {} }
   });
@@ -4037,7 +4646,7 @@
     syncTrafficTimer();
     if (!IS_PANEL) {
       const initialTab = qs.get('tab');
-      if (initialTab && ['status', 'accounts', 'selfservice', 'settings', 'logs'].includes(initialTab)) {
+      if (initialTab && ['status', 'accounts', 'selfservice', 'lan', 'settings', 'logs'].includes(initialTab)) {
         switchTab(initialTab, qs.get('sub'));
       }
       if (qs.get('spark') === '1') $('sTrafficRow').click();

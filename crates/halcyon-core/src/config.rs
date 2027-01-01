@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
+use crate::lan::{normalize_lan_aliases, normalize_lan_nodes, LanNodeConfig};
 use crate::portal::custom::CustomPortalRule;
 use crate::presets::Preset;
 use crate::profiles::{normalize_profiles, NetworkProfile};
@@ -110,6 +111,17 @@ pub struct Config {
     #[serde(default = "default_web_session_ttl_hours")]
     pub web_session_ttl_hours: u32,
 
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lan_aliases: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lan_nodes: Vec<LanNodeConfig>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lan_follow_master: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lan_master_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lan_master_password: String,
+
     #[serde(skip_serializing_if = "String::is_empty")]
     pub ui_theme: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -176,6 +188,11 @@ impl Default for Config {
             web_listen: String::new(),
             web_password_hash: String::new(),
             web_session_ttl_hours: default_web_session_ttl_hours(),
+            lan_aliases: BTreeMap::new(),
+            lan_nodes: Vec::new(),
+            lan_follow_master: false,
+            lan_master_url: String::new(),
+            lan_master_password: String::new(),
             ui_theme: "light".to_string(),
             ui_accent: "mono".to_string(),
             ui_font_scale: 100,
@@ -273,6 +290,9 @@ pub struct ConfigPatch {
     pub hook_timeout_sec: Option<i32>,
     pub web_listen: Option<String>,
     pub web_session_ttl_hours: Option<u32>,
+    pub lan_aliases: Option<BTreeMap<String, String>>,
+    pub lan_follow_master: Option<bool>,
+    pub lan_master_url: Option<String>,
     pub ui_theme: Option<String>,
     pub ui_accent: Option<String>,
     pub ui_font_scale: Option<u16>,
@@ -335,6 +355,9 @@ impl ConfigPatch {
         set_if!(hook_timeout_sec);
         set_if!(web_listen);
         set_if!(web_session_ttl_hours);
+        set_if!(lan_aliases);
+        set_if!(lan_follow_master);
+        set_if!(lan_master_url);
         set_if!(ui_theme);
         set_if!(ui_accent);
         set_if!(ui_font_scale);
@@ -504,6 +527,16 @@ impl Config {
         } else {
             self.web_session_ttl_hours = self.web_session_ttl_hours.clamp(1, 168);
         }
+        normalize_lan_aliases(&mut self.lan_aliases);
+        normalize_lan_nodes(&mut self.lan_nodes);
+        self.lan_master_url = self.lan_master_url.trim().to_string();
+        if !self.lan_master_url.is_empty() {
+            match crate::lan::validate_lan_url(&self.lan_master_url) {
+                Ok(norm) => self.lan_master_url = norm,
+                Err(_) => self.lan_master_url.clear(),
+            }
+        }
+        self.lan_master_password = self.lan_master_password.trim().to_string();
         self.ui_theme = normalize_choice(&self.ui_theme, &["light", "dark", "system"], "light");
         self.ui_accent = normalize_choice(
             &self.ui_accent,
@@ -565,10 +598,12 @@ impl Config {
         self.normalize();
     }
 
-    /// Returns a copy safe to expose via HTTP API or SSE (strips `web_password_hash`).
+    /// Returns a copy safe to expose via HTTP API or SSE (strips `web_password_hash` and peer passwords).
     pub fn sanitized_for_api(&self) -> Self {
         let mut copy = self.clone();
         copy.web_password_hash.clear();
+        copy.lan_master_password.clear();
+        copy.lan_nodes = copy.lan_nodes.iter().map(LanNodeConfig::sanitized_for_api).collect();
         copy
     }
 

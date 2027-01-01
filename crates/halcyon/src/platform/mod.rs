@@ -3,6 +3,8 @@ pub mod autostart;
 #[cfg(windows)]
 pub mod dpapi;
 #[cfg(windows)]
+pub mod lan;
+#[cfg(windows)]
 pub mod net;
 #[cfg(windows)]
 pub mod notify;
@@ -23,6 +25,7 @@ use std::sync::Arc;
 
 use halcyon_core::accounts::{PasswordProtector, RestrictFn};
 use halcyon_core::engine::Notifier;
+use halcyon_core::lan::LanPlatform;
 use halcyon_core::logging::Logger;
 use halcyon_core::netaddr::NetInfoProvider;
 use halcyon_core::traffic::CounterReader;
@@ -271,6 +274,17 @@ pub fn counter_reader() -> Arc<dyn CounterReader> {
     #[cfg(not(windows))]
     {
         Arc::new(unix::LinuxCounterReader)
+    }
+}
+
+pub fn lan_platform() -> Arc<dyn LanPlatform> {
+    #[cfg(windows)]
+    {
+        Arc::new(lan::WinLanPlatform)
+    }
+    #[cfg(not(windows))]
+    {
+        Arc::new(unix::UnixLanPlatform)
     }
 }
 

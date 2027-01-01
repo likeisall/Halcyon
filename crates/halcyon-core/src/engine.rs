@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::accounts::{Account, AccountStore};
 use crate::config::Config;
 use crate::hooks::{HookContext, HookDispatcher, HookEvent};
+use crate::lan::PeerHttpClient;
 use crate::logging::Logger;
 use crate::netaddr::{tcp_reachable, NetAddrResolver, NetworkSnapshot};
 use crate::portal::{
@@ -35,6 +36,7 @@ pub enum EngineState {
     NotOnCampus,
     Silent,
     Quiet,
+    Following,
     Failed,
     Paused,
 }
@@ -48,6 +50,7 @@ impl EngineState {
             Self::NotOnCampus => "nocampus",
             Self::Silent => "silent",
             Self::Quiet => "quiet",
+            Self::Following => "following",
             Self::Failed => "failed",
             Self::Paused => "paused",
         }
@@ -61,6 +64,7 @@ impl EngineState {
             Self::NotOnCampus => "不在校园网",
             Self::Silent => "静默（非校园网）",
             Self::Quiet => "免打扰（定时断网）",
+            Self::Following => "跟随上位机",
             Self::Failed => "全部账号失败（冷却中）",
             Self::Paused => "已手动下线",
         }
@@ -104,6 +108,18 @@ pub struct EngineStatus {
     pub quiet_resume_unix: Option<i64>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub quiet_reason: String,
+    #[serde(default)]
+    pub follow_master: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub follow_master_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub follow_master_state: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub follow_master_text: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub follow_master_host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_local_online: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -361,6 +377,10 @@ struct Shared {
     profile_reason: String,
     quiet_resume_unix: Option<i64>,
     quiet_reason: String,
+    follow_master_state: String,
+    follow_master_text: String,
+    follow_master_host: String,
+    follow_local_online: Option<bool>,
     preferred_account: String,
     last_profile_key: Option<String>,
     manual_account_override: bool,
@@ -403,6 +423,7 @@ pub struct LoginEngine {
     shared: Mutex<Shared>,
     wake: Condvar,
     probe_agent: ureq::Agent,
+    peer_client: Arc<PeerHttpClient>,
     self_service: Mutex<Option<Arc<SelfServiceClient>>>,
     hooks: Arc<HookDispatcher>,
     low_balance: Arc<LowBalanceTracker>,
@@ -455,6 +476,10 @@ impl LoginEngine {
                 profile_reason: String::new(),
                 quiet_resume_unix: None,
                 quiet_reason: String::new(),
+                follow_master_state: String::new(),
+                follow_master_text: String::new(),
+                follow_master_host: String::new(),
+                follow_local_online: None,
                 preferred_account: String::new(),
                 last_profile_key: None,
                 manual_account_override: false,
@@ -487,6 +512,7 @@ impl LoginEngine {
             }),
             wake: Condvar::new(),
             probe_agent: Prober::default_agent(),
+            peer_client: Arc::new(PeerHttpClient::new()),
             self_service: Mutex::new(None),
             hooks: Arc::new(HookDispatcher::new(true)),
             low_balance,
@@ -610,6 +636,9 @@ impl LoginEngine {
             let quiet_changed = g.cfg.quiet_hours_enabled != cfg.quiet_hours_enabled
                 || g.cfg.quiet_windows != cfg.quiet_windows
                 || g.cfg.quiet_reconnect_delay_sec != cfg.quiet_reconnect_delay_sec;
+            let follow_changed = g.cfg.lan_follow_master != cfg.lan_follow_master
+                || g.cfg.lan_master_url != cfg.lan_master_url
+                || g.cfg.lan_master_password != cfg.lan_master_password;
             let mut hook = None;
             g.cfg = cfg;
             g.cfg_gen = g.cfg_gen.wrapping_add(1);
@@ -618,12 +647,21 @@ impl LoginEngine {
             g.active_profile_name = prof_name;
             g.profile_silent = silent;
             g.profile_reason = reason.clone();
+            if !g.cfg.lan_follow_master {
+                g.follow_master_state.clear();
+                g.follow_master_text.clear();
+                g.follow_master_host.clear();
+                g.follow_local_online = None;
+                if g.state == EngineState::Following {
+                    g.state = EngineState::Starting;
+                }
+            }
             if !same_profile {
                 // Identity changed: force the next cycle to treat it as a fresh profile switch.
                 g.preferred_account.clear();
                 g.last_profile_key = None;
             }
-            if silent && g.state != EngineState::Paused && g.state != EngineState::Silent {
+            if silent && !g.cfg.lan_follow_master && g.state != EngineState::Paused && g.state != EngineState::Silent {
                 if g.state == EngineState::Online {
                     hook = Some(build_hook_ctx_locked(
                         &g,
@@ -645,12 +683,16 @@ impl LoginEngine {
                 g.quiet_reason.clear();
                 g.state = EngineState::Starting;
             }
-            if quiet_changed && g.state != EngineState::Paused && !g.pause_requested {
+            if (quiet_changed || follow_changed) && g.state != EngineState::Paused && !g.pause_requested {
                 while g.bg_cmds.len() >= 4 {
                     g.bg_cmds.pop_front();
                 }
                 g.bg_cmds.push_back(Command::NetworkEvent {
-                    reason: "免打扰配置变更".to_string(),
+                    reason: if follow_changed {
+                        "上位机跟随配置变更".to_string()
+                    } else {
+                        "免打扰配置变更".to_string()
+                    },
                 });
             }
             g.resolver_target = next_target.clone();
@@ -958,12 +1000,14 @@ impl LoginEngine {
     pub fn logout_and_pause_sync(&self) {
         let silent = self.silent_now();
         let cfg = self.effective_config();
-        let status_port = self.shared.lock().unwrap().status_port;
-        {
+        let (status_port, follow_master) = {
             let mut g = self.shared.lock().unwrap();
             g.pause_requested = true;
-        }
-        if silent.is_some() {
+            (g.status_port, g.cfg.lan_follow_master)
+        };
+        if follow_master {
+            self.log.info("当前处于跟随上位机模式，未向门户发送注销请求，仅暂停自动守护。");
+        } else if silent.is_some() {
             self.log.info("当前网络已设为非校园网静默，未向门户发送注销请求，仅暂停自动守护。");
         } else {
             let mut ip = self.shared.lock().unwrap().current_ip.clone();
@@ -1129,6 +1173,95 @@ impl LoginEngine {
             if g.state == EngineState::Paused {
                 g.state = EngineState::Starting;
             }
+        }
+
+        // Subordinate follow-master mode: share upstream master's campus auth status without competing to login.
+        let follow_cfg = {
+            let g = self.shared.lock().unwrap();
+            if g.cfg.lan_follow_master {
+                Some((
+                    g.cfg_gen,
+                    g.cfg.lan_master_url.clone(),
+                    g.cfg.lan_master_password.clone(),
+                    g.cfg.probe_urls.clone(),
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some((cycle_gen, master_url, master_pw, probe_urls)) = follow_cfg {
+            let now = self.now_unix();
+            let local_ip = self
+                .resolver
+                .snapshot()
+                .ipv4s
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            let (m_state, m_text, m_host) = if master_url.trim().is_empty() {
+                (
+                    "unconfigured".to_string(),
+                    "未配置上位机局域网地址".to_string(),
+                    String::new(),
+                )
+            } else {
+                match self.peer_client.fetch_master_status(&master_url, &master_pw) {
+                    Ok(ms) => {
+                        if ms.follow_master {
+                            (
+                                "warning".to_string(),
+                                "上位机本身也处于跟随模式，请勿循环跟随".to_string(),
+                                ms.hostname,
+                            )
+                        } else {
+                            let st = if ms.online {
+                                "online".to_string()
+                            } else {
+                                ms.state.clone()
+                            };
+                            (st, ms.state_text, ms.hostname)
+                        }
+                    }
+                    Err(e) => ("unreachable".to_string(), e, String::new()),
+                }
+            };
+            if self.cancelled(tok) {
+                return;
+            }
+            let prober = Prober::new(probe_urls, String::new(), Some(self.probe_agent.clone()));
+            let (local_online, _) = prober.check();
+            let changed = {
+                let mut g = self.shared.lock().unwrap();
+                if self.cancelled(tok) || g.cfg_gen != cycle_gen || !g.cfg.lan_follow_master {
+                    return;
+                }
+                let c = g.state != EngineState::Following
+                    || g.follow_master_state != m_state
+                    || g.follow_master_text != m_text
+                    || g.follow_local_online != Some(local_online);
+                g.state = EngineState::Following;
+                g.profile_silent = false;
+                self.profile_silent_flag.store(false, Ordering::SeqCst);
+                g.quiet_resume_unix = None;
+                g.quiet_reason.clear();
+                g.cooldown_until = None;
+                g.last_attempts.clear();
+                g.current_ip = local_ip;
+                g.follow_master_state = m_state.clone();
+                g.follow_master_text = m_text.clone();
+                g.follow_master_host = m_host;
+                g.follow_local_online = Some(local_online);
+                g.last_check_unix = Some(now);
+                c
+            };
+            if changed {
+                self.log.info(format!(
+                    "跟随上位机模式：上位机状态「{m_text}」，本机外网{}",
+                    if local_online { "畅通" } else { "不可达" }
+                ));
+            }
+            self.emit_status();
+            return;
         }
 
         let cfg = 'eval: {
@@ -1557,6 +1690,21 @@ impl LoginEngine {
 
     fn switch_account_with_token(&self, index: usize, expected_full: Option<&str>, tok: &AtomicBool) {
         let base = self.config();
+        if base.lan_follow_master {
+            let msg = "当前处于跟随上位机模式，由上位机统一负责校园网认证，已跳过本机账号切换".to_string();
+            self.log.warn(format!("切换账号已拒绝：{msg}。"));
+            {
+                let mut g = self.shared.lock().unwrap();
+                g.last_attempts = vec![AttemptRecord {
+                    name: String::new(),
+                    full: String::new(),
+                    reason: msg,
+                }];
+                g.last_check_unix = Some(self.now_unix());
+            }
+            self.emit_status();
+            return;
+        }
         let snap = self.resolver.snapshot();
         let cfg = match evaluate_profiles(&base, &snap) {
             ProfileDecision::Silent { .. } => {
@@ -2426,6 +2574,16 @@ fn build_status(g: &Shared) -> EngineStatus {
     };
     let state_text = if g.state == EngineState::Failed && cooldown_sec <= 0 {
         "登录失败".to_string()
+    } else if g.state == EngineState::Following {
+        if g.follow_master_state == "online" && g.follow_local_online == Some(true) {
+            "跟随上位机 · 在线".to_string()
+        } else if g.follow_master_state == "online" && g.follow_local_online == Some(false) {
+            "跟随上位机 · 本机外网异常".to_string()
+        } else if !g.follow_master_text.is_empty() {
+            format!("跟随上位机 · {}", g.follow_master_text)
+        } else {
+            g.state.display_text().to_string()
+        }
     } else {
         g.state.display_text().to_string()
     };
@@ -2474,6 +2632,32 @@ fn build_status(g: &Shared) -> EngineStatus {
             g.quiet_reason.clone()
         } else {
             String::new()
+        },
+        follow_master: g.cfg.lan_follow_master,
+        follow_master_url: if g.cfg.lan_follow_master {
+            g.cfg.lan_master_url.clone()
+        } else {
+            String::new()
+        },
+        follow_master_state: if g.cfg.lan_follow_master {
+            g.follow_master_state.clone()
+        } else {
+            String::new()
+        },
+        follow_master_text: if g.cfg.lan_follow_master {
+            g.follow_master_text.clone()
+        } else {
+            String::new()
+        },
+        follow_master_host: if g.cfg.lan_follow_master {
+            g.follow_master_host.clone()
+        } else {
+            String::new()
+        },
+        follow_local_online: if g.cfg.lan_follow_master {
+            g.follow_local_online
+        } else {
+            None
         },
     }
 }

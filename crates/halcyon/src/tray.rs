@@ -65,12 +65,8 @@ pub fn run_tray(
 
     let mut tray_holder: Option<TrayIcon> = None;
     let status_item = MenuItem::new(format_status_label(&initial), false, None);
-    let m_login = MenuItem::new(
-        if initial.state == "online" { "重新检测" } else { "立即登录" },
-        true,
-        None,
-    );
-    let m_logout = MenuItem::new("下线并暂停", !initial.paused, None);
+    let m_login = MenuItem::new(login_menu_label(&initial.state), true, None);
+    let m_logout = MenuItem::new("下线并暂停", logout_menu_enabled(&initial), None);
     let m_open = MenuItem::new("打开主窗口", true, None);
     let m_quit = MenuItem::new("退出", true, None);
 
@@ -107,7 +103,9 @@ pub fn run_tray(
             let force = should_force_manual_login(&last_state_menu.lock().unwrap().0);
             (cb_menu.on_login)(force);
         } else if ev.id == id_o {
-            (cb_menu.on_logout)();
+            if last_state_menu.lock().unwrap().0 != "following" {
+                (cb_menu.on_logout)();
+            }
         } else if ev.id == id_u {
             (cb_menu.on_open_ui)();
         } else if ev.id == id_q {
@@ -185,8 +183,8 @@ pub fn run_tray(
                     changed
                 };
                 status_item.set_text(format_status_label(&st));
-                m_login.set_text(if st.state == "online" { "重新检测" } else { "立即登录" });
-                m_logout.set_enabled(!st.paused);
+                m_login.set_text(login_menu_label(&st.state));
+                m_logout.set_enabled(logout_menu_enabled(&st));
                 if let Some(ref t) = tray_holder {
                     let _ = t.set_tooltip(Some(format_tooltip(&st)));
                     if icon_changed {
@@ -220,6 +218,18 @@ pub fn run_tray(
 
 fn should_force_manual_login(state: &str) -> bool {
     state == "quiet"
+}
+
+fn login_menu_label(state: &str) -> &'static str {
+    match state {
+        "following" => "刷新状态",
+        "online" => "重新检测",
+        _ => "立即登录",
+    }
+}
+
+fn logout_menu_enabled(st: &EngineStatus) -> bool {
+    !st.paused && st.state != "following"
 }
 
 fn make_icon(state: &str, light_taskbar: bool) -> Option<Icon> {
@@ -305,6 +315,7 @@ fn format_tooltip(st: &EngineStatus) -> String {
             ),
             None => format!("Halcyon · 免打扰（定时断网）{prof_suffix}"),
         },
+        "following" => format!("Halcyon · {}", st.state_text),
         "failed" => {
             if st.cooldown_sec > 0 {
                 format!("Halcyon · 登录失败（{} 秒后重试）{prof_suffix}", st.cooldown_sec)
@@ -352,6 +363,12 @@ mod tests {
             quiet_active: state == "quiet",
             quiet_resume_unix: None,
             quiet_reason: String::new(),
+            follow_master: state == "following",
+            follow_master_url: String::new(),
+            follow_master_state: String::new(),
+            follow_master_text: String::new(),
+            follow_master_host: String::new(),
+            follow_local_online: None,
         }
     }
 
@@ -429,5 +446,21 @@ mod tests {
         on.active_profile_name = "很长的情境名称".repeat(30);
         let tip = format_tooltip(&on);
         assert!(tip.encode_utf16().count() <= 127);
+    }
+
+    #[test]
+    fn tray_menu_disables_logout_and_uses_refresh_label_when_following() {
+        let following = sample_status("following", "跟随上位机（在线）");
+        assert_eq!(login_menu_label(&following.state), "刷新状态");
+        assert!(!logout_menu_enabled(&following));
+
+        let online = sample_status("online", "在线");
+        assert_eq!(login_menu_label(&online.state), "重新检测");
+        assert!(logout_menu_enabled(&online));
+
+        let mut paused = sample_status("paused", "已手动下线");
+        paused.paused = true;
+        assert_eq!(login_menu_label(&paused.state), "立即登录");
+        assert!(!logout_menu_enabled(&paused));
     }
 }

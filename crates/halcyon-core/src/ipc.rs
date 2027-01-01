@@ -274,6 +274,7 @@ pub struct WebServer {
     addr: SocketAddr,
     stopped: Arc<AtomicBool>,
     auth: Arc<WebAuthManager>,
+    accept_thread: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
 struct ConnSlotGuard {
@@ -312,7 +313,7 @@ impl WebServer {
         let srv_conns = active_conns.clone();
         let srv_sse = active_sse.clone();
 
-        thread::Builder::new()
+        let accept_handle = thread::Builder::new()
             .name("web-accept".into())
             .spawn(move || {
                 for incoming in listener.incoming() {
@@ -352,6 +353,7 @@ impl WebServer {
             addr,
             stopped,
             auth,
+            accept_thread: Mutex::new(Some(accept_handle)),
         })
     }
 
@@ -365,7 +367,24 @@ impl WebServer {
 
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
-        let _ = TcpStream::connect_timeout(&wake_addr_for(self.addr), Duration::from_millis(100));
+        let handle = self
+            .accept_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(h) = handle {
+            let _ =
+                TcpStream::connect_timeout(&wake_addr_for(self.addr), Duration::from_millis(100));
+            if h.thread().id() != thread::current().id() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+impl Drop for WebServer {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -1090,5 +1109,46 @@ mod tests {
         );
         let _ = client.join();
         assert!(req.is_none(), "truncated body must be rejected");
+    }
+
+    #[test]
+    fn web_server_stop_joins_accept_thread_for_immediate_rebind() {
+        use crate::webauth::{hash_password_with_iterations, PBKDF2_MIN_ITERATIONS};
+
+        struct DummyHandler;
+        impl RequestHandler for DummyHandler {
+            fn handle(&self, _req: &HttpRequest) -> HttpResponse {
+                HttpResponse::ok_json(&serde_json::json!({ "ok": true }))
+            }
+        }
+
+        let hash = hash_password_with_iterations("password123", PBKDF2_MIN_ITERATIONS).unwrap();
+        let auth = Arc::new(WebAuthManager::new(hash, 24));
+        let bus = Arc::new(EventBus::new());
+        let handler: Arc<dyn RequestHandler> = Arc::new(DummyHandler);
+
+        let ws1 = WebServer::start(
+            "127.0.0.1:0".parse().unwrap(),
+            handler.clone(),
+            bus.clone(),
+            auth.clone(),
+            "3.3.1".into(),
+        )
+        .unwrap();
+        let same_addr = ws1.addr();
+        ws1.stop();
+
+        // Immediately rebinding the same port must succeed without AddrInUse race.
+        for _ in 0..4 {
+            let ws = WebServer::start(
+                same_addr,
+                handler.clone(),
+                bus.clone(),
+                auth.clone(),
+                "3.3.1".into(),
+            )
+            .expect("rebind right after stop() must not race with AddrInUse");
+            ws.stop();
+        }
     }
 }

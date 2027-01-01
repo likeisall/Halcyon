@@ -16,6 +16,10 @@ use halcyon_core::hooks::{run_hook_sync, HookContext, HookEvent};
 use halcyon_core::ipc::{
     EventBus, HttpRequest, HttpResponse, IpcClient, IpcInfo, IpcServer, RequestHandler, WebServer,
 };
+use halcyon_core::lan::{
+    format_mac_colon, validate_lan_url, LanMonitor, LanNodeConfig, LanNodeConfigView,
+    MasterStatusPayload, NodeTelemetryPayload, PeerHttpClient,
+};
 use halcyon_core::logging::Logger;
 use halcyon_core::migrate;
 use halcyon_core::netaddr::{NetAddrResolver, NetInfoProvider};
@@ -698,8 +702,11 @@ struct AppState {
     engine: Arc<LoginEngine>,
     self_service: Arc<SelfServiceClient>,
     traffic: Arc<TrafficMonitor>,
+    lan: Arc<LanMonitor>,
+    started_at: Instant,
     bus: Arc<EventBus>,
     web_auth: Arc<WebAuthManager>,
+    web_server: Mutex<Option<WebServer>>,
     web_listen_active: Mutex<Option<String>>,
     ui_mgr: Arc<UiChildManager>,
     shutdown: Arc<ShutdownGate>,
@@ -888,6 +895,9 @@ impl RequestHandler for ApiHandler {
                 };
                 let active_listen = s.web_listen_active.lock().unwrap().clone();
                 let web_listen = active_listen.unwrap_or_else(|| cfg.web_listen.clone());
+                let lan_nodes_views: Vec<LanNodeConfigView> =
+                    cfg.lan_nodes.iter().map(LanNodeConfigView::from).collect();
+                let lan_follow_master_password_set = !cfg.lan_master_password.is_empty();
                 let logs = s.log.tail(150);
                 HttpResponse::ok_json(&json!({
                     "version": VERSION,
@@ -896,6 +906,7 @@ impl RequestHandler for ApiHandler {
                     "os": std::env::consts::OS,
                     "arch": std::env::consts::ARCH,
                     "is_windows": cfg!(windows),
+                    "hostname": s.lan.local_hostname(),
                     "data_dir": s.data_dir.display().to_string(),
                     "status": status,
                     "session": session,
@@ -914,6 +925,8 @@ impl RequestHandler for ApiHandler {
                     "web_listen": web_listen,
                     "web_password_set": s.web_auth.has_password(),
                     "web_active_sessions": s.web_auth.active_session_count(),
+                    "lan_nodes": lan_nodes_views,
+                    "lan_follow_master_password_set": lan_follow_master_password_set,
                     "low_balance_alert": s.engine.low_balance_alert(),
                     "legacy_dirs": legacy_dirs,
                     "logs": logs,
@@ -931,6 +944,553 @@ impl RequestHandler for ApiHandler {
                     "web_password_set": s.web_auth.has_password(),
                     "web_session_ttl_hours": cfg.web_session_ttl_hours,
                     "active_sessions": s.web_auth.active_session_count(),
+                }))
+            }
+
+            ("POST", "/api/web/toggle") => {
+                if req.is_remote_web {
+                    return HttpResponse::err_json(
+                        403,
+                        "远程 Web 面板禁止启停局域网协作服务，请在本机操作",
+                    );
+                }
+                #[derive(Deserialize, Default)]
+                struct Body {
+                    #[serde(default)]
+                    enabled: bool,
+                    #[serde(default)]
+                    listen: String,
+                    #[serde(default)]
+                    password: String,
+                }
+                let b: Body = match req.body_json() {
+                    Ok(v) => v,
+                    Err(e) => return HttpResponse::err_json(400, &e),
+                };
+                let _cfg_guard = s.cfg_lock.lock().unwrap();
+                let mut cfg = s.engine.config();
+                if !b.enabled {
+                    cfg.web_listen.clear();
+                    if let Err(e) = cfg.save(&s.cfg_path) {
+                        return HttpResponse::err_json(500, &format!("保存配置失败：{e}"));
+                    }
+                    let old_ws = s.web_server.lock().unwrap().take();
+                    if let Some(ws) = old_ws {
+                        ws.stop();
+                    }
+                    *s.web_listen_active.lock().unwrap() = None;
+                    s.engine.reload(cfg.clone());
+                    s.bus.publish_json("config", &cfg.sanitized_for_api());
+                    return HttpResponse::ok_json(&json!({
+                        "ok": true,
+                        "web_listen": "",
+                        "active_listen": Value::Null,
+                        "web_password_set": s.web_auth.has_password(),
+                    }));
+                }
+
+                let target_listen = if b.listen.trim().is_empty() {
+                    if cfg.web_listen.trim().is_empty() {
+                        "0.0.0.0:17921".to_string()
+                    } else {
+                        cfg.web_listen.trim().to_string()
+                    }
+                } else {
+                    b.listen.trim().to_string()
+                };
+                let bind_addr = match validate_web_listen_addr(&target_listen) {
+                    Ok(Some(a)) => a,
+                    Ok(None) => return HttpResponse::err_json(400, "监听地址不能为空"),
+                    Err(e) => return HttpResponse::err_json(400, &e),
+                };
+
+                let prev_hash = cfg.web_password_hash.clone();
+                let had_password = s.web_auth.has_password();
+                let new_hash_opt = if !b.password.is_empty() {
+                    if let Err(e) = validate_password_policy(&b.password) {
+                        return HttpResponse::err_json(400, &e);
+                    }
+                    match hash_password(&b.password) {
+                        Ok(h) => Some(h),
+                        Err(e) => return HttpResponse::err_json(500, &e),
+                    }
+                } else if !had_password {
+                    return HttpResponse::err_json(
+                        400,
+                        "首次开启局域网协作服务时请设置至少 8 位管理口令",
+                    );
+                } else {
+                    None
+                };
+
+                // Stop existing WebServer before bind only if it occupies the same port;
+                // otherwise keep it running so start/save failure leaves service intact.
+                let same_port_running = s
+                    .web_server
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|w| w.addr().port() == bind_addr.port());
+                if same_port_running {
+                    let old_ws = s.web_server.lock().unwrap().take();
+                    if let Some(old_ws) = old_ws {
+                        old_ws.stop();
+                    }
+                    *s.web_listen_active.lock().unwrap() = None;
+                }
+
+                // WebServer::start verifies `auth.has_password()`. Only apply transiently when no
+                // password existed yet; keep existing password & sessions untouched until start + save succeed.
+                let transient_auth_set = !had_password;
+                if transient_auth_set {
+                    if let Some(ref h) = new_hash_opt {
+                        s.web_auth.update_password_hash(h.clone(), false);
+                    }
+                }
+
+                let handler_arc: Arc<dyn RequestHandler> = Arc::new(ApiHandler {
+                    state: self.state.clone(),
+                });
+                match WebServer::start(
+                    bind_addr,
+                    handler_arc,
+                    s.bus.clone(),
+                    s.web_auth.clone(),
+                    VERSION.to_string(),
+                ) {
+                    Ok(ws) => {
+                        let bound = ws.addr().to_string();
+                        cfg.web_listen = target_listen;
+                        if let Some(ref h) = new_hash_opt {
+                            cfg.web_password_hash = h.clone();
+                        }
+                        if let Err(e) = cfg.save(&s.cfg_path) {
+                            ws.stop();
+                            if transient_auth_set {
+                                s.web_auth.update_password_hash(prev_hash, false);
+                            }
+                            return HttpResponse::err_json(500, &format!("保存配置失败：{e}"));
+                        }
+                        let old_ws = s.web_server.lock().unwrap().replace(ws);
+                        if let Some(old_ws) = old_ws {
+                            old_ws.stop();
+                        }
+                        if let Some(h) = new_hash_opt {
+                            s.web_auth.update_password_hash(h, true);
+                        }
+                        *s.web_listen_active.lock().unwrap() = Some(bound.clone());
+                        s.engine.reload(cfg.clone());
+                        s.bus.publish_json("config", &cfg.sanitized_for_api());
+                        s.log.ok(format!("局域网协作服务已热启动：http://{bound}/"));
+                        HttpResponse::ok_json(&json!({
+                            "ok": true,
+                            "web_listen": cfg.web_listen,
+                            "active_listen": bound,
+                            "web_password_set": s.web_auth.has_password(),
+                        }))
+                    }
+                    Err(e) => {
+                        if transient_auth_set {
+                            s.web_auth.update_password_hash(prev_hash, false);
+                        }
+                        HttpResponse::err_json(500, &format!("启动局域网协作服务失败：{e}"))
+                    }
+                }
+            }
+
+            ("GET", "/api/node/master-status") => {
+                let st = s.engine.status();
+                let payload = MasterStatusPayload {
+                    ok: true,
+                    version: VERSION.to_string(),
+                    hostname: s.lan.local_hostname(),
+                    os: std::env::consts::OS.to_string(),
+                    arch: std::env::consts::ARCH.to_string(),
+                    online: st.state == "online",
+                    state: st.state,
+                    state_text: st.state_text,
+                    portal: st.portal,
+                    protocol: st.protocol,
+                    last_check_unix: st.last_check_unix,
+                    follow_master: st.follow_master,
+                };
+                HttpResponse::ok_json(&payload)
+            }
+
+            ("GET", "/api/node/telemetry") => {
+                let st = s.engine.status();
+                let cfg = s.engine.config();
+                let ip = if !st.ip.is_empty() {
+                    st.ip.clone()
+                } else {
+                    s.net_info
+                        .snapshot()
+                        .ipv4s
+                        .into_iter()
+                        .next()
+                        .unwrap_or_default()
+                };
+                let mac = s
+                    .net_info
+                    .list_ipv4()
+                    .into_iter()
+                    .find(|i| !ip.is_empty() && i.ipv4 == ip)
+                    .map(|i| format_mac_colon(&i.mac))
+                    .unwrap_or_default();
+                let snap = s.traffic.sample(if ip.is_empty() { None } else { Some(&ip) });
+                let role = if cfg.lan_follow_master {
+                    "subordinate"
+                } else if !cfg.lan_nodes.is_empty() {
+                    "master"
+                } else {
+                    "standalone"
+                };
+                let online = if st.follow_master {
+                    st.follow_local_online.unwrap_or(false)
+                } else {
+                    st.state == "online"
+                };
+                let payload = NodeTelemetryPayload {
+                    ok: true,
+                    version: VERSION.to_string(),
+                    hostname: s.lan.local_hostname(),
+                    os: std::env::consts::OS.to_string(),
+                    arch: std::env::consts::ARCH.to_string(),
+                    role: role.to_string(),
+                    state: st.state,
+                    state_text: st.state_text,
+                    online,
+                    ip,
+                    mac,
+                    portal: st.portal,
+                    follow_master: st.follow_master,
+                    follow_master_state: st.follow_master_state,
+                    follow_local_online: st.follow_local_online,
+                    traffic: snap,
+                    uptime_secs: s.started_at.elapsed().as_secs(),
+                };
+                HttpResponse::ok_json(&payload)
+            }
+
+            ("GET", "/api/lan/status") => {
+                let iface_filter = req
+                    .query
+                    .get("iface")
+                    .and_then(|v| v.trim().parse::<u32>().ok());
+                let st = s.engine.status();
+                let cfg = s.engine.config();
+                let active_listen = s.web_listen_active.lock().unwrap().clone();
+                let snap = s.lan.refresh(
+                    &st,
+                    &cfg,
+                    iface_filter,
+                    active_listen.as_deref(),
+                    s.web_auth.has_password(),
+                );
+                HttpResponse::ok_json(&snap)
+            }
+
+            ("POST", "/api/lan/scan") => {
+                #[derive(Deserialize, Default)]
+                struct Body {
+                    iface_index: Option<u32>,
+                }
+                let b: Body = req.body_json().unwrap_or_default();
+                let st = s.engine.status();
+                let cfg = s.engine.config();
+                let active_listen = s.web_listen_active.lock().unwrap().clone();
+                match s.lan.scan_subnet(
+                    &st,
+                    &cfg,
+                    b.iface_index,
+                    active_listen.as_deref(),
+                    s.web_auth.has_password(),
+                ) {
+                    Ok(snap) => HttpResponse::ok_json(&snap),
+                    Err(e) => HttpResponse::err_json(400, &e),
+                }
+            }
+
+            ("POST", "/api/lan/clear-offline") => {
+                let removed = s.lan.clear_offline();
+                HttpResponse::ok_json(&json!({ "ok": true, "removed": removed }))
+            }
+
+            ("POST", "/api/lan/alias") => {
+                #[derive(Deserialize, Default)]
+                struct Body {
+                    #[serde(default)]
+                    key: String,
+                    #[serde(default)]
+                    alias: String,
+                }
+                let b: Body = match req.body_json() {
+                    Ok(v) => v,
+                    Err(e) => return HttpResponse::err_json(400, &e),
+                };
+                let key = b.key.trim();
+                if key.is_empty() {
+                    return HttpResponse::err_json(400, "缺少设备 MAC 或 IP 标识");
+                }
+                let _cfg_guard = s.cfg_lock.lock().unwrap();
+                let mut cfg = s.engine.config();
+                let norm_key = if key.parse::<std::net::Ipv4Addr>().is_ok() {
+                    key.to_string()
+                } else {
+                    let m = format_mac_colon(key);
+                    if m.is_empty() {
+                        return HttpResponse::err_json(400, "设备标识格式无效");
+                    }
+                    m
+                };
+                let val = b.alias.trim();
+                if val.is_empty() {
+                    cfg.lan_aliases.remove(&norm_key);
+                } else {
+                    cfg.lan_aliases
+                        .insert(norm_key, val.chars().take(48).collect());
+                }
+                cfg.normalize();
+                if let Err(e) = cfg.save(&s.cfg_path) {
+                    return HttpResponse::err_json(500, &format!("保存备注失败：{e}"));
+                }
+                s.engine.reload(cfg.clone());
+                s.bus.publish_json("config", &cfg.sanitized_for_api());
+                HttpResponse::ok_json(&json!({ "ok": true, "lan_aliases": cfg.lan_aliases }))
+            }
+
+            ("GET", "/api/lan/nodes") => {
+                let cfg = s.engine.config();
+                let views: Vec<LanNodeConfigView> =
+                    cfg.lan_nodes.iter().map(LanNodeConfigView::from).collect();
+                HttpResponse::ok_json(&json!({ "ok": true, "nodes": views }))
+            }
+
+            ("POST", "/api/lan/nodes") => {
+                if req.is_remote_web {
+                    return HttpResponse::err_json(
+                        403,
+                        "远程 Web 面板禁止修改监控节点配置，请在本机操作",
+                    );
+                }
+                #[derive(Deserialize, Default)]
+                struct Body {
+                    #[serde(default)]
+                    id: String,
+                    #[serde(default)]
+                    name: String,
+                    #[serde(default)]
+                    url: String,
+                    #[serde(default)]
+                    password: String,
+                    enabled: Option<bool>,
+                }
+                let b: Body = match req.body_json() {
+                    Ok(v) => v,
+                    Err(e) => return HttpResponse::err_json(400, &e),
+                };
+                let norm_url = match validate_lan_url(&b.url) {
+                    Ok(u) => u,
+                    Err(e) => return HttpResponse::err_json(400, &e),
+                };
+                let _cfg_guard = s.cfg_lock.lock().unwrap();
+                let mut cfg = s.engine.config();
+                if !b.id.trim().is_empty() {
+                    if let Some(existing) = cfg.lan_nodes.iter_mut().find(|n| n.id == b.id.trim()) {
+                        existing.name = b.name.trim().to_string();
+                        existing.url = norm_url;
+                        if !b.password.is_empty() {
+                            existing.password = b.password.trim().to_string();
+                        }
+                        if let Some(en) = b.enabled {
+                            existing.enabled = en;
+                        }
+                    } else {
+                        cfg.lan_nodes.push(LanNodeConfig {
+                            id: b.id.trim().to_string(),
+                            name: b.name.trim().to_string(),
+                            url: norm_url,
+                            password: b.password.trim().to_string(),
+                            enabled: b.enabled.unwrap_or(true),
+                        });
+                    }
+                } else {
+                    let new_id = format!("node-{}", now_unix_secs());
+                    cfg.lan_nodes.push(LanNodeConfig {
+                        id: new_id,
+                        name: b.name.trim().to_string(),
+                        url: norm_url,
+                        password: b.password.trim().to_string(),
+                        enabled: b.enabled.unwrap_or(true),
+                    });
+                }
+                cfg.normalize();
+                if let Err(e) = cfg.save(&s.cfg_path) {
+                    return HttpResponse::err_json(500, &format!("保存节点配置失败：{e}"));
+                }
+                s.engine.reload(cfg.clone());
+                s.bus.publish_json("config", &cfg.sanitized_for_api());
+                let views: Vec<LanNodeConfigView> =
+                    cfg.lan_nodes.iter().map(LanNodeConfigView::from).collect();
+                HttpResponse::ok_json(&json!({ "ok": true, "nodes": views }))
+            }
+
+            ("POST", "/api/lan/nodes/delete") => {
+                if req.is_remote_web {
+                    return HttpResponse::err_json(
+                        403,
+                        "远程 Web 面板禁止删除监控节点，请在本机操作",
+                    );
+                }
+                #[derive(Deserialize, Default)]
+                struct Body {
+                    #[serde(default)]
+                    id: String,
+                }
+                let b: Body = match req.body_json() {
+                    Ok(v) => v,
+                    Err(e) => return HttpResponse::err_json(400, &e),
+                };
+                let _cfg_guard = s.cfg_lock.lock().unwrap();
+                let mut cfg = s.engine.config();
+                cfg.lan_nodes.retain(|n| n.id != b.id.trim());
+                if let Err(e) = cfg.save(&s.cfg_path) {
+                    return HttpResponse::err_json(500, &format!("保存配置失败：{e}"));
+                }
+                s.engine.reload(cfg.clone());
+                s.bus.publish_json("config", &cfg.sanitized_for_api());
+                let views: Vec<LanNodeConfigView> =
+                    cfg.lan_nodes.iter().map(LanNodeConfigView::from).collect();
+                HttpResponse::ok_json(&json!({ "ok": true, "nodes": views }))
+            }
+
+            ("POST", "/api/lan/nodes/test") => {
+                if req.is_remote_web {
+                    return HttpResponse::err_json(
+                        403,
+                        "远程 Web 面板禁止发起节点探测请求，请在本机操作",
+                    );
+                }
+                #[derive(Deserialize, Default)]
+                struct Body {
+                    #[serde(default)]
+                    url: String,
+                    #[serde(default)]
+                    password: String,
+                    #[serde(default)]
+                    node_id: String,
+                    #[serde(default)]
+                    mode: String, // "telemetry" | "master"
+                }
+                let b: Body = match req.body_json() {
+                    Ok(v) => v,
+                    Err(e) => return HttpResponse::err_json(400, &e),
+                };
+                let cfg = s.engine.config();
+                let (url, pw) = if b.mode == "master" {
+                    let u = if b.url.trim().is_empty() {
+                        cfg.lan_master_url.clone()
+                    } else {
+                        b.url.clone()
+                    };
+                    let p = if b.password.is_empty() {
+                        cfg.lan_master_password.clone()
+                    } else {
+                        b.password.clone()
+                    };
+                    (u, p)
+                } else {
+                    let existing = cfg.lan_nodes.iter().find(|n| n.id == b.node_id.trim());
+                    let u = if !b.url.trim().is_empty() {
+                        b.url.clone()
+                    } else {
+                        existing.map(|n| n.url.clone()).unwrap_or_default()
+                    };
+                    let p = if !b.password.is_empty() {
+                        b.password.clone()
+                    } else {
+                        existing.map(|n| n.password.clone()).unwrap_or_default()
+                    };
+                    (u, p)
+                };
+                let norm_url = match validate_lan_url(&url) {
+                    Ok(u) => u,
+                    Err(e) => return HttpResponse::err_json(400, &e),
+                };
+                if b.mode == "master" {
+                    match s.lan.peer_client().fetch_master_status(&norm_url, &pw) {
+                        Ok(ms) => HttpResponse::ok_json(&json!({ "ok": true, "master": ms })),
+                        Err(e) => HttpResponse::err_json(400, &e),
+                    }
+                } else {
+                    match s.lan.peer_client().fetch_node_telemetry(&norm_url, &pw) {
+                        Ok(t) => HttpResponse::ok_json(&json!({ "ok": true, "telemetry": t })),
+                        Err(e) => HttpResponse::err_json(400, &e),
+                    }
+                }
+            }
+
+            ("POST", "/api/lan/follow") => {
+                if req.is_remote_web {
+                    return HttpResponse::err_json(
+                        403,
+                        "远程 Web 面板禁止修改上位机跟随配置，请在本机操作",
+                    );
+                }
+                #[derive(Deserialize, Default)]
+                struct Body {
+                    #[serde(default)]
+                    enabled: bool,
+                    #[serde(default)]
+                    master_url: String,
+                    #[serde(default)]
+                    master_password: String,
+                    #[serde(default)]
+                    clear_password: bool,
+                }
+                let b: Body = match req.body_json() {
+                    Ok(v) => v,
+                    Err(e) => return HttpResponse::err_json(400, &e),
+                };
+                let _cfg_guard = s.cfg_lock.lock().unwrap();
+                let mut cfg = s.engine.config();
+                let norm_url = if !b.master_url.trim().is_empty() {
+                    match validate_lan_url(&b.master_url) {
+                        Ok(u) => u,
+                        Err(e) => return HttpResponse::err_json(400, &e),
+                    }
+                } else if b.enabled {
+                    let cur = cfg.lan_master_url.trim();
+                    if cur.is_empty() {
+                        return HttpResponse::err_json(400, "开启跟随上位机模式前请填写上位机局域网地址");
+                    }
+                    match validate_lan_url(cur) {
+                        Ok(u) => u,
+                        Err(e) => return HttpResponse::err_json(400, &e),
+                    }
+                } else {
+                    String::new()
+                };
+                cfg.lan_follow_master = b.enabled;
+                if !norm_url.is_empty() {
+                    cfg.lan_master_url = norm_url;
+                }
+                if b.clear_password {
+                    cfg.lan_master_password.clear();
+                } else if !b.master_password.is_empty() {
+                    cfg.lan_master_password = b.master_password.trim().to_string();
+                }
+                cfg.normalize();
+                if let Err(e) = cfg.save(&s.cfg_path) {
+                    return HttpResponse::err_json(500, &format!("保存配置失败：{e}"));
+                }
+                s.engine.reload(cfg.clone());
+                s.bus.publish_json("config", &cfg.sanitized_for_api());
+                HttpResponse::ok_json(&json!({
+                    "ok": true,
+                    "lan_follow_master": cfg.lan_follow_master,
+                    "lan_master_url": cfg.lan_master_url,
+                    "lan_follow_master_password_set": !cfg.lan_master_password.is_empty(),
                 }))
             }
 
@@ -1044,6 +1604,12 @@ impl RequestHandler for ApiHandler {
                 if let Some(resp) = silent_guard(s) {
                     return resp;
                 }
+                if s.engine.config().lan_follow_master {
+                    return HttpResponse::err_json(
+                        400,
+                        "当前处于跟随上位机模式，无法切换本机校园网账号",
+                    );
+                }
                 #[derive(Deserialize, Default)]
                 struct Body {
                     index: Option<usize>,
@@ -1143,6 +1709,10 @@ impl RequestHandler for ApiHandler {
                 let prev_hook_timeout_sec = cfg.hook_timeout_sec;
                 let prev_web_password_hash = cfg.web_password_hash.clone();
                 let prev_web_listen = cfg.web_listen.clone();
+                let prev_lan_follow_master = cfg.lan_follow_master;
+                let prev_lan_master_url = cfg.lan_master_url.clone();
+                let prev_lan_master_password = cfg.lan_master_password.clone();
+                let prev_lan_nodes = cfg.lan_nodes.clone();
                 let is_reset =
                     raw_val.get("reset_defaults").and_then(|v| v.as_bool()) == Some(true);
                 if is_reset {
@@ -1185,13 +1755,38 @@ impl RequestHandler for ApiHandler {
                                         "远程 Web 面板禁止修改监听地址（web_listen），请在本机使用 halcyon web enable/disable 修改",
                                     );
                                 }
+                                let follow_attempted = patch
+                                    .lan_follow_master
+                                    .is_some_and(|v| v != prev_lan_follow_master)
+                                    || patch
+                                        .lan_master_url
+                                        .as_deref()
+                                        .is_some_and(|v| v.trim() != prev_lan_master_url.trim());
+                                if follow_attempted {
+                                    return HttpResponse::err_json(
+                                        403,
+                                        "远程 Web 面板禁止修改上位机跟随配置，请在本机操作",
+                                    );
+                                }
                                 patch.hook_on_login = None;
                                 patch.hook_on_offline = None;
                                 patch.hook_timeout_sec = None;
                                 patch.web_listen = None;
-                            } else if let Some(ref wl) = patch.web_listen {
-                                if let Err(e) = validate_web_listen_addr(wl) {
-                                    return HttpResponse::err_json(400, &e);
+                                patch.lan_follow_master = None;
+                                patch.lan_master_url = None;
+                            } else {
+                                if let Some(ref wl) = patch.web_listen {
+                                    if let Err(e) = validate_web_listen_addr(wl) {
+                                        return HttpResponse::err_json(400, &e);
+                                    }
+                                }
+                                if let Some(u) = patch.lan_master_url.as_mut() {
+                                    if !u.trim().is_empty() {
+                                        match validate_lan_url(u) {
+                                            Ok(norm) => *u = norm,
+                                            Err(e) => return HttpResponse::err_json(400, &e),
+                                        }
+                                    }
                                 }
                             }
                             if s.mode == "service" {
@@ -1205,8 +1800,16 @@ impl RequestHandler for ApiHandler {
                     }
                 }
                 cfg.web_password_hash = prev_web_password_hash;
+                if !is_reset || req.is_remote_web {
+                    cfg.lan_master_password = prev_lan_master_password;
+                    cfg.lan_nodes = prev_lan_nodes;
+                }
                 if is_reset || req.is_remote_web {
                     cfg.web_listen = prev_web_listen;
+                }
+                if req.is_remote_web {
+                    cfg.lan_follow_master = prev_lan_follow_master;
+                    cfg.lan_master_url = prev_lan_master_url;
                 }
                 if s.mode == "service" || req.is_remote_web {
                     cfg.hook_on_login = prev_hook_on_login;
@@ -2370,6 +2973,10 @@ pub fn run_daemon(opts: DaemonOptions) -> i32 {
         }));
     }
     let traffic = Arc::new(TrafficMonitor::new(TRAFFIC_HISTORY_CAP, platform::counter_reader()));
+    let lan = Arc::new(LanMonitor::new(
+        platform::lan_platform(),
+        Arc::new(PeerHttpClient::new()),
+    ));
     let ui_mgr = UiChildManager::new(opts.exe_path.clone(), opts.data_dir.clone(), cfg.ui_theme.clone());
     let shutdown = ShutdownGate::new();
     let web_auth = Arc::new(WebAuthManager::new(
@@ -2390,8 +2997,11 @@ pub fn run_daemon(opts: DaemonOptions) -> i32 {
         engine: engine.clone(),
         self_service,
         traffic,
+        lan,
+        started_at: Instant::now(),
         bus: bus.clone(),
         web_auth: web_auth.clone(),
+        web_server: Mutex::new(None),
         web_listen_active: Mutex::new(None),
         ui_mgr: ui_mgr.clone(),
         shutdown: shutdown.clone(),
@@ -2445,7 +3055,7 @@ pub fn run_daemon(opts: DaemonOptions) -> i32 {
         .unwrap_or(&cfg.web_listen)
         .trim()
         .to_string();
-    let web_server = if !effective_web_listen.is_empty() {
+    if !effective_web_listen.is_empty() {
         match validate_web_listen_addr(&effective_web_listen) {
             Ok(Some(bind_addr)) => match WebServer::start(
                 bind_addr,
@@ -2456,11 +3066,11 @@ pub fn run_daemon(opts: DaemonOptions) -> i32 {
             ) {
                 Ok(ws) => {
                     let bound = ws.addr().to_string();
+                    *state.web_server.lock().unwrap() = Some(ws);
                     *state.web_listen_active.lock().unwrap() = Some(bound.clone());
                     log.ok(format!(
                         "局域网 Web 管理面板已启动：http://{bound}/（仅限可信内网使用）"
                     ));
-                    Some(ws)
                 }
                 Err(e) => {
                     if !web_auth.has_password() {
@@ -2472,18 +3082,14 @@ pub fn run_daemon(opts: DaemonOptions) -> i32 {
                             "启动局域网 Web 管理面板失败（{effective_web_listen}）：{e}"
                         ));
                     }
-                    None
                 }
             },
-            Ok(None) => None,
+            Ok(None) => {}
             Err(e) => {
                 log.error(format!("web_listen 配置无效（已跳过启动局域网 Web 面板）：{e}"));
-                None
             }
         }
-    } else {
-        None
-    };
+    }
 
     // Bridge engine status changes to SSE (+ Windows tray + /drcom/chkstatus sync).
     let (sub_id, sub_rx) = engine.subscribe();
@@ -2623,7 +3229,7 @@ pub fn run_daemon(opts: DaemonOptions) -> i32 {
     engine.stop();
     engine.unsubscribe(sub_id);
     log.unsubscribe(log_sub_id);
-    if let Some(ws) = web_server {
+    if let Some(ws) = state.web_server.lock().unwrap().take() {
         ws.stop();
     }
     ipc_server.stop();
@@ -2679,6 +3285,12 @@ fn run_service_tray_frontend(opts: DaemonOptions, initial_info: IpcInfo) -> i32 
             quiet_active: false,
             quiet_resume_unix: None,
             quiet_reason: String::new(),
+            follow_master: false,
+            follow_master_url: String::new(),
+            follow_master_state: String::new(),
+            follow_master_text: String::new(),
+            follow_master_host: String::new(),
+            follow_local_online: None,
         });
 
     let (tx, rx) = std::sync::mpsc::sync_channel::<TrayUpdate>(32);
@@ -2893,6 +3505,10 @@ mod tests {
             bus_lb.publish_json("low_balance", &alert);
         }));
         let traffic = Arc::new(TrafficMonitor::new(TRAFFIC_HISTORY_CAP, platform::counter_reader()));
+        let lan = Arc::new(LanMonitor::new(
+            Arc::new(halcyon_core::lan::NoopLanPlatform),
+            Arc::new(PeerHttpClient::new()),
+        ));
         let ui_mgr = UiChildManager::new(PathBuf::from("Halcyon.exe"), dir.clone(), "light".into());
         let shutdown = ShutdownGate::new();
         let web_auth = Arc::new(WebAuthManager::new(
@@ -2913,8 +3529,11 @@ mod tests {
             engine,
             self_service,
             traffic,
+            lan,
+            started_at: Instant::now(),
             bus,
             web_auth,
+            web_server: Mutex::new(None),
             web_listen_active: Mutex::new(None),
             ui_mgr,
             shutdown,
@@ -3601,5 +4220,173 @@ mod tests {
             resolve_unix_data_dir_fallback(false, None, None),
             PathBuf::from("/etc/halcyon")
         );
+    }
+
+    #[test]
+    fn lan_endpoints_enforce_ssrf_remote_boundary_and_secret_redaction() {
+        let cfg = Config {
+            lan_master_password: "MasterSecret#99".into(),
+            ..Default::default()
+        };
+        let (dir, handler) = make_test_handler("user", cfg);
+
+        // 1. Add valid LAN node via local IPC
+        let add_ok = handler.handle(&make_req(
+            "POST",
+            "/api/lan/nodes",
+            json!({
+                "name": "树莓派",
+                "url": "192.168.137.42:17921",
+                "password": "NodeSecret#42"
+            }),
+        ));
+        assert_eq!(add_ok.status, 200);
+        let add_json: Value = serde_json::from_slice(&add_ok.body).unwrap();
+        let node_id = add_json["nodes"][0]["id"].as_str().unwrap().to_string();
+        assert_eq!(add_json["nodes"][0]["has_password"], json!(true));
+        assert!(add_json["nodes"][0].get("password").is_none());
+
+        // 2. Reject public IP / domain SSRF
+        let ssrf_pub = handler.handle(&make_req(
+            "POST",
+            "/api/lan/nodes",
+            json!({ "name": "bad", "url": "http://8.8.8.8:17921" }),
+        ));
+        assert_eq!(ssrf_pub.status, 400);
+        let ssrf_dom = handler.handle(&make_req(
+            "POST",
+            "/api/lan/follow",
+            json!({ "enabled": true, "master_url": "http://evil.example:17921" }),
+        ));
+        assert_eq!(ssrf_dom.status, 400);
+
+        // 3. Remote Web panel cannot mutate nodes, follow-master, or web toggle (403)
+        assert_eq!(
+            handler
+                .handle(&make_remote_req(
+                    "POST",
+                    "/api/lan/nodes",
+                    json!({ "url": "192.168.137.50:17921" }),
+                ))
+                .status,
+            403
+        );
+        assert_eq!(
+            handler
+                .handle(&make_remote_req(
+                    "POST",
+                    "/api/lan/nodes/delete",
+                    json!({ "id": node_id }),
+                ))
+                .status,
+            403
+        );
+        assert_eq!(
+            handler
+                .handle(&make_remote_req(
+                    "POST",
+                    "/api/lan/follow",
+                    json!({ "enabled": true, "master_url": "http://192.168.137.1:17921" }),
+                ))
+                .status,
+            403
+        );
+        assert_eq!(
+            handler
+                .handle(&make_remote_req(
+                    "POST",
+                    "/api/web/toggle",
+                    json!({ "enabled": false }),
+                ))
+                .status,
+            403
+        );
+
+        // 4. Config, bootstrap, master-status, and telemetry never leak peer/master passwords
+        for path in [
+            "/api/config",
+            "/api/bootstrap",
+            "/api/node/master-status",
+            "/api/node/telemetry",
+            "/api/lan/status",
+        ] {
+            let r = handler.handle(&make_req("GET", path, json!({})));
+            assert_eq!(r.status, 200, "GET {path} failed");
+            let body = String::from_utf8_lossy(&r.body);
+            assert!(!body.contains("NodeSecret#42"), "{path} leaked node password");
+            assert!(
+                !body.contains("MasterSecret#99"),
+                "{path} leaked master password"
+            );
+        }
+
+        // 5. Device alias saves & normalizes MAC
+        let alias_r = handler.handle(&make_req(
+            "POST",
+            "/api/lan/alias",
+            json!({ "key": "AA-BB-CC-DD-EE-FF", "alias": "客厅主机" }),
+        ));
+        assert_eq!(alias_r.status, 200);
+        let alias_j: Value = serde_json::from_slice(&alias_r.body).unwrap();
+        assert_eq!(alias_j["lan_aliases"]["aa:bb:cc:dd:ee:ff"], json!("客厅主机"));
+
+        // 6. Follow-master local save succeeds & blocks /api/switch
+        let fol = handler.handle(&make_req(
+            "POST",
+            "/api/lan/follow",
+            json!({
+                "enabled": true,
+                "master_url": "192.168.137.1:17921",
+                "master_password": "UpdatedMaster#1"
+            }),
+        ));
+        assert_eq!(fol.status, 200);
+        let fol_j: Value = serde_json::from_slice(&fol.body).unwrap();
+        assert_eq!(fol_j["lan_follow_master"], json!(true));
+        assert_eq!(fol_j["lan_master_url"], json!("http://192.168.137.1:17921"));
+        assert_eq!(fol_j["lan_follow_master_password_set"], json!(true));
+
+        let switch_blocked = handler.handle(&make_req(
+            "POST",
+            "/api/switch",
+            json!({ "index": 0 }),
+        ));
+        assert_eq!(switch_blocked.status, 400);
+
+        // 7. POST /api/config rejects invalid lan_master_url
+        let bad_master_cfg = handler.handle(&make_req(
+            "POST",
+            "/api/config",
+            json!({ "lan_master_url": "http://8.8.8.8:17921" }),
+        ));
+        assert_eq!(bad_master_cfg.status, 400);
+
+        // 8. Remote Web POST /api/config {"reset_defaults": true} preserves lan_nodes & lan_master_password
+        let remote_reset = handler.handle(&make_remote_req(
+            "POST",
+            "/api/config",
+            json!({ "reset_defaults": true }),
+        ));
+        assert_eq!(remote_reset.status, 200);
+        let after_reset = handler.state.engine.config();
+        assert_eq!(after_reset.lan_nodes.len(), 1);
+        assert_eq!(after_reset.lan_nodes[0].id, node_id);
+        assert_eq!(after_reset.lan_master_password, "UpdatedMaster#1");
+        assert!(after_reset.lan_follow_master);
+        assert_eq!(after_reset.lan_master_url, "http://192.168.137.1:17921");
+
+        // 9. POST /api/lan/follow re-validates stored invalid lan_master_url when enabled with empty master_url
+        let mut poisoned_cfg = handler.state.engine.config();
+        poisoned_cfg.lan_follow_master = false;
+        poisoned_cfg.lan_master_url = "http://8.8.8.8:17921".into();
+        handler.state.engine.reload(poisoned_cfg);
+        let follow_poisoned = handler.handle(&make_req(
+            "POST",
+            "/api/lan/follow",
+            json!({ "enabled": true }),
+        ));
+        assert_eq!(follow_poisoned.status, 400);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

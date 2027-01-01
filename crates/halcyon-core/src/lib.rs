@@ -4,6 +4,7 @@ pub mod diag;
 pub mod engine;
 pub mod hooks;
 pub mod ipc;
+pub mod lan;
 pub mod logging;
 pub mod migrate;
 pub mod netaddr;
