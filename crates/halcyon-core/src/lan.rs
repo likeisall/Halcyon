@@ -637,7 +637,7 @@ pub fn oui_vendor(mac: &str) -> &'static str {
         | "4846fb" | "548998" | "68a0f6" | "707be8" | "80b686" | "88cefa" | "a49947"
         | "bc7670" | "c8d15e" | "d46aa8" | "e0247f" | "f4631f" => "华为",
         // OPPO / OnePlus / realme
-        "1c77f6" | "2c5bb8" | "48a98a" | "683e34" | "88c397" | "a43b86" | "bc3aea"
+        "1c77f6" | "2c5bb8" | "48a98a" | "4c92d2" | "683e34" | "88c397" | "a43b86" | "bc3aea"
         | "c09f05" | "e8bba8" => "OPPO / 一加",
         // vivo / iQOO
         "0c191f" | "28fa7a" | "4c16f1" | "64b853" | "8c0ee3" | "a87d12" | "cc3a61"
@@ -946,6 +946,18 @@ impl LanMonitor {
 
         // 1. Read OS ARP neighbor table and merge into tracked devices.
         let arp_rows = self.platform.read_arp_table();
+        // Identify each interface's gateway MAC so campus-switch Proxy-ARP ghosts on large/uplink subnets are filtered out.
+        let mut gw_mac_by_iface: HashMap<u32, String> = HashMap::new();
+        for row in &arp_rows {
+            if let Some(ifc) = match_iface_for_neighbor(&raw_ifaces, row) {
+                if !ifc.gateway.is_empty() && ifc.gateway == row.ip.to_string() {
+                    let m = format_mac_colon(&row.mac);
+                    if !m.is_empty() {
+                        gw_mac_by_iface.insert(ifc.if_index, m);
+                    }
+                }
+            }
+        }
         let mut arp_ips: HashSet<Ipv4Addr> = HashSet::new();
         {
             let mut g = self.state.lock().unwrap();
@@ -961,6 +973,18 @@ impl LanMonitor {
                     continue;
                 }
                 let mac = format_mac_colon(&row.mac);
+                let is_scannable = iface_info
+                    .get(&ifc.if_index)
+                    .is_some_and(|(_, _, s)| *s);
+                let ip_str = row.ip.to_string();
+                let is_proxy_arp_ghost = !is_scannable
+                    && !mac.is_empty()
+                    && ip_str != ifc.gateway
+                    && gw_mac_by_iface.get(&ifc.if_index) == Some(&mac);
+                if is_proxy_arp_ghost {
+                    g.devices.remove(&row.ip);
+                    continue;
+                }
                 arp_ips.insert(row.ip);
                 let entry = g.devices.entry(row.ip).or_insert_with(|| TrackedDevice {
                     ip: row.ip,
@@ -1493,7 +1517,11 @@ impl LanMonitor {
                     .or_else(|| cfg.lan_aliases.get(&ip_str))
                     .cloned()
                     .unwrap_or_default();
-                let hostname = g.hostnames.get(&d.ip).cloned().unwrap_or_default();
+                let hostname = g
+                    .hostnames
+                    .get(&d.ip)
+                    .map(|h| clean_lan_hostname(h))
+                    .unwrap_or_default();
                 let vendor = oui_vendor(&d.mac).to_string();
 
                 let rtt_samples: Vec<f64> = d.rtt_history.iter().copied().flatten().collect();
@@ -1691,6 +1719,17 @@ fn is_usable_neighbor_ip(ip: Ipv4Addr) -> bool {
 
 fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
+}
+
+fn clean_lan_hostname(raw: &str) -> String {
+    let s = raw.trim().trim_end_matches('.');
+    let lower = s.to_ascii_lowercase();
+    for suffix in [".mshome.net", ".local", ".lan"] {
+        if lower.ends_with(suffix) && s.len() > suffix.len() {
+            return s[..s.len() - suffix.len()].to_string();
+        }
+    }
+    s.to_string()
 }
 
 #[cfg(test)]

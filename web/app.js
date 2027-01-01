@@ -236,6 +236,7 @@
     lanSnap: null,
     lanNodes: [],
     lanSelectedIface: null,
+    lanAutoPicked: false,
     lanHideOffline: false,
     lanEditingAliasKey: '',
     lanEditingNodeId: '',
@@ -3105,6 +3106,16 @@
       const q = state.lanSelectedIface ? `?iface=${encodeURIComponent(state.lanSelectedIface)}` : '';
       const snap = await api(`/api/lan/status${q}`);
       if (seq !== lanReqSeq) return;
+      if (!state.lanAutoPicked && state.lanSelectedIface === null && Array.isArray(snap.ifaces)) {
+        state.lanAutoPicked = true;
+        const preferred = snap.ifaces.find((i) => i.role === 'ics' || i.role === 'nat');
+        if (preferred) {
+          state.lanSelectedIface = preferred.if_index;
+          lanPendingRefetch = true;
+        }
+      } else if (state.lanSelectedIface !== null && snap.selected_iface === null) {
+        state.lanSelectedIface = null;
+      }
       state.lanSnap = snap;
       if (Array.isArray(snap.nodes)) state.lanNodes = snap.nodes;
       renderLanTab();
@@ -4269,6 +4280,7 @@
       const btn = e.target.closest('button[data-lan-iface]');
       if (!btn) return;
       const raw = btn.dataset.lanIface;
+      state.lanAutoPicked = true;
       const nextIface = raw ? Number(raw) : null;
       if (state.lanSelectedIface !== nextIface) {
         state.lanSelectedIface = nextIface;
