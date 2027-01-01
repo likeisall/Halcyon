@@ -3112,6 +3112,7 @@
         if (preferred) {
           state.lanSelectedIface = preferred.if_index;
           lanPendingRefetch = true;
+          return;
         }
       } else if (state.lanSelectedIface !== null && snap.selected_iface === null) {
         state.lanSelectedIface = null;
@@ -3155,6 +3156,19 @@
     }
   }
 
+  function syncLanFollowBody() {
+    const chk = $('lanFollowEnabled');
+    const body = $('lanFollowBody');
+    const sub = $('lanFollowSub');
+    const on = !!(chk && chk.checked);
+    if (body) body.hidden = !on;
+    if (sub) {
+      const url = state.config?.lan_master_url || '';
+      sub.hidden = !(state.config?.lan_follow_master && url);
+      sub.textContent = url ? `已跟随 ${url}` : '';
+    }
+  }
+
   function renderLanFollowForm() {
     const cfg = state.config || {};
     const chk = $('lanFollowEnabled');
@@ -3169,13 +3183,14 @@
     const pwInp = $('lanFollowPass');
     if (pwInp) {
       pwInp.placeholder = state.lanFollowPasswordSet
-        ? '已保存口令（留空保持不变）'
-        : '填写上位机局域网管理口令';
+        ? '留空保持原口令'
+        : '上位机口令';
     }
     const card = $('lanFollowCard');
     const head = $('lanFollowHead');
     if (card) card.hidden = !!state.webPanel;
     if (head) head.hidden = !!state.webPanel;
+    syncLanFollowBody();
   }
 
   function renderLanDevicesList() {
@@ -3186,7 +3201,7 @@
     const devs = state.lanHideOffline ? allDevs.filter((d) => d.online) : allDevs;
     if ($('lanDevicesCount')) $('lanDevicesCount').textContent = `${devs.length}`;
     if (!devs.length) {
-      list.innerHTML = `<div class="empty-state"><b>暂未发现活跃设备</b>点击右上角「扫描网段」主动探测当前 ICS / NAT 局域网下的在线设备</div>`;
+      list.innerHTML = `<div class="row"><div class="who"><div class="name muted-name">暂无活跃设备</div></div></div>`;
       return;
     }
     list.innerHTML = devs.map((d) => {
@@ -3197,13 +3212,12 @@
       else if (d.iface_role === 'nat') tags.push(`<span class="tag xs nat">NAT</span>`);
       else if (d.iface_role === 'lan') tags.push(`<span class="tag xs">局域网</span>`);
       if (d.is_gateway) tags.push(`<span class="tag xs">网关</span>`);
-      if (d.halcyon_node) tags.push(`<span class="tag xs node">Halcyon 下位机</span>`);
+      if (d.halcyon_node) tags.push(`<span class="tag xs node">下位机</span>`);
 
       const meta = [d.ip];
       if (d.mac) meta.push(d.mac);
       if (d.vendor) meta.push(d.vendor);
       if (d.alias && d.hostname && d.hostname !== d.alias) meta.push(d.hostname);
-      if (d.iface_name) meta.push(d.iface_name);
 
       const rttText = !d.online
         ? '离线'
@@ -3211,7 +3225,7 @@
       const rttCls = !d.online
         ? 'err'
         : (typeof d.rtt_ms === 'number' && d.rtt_ms >= 50 ? 'warn' : '');
-      const lossText = d.probes_sent > 0 ? `丢包 ${Number(d.loss_pct || 0).toFixed(0)}%` : (d.arp_state || '');
+      const lossText = d.probes_sent > 0 ? `丢包 ${Number(d.loss_pct || 0).toFixed(0)}%` : '';
       const spark = buildRttSparkSvg(d.rtt_history);
 
       let nodeHtml = '';
@@ -3291,10 +3305,8 @@
           : `上位机 · ${snap.host_name || state.hostname || '本机'}`;
       }
       const subParts = [];
-      subParts.push(`出口：${snap.campus_state_text || '未知'}`);
+      if (snap.campus_state_text) subParts.push(snap.campus_state_text);
       if (snap.campus_ip) subParts.push(snap.campus_ip);
-      if (snap.last_scan_unix) subParts.push(`上次扫描 ${fmtTime(snap.last_scan_unix)}`);
-      subParts.push('按需探测（3s）');
       if (hostSub) hostSub.textContent = subParts.join(' · ');
 
       const sum = snap.summary || {};
@@ -3310,11 +3322,11 @@
       const disableBtn = $('lanCollabDisableBtn');
       const activeListen = snap.web_listen_active || '';
       if (activeListen) {
-        if (collabSub) collabSub.textContent = `已监听 http://${activeListen}/ · 下位机可连本机同步校园网状态`;
+        if (collabSub) { collabSub.hidden = false; collabSub.textContent = `http://${activeListen}/`; }
         if (collabTag) { collabTag.textContent = '运行中'; collabTag.className = 'tag xs ok'; }
         if (disableBtn) disableBtn.hidden = false;
       } else {
-        if (collabSub) collabSub.textContent = '未开启 · 开启后可作为上位机供下位机同步状态，或被其他上位机监控';
+        if (collabSub) { collabSub.hidden = true; collabSub.textContent = ''; }
         if (collabTag) { collabTag.textContent = '未开启'; collabTag.className = 'tag xs'; }
         if (disableBtn) disableBtn.hidden = true;
       }
@@ -3328,13 +3340,11 @@
         const ifaces = snap.ifaces || [];
         const allCount = ifaces.reduce((acc, x) => acc + (x.device_count || 0), 0);
         const pills = [
-          `<button type="button" class="lan-pill ${state.lanSelectedIface === null ? 'on' : ''}" data-lan-iface=""><span>全部网段</span><span class="lp-sub mono">${allCount}</span></button>`,
+          `<button type="button" class="lan-pill ${state.lanSelectedIface === null ? 'on' : ''}" data-lan-iface=""><span>全部</span><span class="lp-sub mono">${allCount}</span></button>`,
         ];
         ifaces.forEach((ifc) => {
           const active = state.lanSelectedIface === ifc.if_index;
-          const tip = ifc.scannable
-            ? `${ifc.description || ifc.name} · ${ifc.ipv4}/${ifc.prefix_len}（支持扫描）`
-            : `${ifc.description || ifc.name} · ${ifc.ipv4}/${ifc.prefix_len}（大网段仅读 ARP）`;
+          const tip = `${ifc.description || ifc.name} · ${ifc.ipv4}/${ifc.prefix_len}`;
           pills.push(
             `<button type="button" class="lan-pill ${active ? 'on' : ''}" data-lan-iface="${ifc.if_index}" title="${esc(tip)}"><span>${esc(ifc.role_label)}</span><span class="lp-sub mono">${esc(ifc.cidr)} · ${ifc.device_count || 0}</span></button>`
           );
@@ -3369,9 +3379,8 @@
       if ($('lanNodeAddBtn')) $('lanNodeAddBtn').hidden = !!state.webPanel;
       const nList = $('lanNodesList');
       if (nList) {
-        if (!nodes.length) {
-          nList.innerHTML = `<div class="empty-state"><b>尚未添加 Halcyon 下位机节点</b>如果局域网内的副机、树莓派或路由器也安装了 Halcyon，添加后可在此实时监控其网速与外网状态</div>`;
-        } else {
+        nList.hidden = nodes.length === 0;
+        if (nodes.length) {
           nList.innerHTML = nodes.map((n) => {
             const t = n.telemetry;
             const sub = n.reachable && t
@@ -4412,12 +4421,33 @@
         } catch (err) { toast(err.message || '删除失败'); }
       }
     });
-    ['lanFollowEnabled', 'lanFollowUrl', 'lanFollowPass'].forEach((id) => {
+    ['lanFollowUrl', 'lanFollowPass'].forEach((id) => {
       const el = $(id);
       if (!el) return;
       el.addEventListener('input', () => { state.lanFollowDirty = true; });
       el.addEventListener('change', () => { state.lanFollowDirty = true; });
     });
+    const followChk = $('lanFollowEnabled');
+    if (followChk) {
+      followChk.addEventListener('change', async () => {
+        syncLanFollowBody();
+        if (!followChk.checked && state.config?.lan_follow_master) {
+          try {
+            const r = await api('/api/lan/follow', { method: 'POST', body: { enabled: false } });
+            state.config.lan_follow_master = !!r.lan_follow_master;
+            state.lanFollowDirty = false;
+            syncLanFollowBody();
+            toast('已关闭跟随上位机');
+            fetchLanStatus(true);
+          } catch (err) {
+            toast(err.message || '关闭失败');
+            renderLanFollowForm();
+          }
+        } else {
+          state.lanFollowDirty = true;
+        }
+      });
+    }
     $('lanFollowTestBtn').addEventListener('click', async () => {
       const msg = $('lanFollowMsg');
       msg.textContent = '正在探测上位机状态…';

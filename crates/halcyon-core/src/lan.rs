@@ -89,11 +89,11 @@ impl LanIfaceRole {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Ics => "ICS / 移动热点",
-            Self::Nat => "NAT / 虚拟交换机",
+            Self::Ics => "热点 / ICS",
+            Self::Nat => "NAT 虚拟网",
             Self::Lan => "局域网",
-            Self::Uplink => "校园网出口",
-            Self::Large => "大网段（仅 ARP）",
+            Self::Uplink => "校园网",
+            Self::Large => "大网段",
         }
     }
 
@@ -688,7 +688,7 @@ pub fn oui_vendor(mac: &str) -> &'static str {
     // Check IEEE 802 locally-administered bit (bit 1 of first octet): iOS/Android/Windows random MAC.
     if let Ok(first_byte) = u8::from_str_radix(&hex[0..2], 16) {
         if (first_byte & 0x02) != 0 && (first_byte & 0x01) == 0 {
-            return "随机 MAC（移动设备）";
+            return "随机 MAC";
         }
     }
     ""
@@ -1909,7 +1909,7 @@ mod tests {
         assert_eq!(oui_vendor("b8:27:eb:11:22:33"), "Raspberry Pi");
         assert_eq!(oui_vendor("00-15-5d-aa-bb-cc"), "Microsoft Hyper-V");
         // Locally administered bit set (0x02): random mobile MAC.
-        assert_eq!(oui_vendor("da:a1:19:22:33:44"), "随机 MAC（移动设备）");
+        assert_eq!(oui_vendor("da:a1:19:22:33:44"), "随机 MAC");
     }
 
     #[test]
